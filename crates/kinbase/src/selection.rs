@@ -1,5 +1,5 @@
 //! Company selection for the named form (`[companies.<name>]`, candidate
-//! amendment 004). The launcher resolves at most one Company per invocation
+//! amendment 007). The launcher resolves at most one Company per invocation
 //! from the repository the invocation acts on, and derives today's
 //! single-Company configuration from it; nothing downstream sees more than
 //! one Company. Selection only narrows: whenever the evidence on this machine

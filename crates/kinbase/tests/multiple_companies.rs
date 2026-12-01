@@ -1215,6 +1215,11 @@ fn a_refused_status_still_reports_its_selection_evidence() {
 
 #[test]
 fn an_unreadable_cache_is_not_an_empty_one() {
+    // SAFETY: geteuid only reads this process's effective user ID.
+    if unsafe { libc::geteuid() } == 0 {
+        // A privileged process can read the fixture even with mode 000.
+        return;
+    }
     let world = World::new();
     let fork = fork_of_alpha(&world);
     // Alpha holds the fork's UUID, but its cache cannot be read: treating

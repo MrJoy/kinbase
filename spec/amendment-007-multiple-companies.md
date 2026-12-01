@@ -1,4 +1,4 @@
-# Candidate Amendment 004 — Several Companies for one person
+# Candidate Amendment 007 — Several Companies for one person
 
 Status: **candidate, revision 1; not authority until ratified**
 
@@ -130,9 +130,13 @@ certificate stays held for the old UUID, which nothing points at.
 - `certified-elsewhere` is a client-side check over this machine's caches; a Company
   server still certifies a UUID it did not mint. Server-side mint-only issuance is a
   follow-up.
-- Deleting a Company's `cache_root` is the purge; Personal-store keys that name its
-  company_id or repository UUIDs remain. A `company forget <name>` command is a
+- Deleting a Company's `cache_root` is the purge. Personal-store keys that name
+  its issuer binding or repository UUIDs remain. A `company forget <name>` command is a
   follow-up.
+- When switching to the named form, finish pending single-form Company admissions
+  under the original configuration before switching. The named form holds earlier
+  unqualified candidates because their records cannot establish an issuer. Review
+  and recreate a still-needed candidate in its verified repository after switching.
 - `corpus_last_view_digest` already changes with the repository; unchanged.
 - Backups and other tools that read the Personal store are outside the threat model,
   as for Personal conversations today.

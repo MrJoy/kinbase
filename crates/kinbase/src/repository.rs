@@ -1604,7 +1604,7 @@ pub fn trust_facts(
     if let Ok(private) = launcher.private_store() {
         if let Ok(now_cursor) = private.observation_cursor() {
             // A revocation cursor is one Company's counter. With several
-            // Companies the key carries the company_id, so one maintainer key
+            // Companies the key carries the issuer-qualified scope, so one maintainer key
             // revoked by two of them at the same cursor keeps two first
             // sightings. Converting a single-form config starts fresh ones
             // (`revocation_watermark`).
@@ -1643,11 +1643,12 @@ pub fn trust_facts(
 
 /// The ledger cursor at which this client first observed the revocation
 /// `(revoked_key, cursor)`, recording `now_cursor` the first time. `scope` is
-/// the selected Company's company_id under the named form.
+/// the selected Company's issuer-qualified identity under the named form.
 ///
 /// A watermark the single form recorded names no Company, and nothing on
 /// this machine proves which Company recorded it: a cached snapshot that
-/// lacks the revocation may just be stale. So no Company adopts it. Each
+/// lacks the revocation may just be stale. Earlier company_id-only watermarks
+/// also lack an issuer binding. So no named Company adopts them. Each
 /// starts a fresh watermark, which reopens more history, never less.
 fn revocation_watermark(
     private: &crate::private::PrivateStore,
@@ -1657,7 +1658,7 @@ fn revocation_watermark(
     now_cursor: u64,
 ) -> u64 {
     let key = match scope {
-        Some(company_id) => format!("revocation-watermark:{company_id}:{revoked_key}:{cursor}"),
+        Some(scope) => format!("revocation-watermark-issuer:{scope}:{revoked_key}:{cursor}"),
         None => format!("revocation-watermark:{revoked_key}:{cursor}"),
     };
     match private.meta(&key).ok().flatten() {
@@ -5020,6 +5021,30 @@ mod packet10_repository_tests {
 mod revocation_watermark_tests {
     use super::revocation_watermark;
     use crate::private::PrivateStore;
+
+    #[test]
+    fn revocation_watermarks_are_isolated_by_issuer_even_with_the_same_company_id() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let private = PrivateStore::open_personal(&temp.path().join("personal")).unwrap();
+        private
+            .set_meta("revocation-watermark:root:key:1001", "42")
+            .unwrap();
+        let scope = |root: &str| crate::selection::issuer_company_scope(root, "root");
+        let alpha = scope("alpha-root");
+        let beta = scope("beta-root");
+        assert_eq!(
+            revocation_watermark(&private, Some(&alpha), "key", "1001", 50),
+            50
+        );
+        assert_eq!(
+            revocation_watermark(&private, Some(&beta), "key", "1001", 60),
+            60
+        );
+        assert_eq!(
+            revocation_watermark(&private, Some(&alpha), "key", "1001", 70),
+            50
+        );
+    }
 
     #[test]
     fn a_single_form_watermark_is_never_adopted_by_a_company() {

@@ -1459,7 +1459,9 @@ const COMPANY_CANDIDATES: &str = "company-candidates.jsonl";
 fn destination_label(destination: &str) -> String {
     if destination.starts_with("codebase:") {
         "codebase".to_owned()
-    } else if destination.starts_with("company:") {
+    } else if destination.starts_with("company:")
+        || destination.starts_with(crate::selection::COMPANY_ISSUER_DESTINATION)
+    {
         "company".to_owned()
     } else {
         destination.to_owned()

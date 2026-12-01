@@ -648,6 +648,12 @@ pub fn cached_company_id(cache_root: &Path) -> Option<String> {
         .filter(|value: &String| !value.is_empty())
 }
 
+pub(crate) const COMPANY_ISSUER_DESTINATION: &str = "company-issuer:";
+
+pub(crate) fn issuer_company_scope(root: &str, company_id: &str) -> String {
+    crate::hash::sha256_text(&format!("{root}\0{company_id}"))
+}
+
 fn quoted(names: &[String]) -> String {
     names
         .iter()
@@ -677,18 +683,16 @@ pub const HOOK_UNSELECTED_NOTICE: &str = "Kinbase found no Company for this repo
 /// cache for each string.
 pub struct Scrubber {
     needles: Vec<String>,
-    selected_id: Option<String>,
+    selected_scope: Option<String>,
 }
 
 impl Scrubber {
-    pub fn new(user: &UserConfig, selected: Option<&str>) -> Self {
+    pub fn new(user: &UserConfig, selected: Option<&str>, selected_scope: Option<String>) -> Self {
         let mut needles: Vec<String> = Vec::new();
-        let mut selected_id = None;
         // The selected Company's own facts may name it; every other Company
         // is what this session must not learn of.
         for company in &user.companies {
             if Some(company.name.as_str()) == selected {
-                selected_id = cached_company_id(&company.config.cache_root);
                 continue;
             }
             needles.push(company.config.url.trim_end_matches('/').to_owned());
@@ -703,16 +707,16 @@ impl Scrubber {
         needles.dedup();
         Self {
             needles,
-            selected_id,
+            selected_scope,
         }
     }
 
     pub fn scrub(&self, text: &str) -> String {
-        let mut text = text.to_owned();
+        let mut text = replace_bound_destinations(text, self.selected_scope.as_deref());
         for needle in &self.needles {
             text = replace_word(&text, needle);
         }
-        replace_bound_destinations(&text, self.selected_id.as_deref())
+        text
     }
 
     /// Walk values before encoding so even names like `true` stay in strings.
@@ -726,31 +730,44 @@ impl Scrubber {
     }
 }
 
-/// Replace the company_id in every `company:<id>` destination other than the
-/// selected Company's. A held candidate names the Company it is bound to,
-/// and that Company's cache may be unreadable (`company-unverifiable`), so
-/// its id cannot be known as a needle; the destination's shape is enough.
-fn replace_bound_destinations(text: &str, selected_id: Option<&str>) -> String {
-    const PREFIX: &str = "company:";
+/// Held candidates may name an issuer absent from the readable caches.
+/// Redact by destination tag and reveal only the selected issuer binding.
+fn replace_bound_destinations(text: &str, selected_scope: Option<&str>) -> String {
+    const LEGACY: &str = "company:";
     let ends_id = |c: char| c.is_whitespace() || "\"'`,;()[]{}<>".contains(c);
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(at) = rest.find(PREFIX) {
+    while let Some(at) = rest.find("company") {
+        let prefix = if rest[at..].starts_with(COMPANY_ISSUER_DESTINATION) {
+            COMPANY_ISSUER_DESTINATION
+        } else if rest[at..].starts_with(LEGACY) {
+            LEGACY
+        } else {
+            let end = at + "company".len();
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+            continue;
+        };
         let before = rest[..at]
             .chars()
             .next_back()
             .or_else(|| out.chars().next_back());
-        out.push_str(&rest[..at + PREFIX.len()]);
-        rest = &rest[at + PREFIX.len()..];
+        out.push_str(&rest[..at]);
+        rest = &rest[at + prefix.len()..];
         if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            out.push_str(prefix);
             continue;
         }
         let length = rest.find(ends_id).unwrap_or(rest.len());
         let id = &rest[..length];
-        if id.is_empty() || id == "root" || Some(id) == selected_id {
+        if id.is_empty()
+            || (prefix == LEGACY && id == "root")
+            || (prefix == COMPANY_ISSUER_DESTINATION && Some(id) == selected_scope)
+        {
+            out.push_str(prefix);
             continue;
         }
-        out.push_str("[company]");
+        out.push_str("company:[company]");
         rest = &rest[length..];
     }
     out.push_str(rest);
@@ -783,7 +800,9 @@ fn replace_word(text: &str, needle: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{cached_company_id, replace_bound_destinations, replace_word};
+    use super::{
+        COMPANY_ISSUER_DESTINATION, cached_company_id, replace_bound_destinations, replace_word,
+    };
 
     #[test]
     fn a_snapshot_whose_meta_rows_were_lost_still_names_its_company() {
@@ -814,10 +833,12 @@ mod tests {
     fn scrubbing_replaces_every_bound_destination_but_the_selected_one() {
         assert_eq!(
             replace_bound_destinations(
-                "destination: company:cid-a, then company:cid-b",
-                Some("cid-b")
+                &format!(
+                    "company:cid-a, {COMPANY_ISSUER_DESTINATION}a, {COMPANY_ISSUER_DESTINATION}b"
+                ),
+                Some("b")
             ),
-            "destination: company:[company], then company:cid-b"
+            format!("company:[company], company:[company], {COMPANY_ISSUER_DESTINATION}b")
         );
         assert_eq!(
             replace_bound_destinations("company:root mycompany:cid-a company:", None),

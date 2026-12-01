@@ -1928,7 +1928,7 @@ fn build_candidate(
     // repository it came from: admission delivers it only from that
     // repository with that Company selected (see `admit_candidate`).
     let mut record = record;
-    if company_bound_to_id(destination).is_some()
+    if company_bound_to_issuer(destination).is_some()
         && let (Some(object), Some(uuid)) = (record.as_object_mut(), repository_id)
     {
         object.insert("repository_uuid".to_owned(), Value::String(uuid.to_owned()));
@@ -1938,8 +1938,7 @@ fn build_candidate(
 
 /// Where this host sends Company-labelled knowledge from this repository:
 /// the single form's `company:root`; under the named form the selected
-/// Company's id, so the candidate cannot be delivered to another one; and
-/// nowhere when no Company is selected or its id is not yet known.
+/// Company's issuer-qualified scope. An unknown scope mints no candidate.
 fn company_destination(
     launcher: &crate::launcher::Launcher,
     repository_id: Option<&str>,
@@ -1951,14 +1950,24 @@ fn company_destination(
     repository_id?;
     launcher
         .company_key_scope()
-        .map(|company_id| format!("company:{company_id}"))
+        .map(|scope| format!("{}{scope}", crate::selection::COMPANY_ISSUER_DESTINATION))
 }
 
-/// The company_id a named-form Company destination is bound to.
-fn company_bound_to_id(destination: &str) -> Option<&str> {
+fn company_bound_to_issuer(destination: &str) -> Option<&str> {
+    destination
+        .strip_prefix(crate::selection::COMPANY_ISSUER_DESTINATION)
+        .filter(|scope| {
+            scope.len() == 64
+                && scope
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+
+fn unqualified_named_company(destination: &str) -> bool {
     destination
         .strip_prefix("company:")
-        .filter(|id| *id != "root" && !id.is_empty())
+        .is_some_and(|id| id != "root" && !id.is_empty())
 }
 
 /// Remove opaque identifiers (long hex, base64-like, or digit-dense tokens)
@@ -4183,7 +4192,8 @@ pub fn destination_store(destination: &str) -> Result<crate::StoreKind, Contract
         Ok(crate::StoreKind::Personal)
     } else if destination == "company"
         || destination == "company:root"
-        || company_bound_to_id(destination).is_some()
+        || unqualified_named_company(destination)
+        || company_bound_to_issuer(destination).is_some()
     {
         Ok(crate::StoreKind::Company)
     } else if destination.starts_with("codebase:") && destination.len() > "codebase:".len() {
@@ -4657,12 +4667,15 @@ fn company_binding_holds(
             "It is delivered by a checkpoint in the repository it came from.",
         ))
     };
-    match (launcher.named_form(), company_bound_to_id(destination)) {
+    match (launcher.named_form(), company_bound_to_issuer(destination)) {
+        (false, None) if unqualified_named_company(destination) => {
+            held("its earlier Company binding does not identify an issuer")
+        }
         (false, None) => Ok(()),
         (false, Some(_)) => {
             held("it is bound to one of several Companies and this configuration names one")
         }
-        (true, None) => held("it names no Company and several are configured"),
+        (true, None) => held("its Company binding does not identify an issuer"),
         (true, Some(bound)) => {
             if launcher.company_key_scope().as_deref() != Some(bound) {
                 return held("it is bound to a Company other than the one selected here");

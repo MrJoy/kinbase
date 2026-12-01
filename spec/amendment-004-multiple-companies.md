@@ -100,22 +100,21 @@ discovery_hints = ["github.com/acme-corp/*", "gitlab.acme.example/platform/**"]
   Company other than the selected one; names appear only in `status` and `doctor`.
   Credential errors leave redaction in place for checkpoint diagnostics and
   receipts. An unreadable or invalid user config refuses before prompt capture.
-- `H-04` A Company candidate minted under the named form has destination
-  `company:<company_id>` and records its `repository_uuid`. A checkpoint admits it
-  only from that repository with that Company selected; otherwise it is held.
-  A `company:root` candidate is held under the named form. The single form's records
-  are unchanged.
+- `H-04` A Company candidate minted under the named form has a
+  `company-issuer:<binding>` destination derived from the configured root key and
+  Company ID, plus its `repository_uuid`. Admission requires the same repository
+  and issuer binding. A checkpoint holds unqualified candidates under the named
+  form. The single form's records are unchanged.
 - `H-05` `project --evidence-repo` refuses an evidence repository that resolves to a
   different Company (`company-mismatch`): a projection holds one Company view
   (amendment-001).
 
 ## 4. Stores
 
-- `P-01` Revocation watermarks are keyed by company_id under the named form. A
-  watermark recorded under the single form names no Company and carries over to
-  none: a cached snapshot that lacks a revocation may only be stale, so nothing on
-  this machine proves which Company recorded it. Each Company starts a fresh
-  watermark, which reopens more history rather than less.
+- `P-01` Named Company revocation watermarks use the same issuer-qualified
+  binding. A single-form watermark or an earlier Company-ID-only watermark
+  cannot prove the issuer. Each named Company starts a fresh watermark and
+  reopens every trace warranted by the revocation at its first observation.
 - `P-02` With no Company selected, local Company records go to a per-repository
   directory, never one shared fallback.
 

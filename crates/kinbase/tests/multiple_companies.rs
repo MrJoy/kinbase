@@ -28,6 +28,17 @@ struct Service {
     company_id: String,
 }
 
+impl Service {
+    fn candidate_destination(&self) -> String {
+        let root =
+            kinbase::crypto::PublicKey::load(&self.dir.join("company-root.pub"), "test root")
+                .unwrap()
+                .to_hex();
+        let scope = kinbase::hash::sha256_text(&format!("{root}\0{}", self.company_id));
+        format!("company-issuer:{scope}")
+    }
+}
+
 impl Drop for Service {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -51,14 +62,13 @@ fn private_dir(path: &Path) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-fn start_company(base: &Path, name: &str) -> Service {
+fn start_company(base: &Path, name: &str, company_id: String) -> Service {
     let dir = base.join(format!("service-{name}"));
     private_dir(&dir);
     let port = TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .unwrap()
         .port();
-    let company_id = format!("cid-{name}");
     let config = dir.join("kinbased.toml");
     write_private(
         &config,
@@ -127,10 +137,19 @@ impl World {
     }
 
     fn named(alpha_name: &str, beta_name: &str) -> Self {
+        Self::with_ids(
+            alpha_name,
+            beta_name,
+            format!("cid-{alpha_name}"),
+            format!("cid-{beta_name}"),
+        )
+    }
+
+    fn with_ids(alpha_name: &str, beta_name: &str, alpha_id: String, beta_id: String) -> Self {
         let temp = TempDir::new().unwrap();
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let alpha = start_company(temp.path(), alpha_name);
-        let beta = start_company(temp.path(), beta_name);
+        let alpha = start_company(temp.path(), alpha_name, alpha_id);
+        let beta = start_company(temp.path(), beta_name, beta_id);
         let world = Self {
             temp,
             alpha,
@@ -1003,6 +1022,52 @@ fn malformed_named_configs_are_refused_when_read() {
 }
 
 #[test]
+fn distinct_issuers_can_mint_bound_candidates_with_the_same_root_id() {
+    let world = World::with_ids(ALPHA, BETA, "root".to_owned(), "root".to_owned());
+    let alpha = world.repo("root-alpha", "git@github.com:alpha-org/root");
+    let beta = world.repo("root-beta", "git@github.com:beta-org/root");
+    let alpha_uuid = world.certify(&alpha, ALPHA);
+    let beta_uuid = world.certify(&beta, BETA);
+    assert_ne!(
+        world.alpha.candidate_destination(),
+        world.beta.candidate_destination()
+    );
+    for (repo, other, service, session, uuid) in [
+        (&alpha, &beta, &world.alpha, "root-alpha", alpha_uuid),
+        (&beta, &alpha, &world.beta, "root-beta", beta_uuid),
+    ] {
+        assert_eq!(world.status(repo).0, Some(0));
+        observe(
+            &world,
+            repo,
+            session,
+            "Company policy: every team must pin base images.",
+        );
+        let records =
+            fs::read_to_string(world.temp.path().join("personal/candidates.jsonl")).unwrap();
+        let candidate = records
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|record| {
+                record["session_id"] == session
+                    && record["destination"]
+                        .as_str()
+                        .is_some_and(|dest| dest.starts_with("company"))
+            })
+            .expect("a Company candidate");
+        assert_eq!(candidate["repository_uuid"], uuid);
+        assert_eq!(candidate["destination"], service.candidate_destination());
+        let local = world.hook_session(repo, "Stop", session);
+        assert!(!text(&local).contains("candidate held"), "{}", text(&local));
+        let remote = world.hook_session(other, "Stop", session);
+        assert!(
+            !text(&remote).contains(candidate["destination"].as_str().unwrap()),
+            "foreign issuer binding appeared in hook output"
+        );
+    }
+}
+
+#[test]
 fn a_company_candidate_is_delivered_only_from_its_own_repository() {
     let world = World::new();
     let alpha_repo = world.repo("alpha-cand", "git@github.com:alpha-org/cand.git");
@@ -1056,7 +1121,7 @@ fn a_company_candidate_is_delivered_only_from_its_own_repository() {
     for candidate in &company {
         assert_eq!(
             candidate["destination"],
-            format!("company:{}", world.alpha.company_id).as_str(),
+            world.alpha.candidate_destination(),
             "candidate not bound to alpha: {candidate}"
         );
         assert!(candidate["repository_uuid"].is_string(), "{candidate}");
@@ -1073,8 +1138,8 @@ fn a_company_candidate_is_delivered_only_from_its_own_repository() {
         let id = candidate["candidate_id"].as_str().unwrap();
         assert!(
             !output.contains(&format!(
-                "{id} -> company:{}: admitted",
-                world.alpha.company_id
+                "{id} -> {}: admitted",
+                world.alpha.candidate_destination()
             )),
             "delivered from the wrong repository: {output}"
         );
@@ -1225,7 +1290,7 @@ fn a_checkpoint_admits_against_the_repository_the_host_named() {
         .unwrap();
     let output = text(&child.wait_with_output().unwrap());
     assert!(
-        output.contains(&format!("company:{}", world.alpha.company_id)),
+        output.contains(&world.alpha.candidate_destination()),
         "the probe minted no alpha candidate: {output}"
     );
     assert!(

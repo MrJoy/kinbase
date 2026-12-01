@@ -32,6 +32,14 @@ pub struct CompanyAccess {
     pub url: String,
 }
 
+fn company_scope(access: &crate::config::SharedCompanyAccess) -> Option<String> {
+    let id = crate::selection::cached_company_id(&access.cache_root)?;
+    Some(crate::selection::issuer_company_scope(
+        &access.root_public_key,
+        &id,
+    ))
+}
+
 impl Launcher {
     /// Load configuration and attest descriptors. Any inherited Personal or
     /// non-allowlisted descriptor refuses here, before shared work. The first
@@ -64,7 +72,12 @@ impl Launcher {
                     }
                     _ => None,
                 };
-                crate::selection::Scrubber::new(user, selected)
+                let scope = shared
+                    .as_ref()
+                    .ok()
+                    .and_then(|config| config.company.as_ref())
+                    .and_then(company_scope);
+                crate::selection::Scrubber::new(user, selected, scope)
             });
         Ok((
             shared.map(|shared| Self::from_config(user, selection, attestation, shared)),
@@ -197,7 +210,7 @@ impl Launcher {
             return None;
         }
         let access = self.shared.company.as_ref()?;
-        crate::selection::cached_company_id(&access.cache_root)
+        company_scope(access)
     }
 
     pub fn principal_id(&self) -> &str {

@@ -1961,12 +1961,7 @@ fn company_destination(
 fn company_bound_to_issuer(destination: &str) -> Option<&str> {
     destination
         .strip_prefix(crate::selection::COMPANY_ISSUER_DESTINATION)
-        .filter(|scope| {
-            scope.len() == 64
-                && scope
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
+        .filter(|scope| crate::hash::is_sha256(scope))
 }
 
 fn unqualified_named_company(destination: &str) -> bool {
@@ -3138,10 +3133,10 @@ fn reserve_nonce(
             match std::fs::read(journal.marker_path("nonce_reservation")) {
                 Ok(bytes) => Some(
                     crate::json::parse_strict_value(&bytes)
-                        .map_err(|_| company_journal_mismatch())?,
+                        .map_err(|_| company_journal_mismatch(journal))?,
                 ),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(_) => return Err(company_journal_mismatch()),
+                Err(_) => return Err(company_journal_mismatch(journal)),
             }
         } else {
             journal.read("nonce_reservation")
@@ -3151,7 +3146,7 @@ fn reserve_nonce(
         };
         let Some(canonical) = crate::json::get_str(&marker, "event_canonical") else {
             return if named_company {
-                Err(company_journal_mismatch())
+                Err(company_journal_mismatch(journal))
             } else {
                 Ok(None)
             };
@@ -3394,7 +3389,7 @@ fn commit_company(
         && (crate::json::get_str(record, "destination") != Some(journal.destination.as_str())
             || candidate_digest(record)? != payload_digest)
     {
-        return Err(company_journal_mismatch());
+        return Err(company_journal_mismatch(journal));
     }
     let (_bytes, event) = reserve_nonce(
         launcher,
@@ -3523,12 +3518,20 @@ fn commit_company(
     Ok(summary)
 }
 
-fn company_journal_mismatch() -> ContractError {
+fn company_journal_mismatch(journal: &FanoutJournal) -> ContractError {
+    let candidate_id = journal
+        .candidate_id
+        .strip_prefix("cand_")
+        .filter(|id| crate::hash::is_sha256(id));
     ContractError::integrity(
         "DIGEST_MISMATCH",
         "Company journal does not match its bound candidate or event",
         "Preserve the journal and inspect it locally before retrying admission.",
     )
+    .with_detail(json!({
+        "candidate_id": candidate_id.map(|_| &journal.candidate_id),
+        "journal_marker": "nonce_reservation.json",
+    }))
 }
 
 fn validate_company_reservation(
@@ -3544,7 +3547,7 @@ fn validate_company_reservation(
         || field("payload_digest") != Some(payload_digest)
         || field("event_digest") != Some(sha256_text(canonical).as_str())
     {
-        return Err(company_journal_mismatch());
+        return Err(company_journal_mismatch(journal));
     }
     if field("repository_uuid") != Some(repository_uuid) {
         return company_candidate_held("its journal does not establish this repository");
@@ -3585,7 +3588,7 @@ mod company_write_boundary_tests {
     fn a_company_reservation_must_match_the_candidate_binding_and_bytes() {
         let journal = FanoutJournal {
             dir: std::path::PathBuf::new(),
-            candidate_id: "candidate".to_owned(),
+            candidate_id: format!("cand_{}", "b".repeat(64)),
             destination: format!(
                 "{}{}",
                 crate::selection::COMPANY_ISSUER_DESTINATION,
@@ -3617,12 +3620,13 @@ mod company_write_boundary_tests {
         ] {
             let mut incomplete = marker.clone();
             incomplete.as_object_mut().unwrap().remove(key);
-            assert_eq!(
+            let error =
                 validate_company_reservation(&incomplete, &journal, "repo-a", "payload", canonical)
-                    .unwrap_err()
-                    .code,
-                "DIGEST_MISMATCH"
-            );
+                    .unwrap_err();
+            assert_eq!(error.code, "DIGEST_MISMATCH");
+            let detail = error.detail.unwrap();
+            assert_eq!(detail["candidate_id"], journal.candidate_id);
+            assert_eq!(detail["journal_marker"], "nonce_reservation.json");
         }
     }
 }

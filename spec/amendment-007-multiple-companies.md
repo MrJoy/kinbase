@@ -101,7 +101,8 @@ discovery_hints = ["github.com/acme-corp/*", "gitlab.acme.example/platform/**"]
   Credential errors leave redaction in place for checkpoint diagnostics and
   receipts. An unreadable or invalid user config refuses before prompt capture
   with a fixed hook diagnostic. Detailed configuration errors are available in
-  the terminal.
+  the terminal. Redaction treats other Company names as whole words, so short
+  names that are also common words can mask ordinary text in hook output.
 - `H-04` A Company candidate minted under the named form has a
   `company-issuer:<binding>` destination derived from the configured root key and
   Company ID, plus its `repository_uuid`. Admission requires the same repository

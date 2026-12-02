@@ -825,6 +825,12 @@ fn an_invalid_user_config_refuses_a_hook_prompt_before_recording_it() {
     let assert_refused = || {
         let hook = world.hook_envelope(&repo, "UserPromptSubmit", true, &envelope);
         assert_eq!(hook.status.code(), Some(4), "{}", text(&hook));
+        let result: Value = serde_json::from_slice(&hook.stdout).unwrap();
+        assert_eq!(result["error"]["code"], "CONFIG_INVARIANT");
+        assert_eq!(
+            result["error"]["message"],
+            "Kinbase could not load the user configuration for this hook"
+        );
         assert!(!text(&hook).contains("fixture-secret-do-not-capture"));
         assert!(
             !world
@@ -835,6 +841,19 @@ fn an_invalid_user_config_refuses_a_hook_prompt_before_recording_it() {
         );
         assert!(!world.temp.path().join("state-home").exists());
     };
+    assert_refused();
+    world.write_config("");
+    let path = world.config_dir().join("config.toml");
+    let named_config = fs::read_to_string(&path).unwrap();
+    write_private(
+        &path,
+        named_config
+            .replace(
+                &format!("[companies.{ALPHA}]"),
+                "[companies.'invalid name']",
+            )
+            .as_bytes(),
+    );
     assert_refused();
 
     // An inaccessible configuration path must not become Codebase-only.

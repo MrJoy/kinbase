@@ -45,7 +45,7 @@ impl Launcher {
     /// non-allowlisted descriptor refuses here, before shared work. The first
     /// load in a process attests; later loads reuse that launch-time record.
     pub fn load() -> Result<Self, ContractError> {
-        let (user, selection, attestation) = Self::prepare()?;
+        let (user, selection, attestation) = Self::prepare(crate::config::load_user_config()?)?;
         let shared = Self::load_shared(user.as_ref())?;
         Ok(Self::from_config(user, selection, attestation, shared))
     }
@@ -60,7 +60,15 @@ impl Launcher {
         ),
         ContractError,
     > {
-        let (user, selection, attestation) = Self::prepare()?;
+        let user = crate::config::load_user_config().map_err(|_| {
+            // No parsed configuration exists to identify protected strings.
+            ContractError::refused(
+                "CONFIG_INVARIANT",
+                "Kinbase could not load the user configuration for this hook",
+                "Run kinbase doctor in a terminal to inspect the configuration error.",
+            )
+        })?;
+        let (user, selection, attestation) = Self::prepare(user)?;
         let shared = Self::load_shared(user.as_ref());
         let scrubber = user
             .as_ref()
@@ -85,8 +93,9 @@ impl Launcher {
         ))
     }
 
-    fn prepare() -> Result<(Option<UserConfig>, crate::selection::Outcome, Value), ContractError> {
-        let mut user = crate::config::load_user_config()?;
+    fn prepare(
+        mut user: Option<UserConfig>,
+    ) -> Result<(Option<UserConfig>, crate::selection::Outcome, Value), ContractError> {
         let selection = match user.as_mut() {
             Some(user) => crate::selection::apply(user),
             None => crate::selection::Outcome::Single,

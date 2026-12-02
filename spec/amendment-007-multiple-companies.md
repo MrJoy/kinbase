@@ -99,12 +99,16 @@ discovery_hints = ["github.com/acme-corp/*", "gitlab.acme.example/platform/**"]
 - `H-03` Hook output carries no Company name, URL, cache path or company_id of a
   Company other than the selected one; names appear only in `status` and `doctor`.
   Credential errors leave redaction in place for checkpoint diagnostics and
-  receipts. An unreadable or invalid user config refuses before prompt capture.
+  receipts. An unreadable or invalid user config refuses before prompt capture
+  with a fixed hook diagnostic. Detailed configuration errors are available in
+  the terminal.
 - `H-04` A Company candidate minted under the named form has a
   `company-issuer:<binding>` destination derived from the configured root key and
   Company ID, plus its `repository_uuid`. Admission requires the same repository
-  and issuer binding. A checkpoint holds unqualified candidates under the named
-  form. The single form's records are unchanged.
+  and issuer binding at the Company write, including journal retries and delivery
+  of apology Unknowns. Earlier named journal records without a repository binding
+  stay pending. A checkpoint holds unqualified candidates under the named form.
+  The single form's records are unchanged.
 - `H-05` `project --evidence-repo` refuses an evidence repository that resolves to a
   different Company (`company-mismatch`): a projection holds one Company view
   (amendment-001).

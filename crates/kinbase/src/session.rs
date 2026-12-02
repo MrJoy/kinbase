@@ -3519,17 +3519,17 @@ fn commit_company(
 }
 
 fn company_journal_mismatch(journal: &FanoutJournal) -> ContractError {
-    let candidate_id = journal
-        .candidate_id
+    let candidate_id = journal.candidate_id.as_str();
+    let valid_candidate_id = candidate_id
         .strip_prefix("cand_")
-        .filter(|id| crate::hash::is_sha256(id));
+        .is_some_and(crate::hash::is_sha256);
     ContractError::integrity(
         "DIGEST_MISMATCH",
         "Company journal does not match its bound candidate or event",
         "Preserve the journal and inspect it locally before retrying admission.",
     )
     .with_detail(json!({
-        "candidate_id": candidate_id.map(|_| &journal.candidate_id),
+        "candidate_id": valid_candidate_id.then_some(candidate_id),
         "journal_marker": "nonce_reservation.json",
     }))
 }

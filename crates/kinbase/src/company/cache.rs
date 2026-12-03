@@ -809,7 +809,8 @@ impl Cache {
         crate::paths::ensure_private_dir(&repository_dir, "Company repository cache")?;
         let path = repository_dir.join("certificate.json");
         let relative = format!("repositories/{uuid}/certificate.json");
-        if path.exists() {
+        let installed = path.exists();
+        if installed {
             let existing_bytes =
                 crate::paths::read_bounded(&path, 64 * 1024, "cached certificate")?;
             let existing_document = crate::json::parse_strict_value(&existing_bytes).map_err(|error| {
@@ -824,7 +825,22 @@ impl Cache {
                 ));
             }
             enforce_certificate_file_mode(&path)?;
-        } else {
+        }
+        let record_index = || -> Result<_, ContractError> {
+            connection
+                .execute(
+                    "INSERT OR IGNORE INTO certificates(repository_uuid, document, digest, installed_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![uuid, crate::json::record_text(document)?, digest, now],
+                )
+                .map_err(sqlite_error("install certificate"))
+        };
+        let transactional = !connection.is_autocommit();
+        if transactional {
+            // Enrollment rolls back its pin and index if the atomic file
+            // write fails. Write the file last so an index error leaves none.
+            record_index()?;
+        }
+        if !installed {
             crate::paths::write_atomic(&path, certificate_bytes, 0o600, true).map_err(|error| {
                 if error.code == "DIGEST_MISMATCH" {
                     ContractError::integrity(
@@ -837,12 +853,9 @@ impl Cache {
                 }
             })?;
         }
-        connection
-            .execute(
-                "INSERT OR IGNORE INTO certificates(repository_uuid, document, digest, installed_at) VALUES (?1, ?2, ?3, ?4)",
-                params![uuid, crate::json::record_text(document)?, digest, now],
-            )
-            .map_err(sqlite_error("install certificate"))?;
+        if !transactional {
+            record_index()?;
+        }
         Ok(json!({
             "repository_uuid": uuid,
             "certificate_digest": digest,
@@ -1692,6 +1705,51 @@ mod snapshot_guard_tests {
         assert_eq!(cache.certificate(&uuid).unwrap().unwrap().1, digest);
         assert_eq!(cache.pins().len(), 1);
         install(&original).unwrap();
+    }
+
+    #[test]
+    fn enrollment_handles_index_failure_and_retries_an_interrupted_install() {
+        let dir = tempfile::tempdir().expect("dir");
+        let cache = Cache::open(dir.path()).expect("cache");
+        let key = PrivateKey::generate();
+        let root = key.public();
+        let uuid = uuid::Uuid::new_v4().to_string();
+        let now = "2026-12-03T00:00:00.000Z";
+        let origin = "github.com/acme/repo";
+        let document = key
+            .sign_document(
+                "repo-certificate",
+                &json!({
+                    "schema": crate::model::CERTIFICATE_SCHEMA,
+                    "repository_uuid": uuid,
+                    "company_id": "acme",
+                    "issued_at": now,
+                }),
+            )
+            .unwrap();
+        let bytes = crate::json::record_bytes(&document).unwrap();
+        let install = || cache.install_enrollment(&document, &bytes, &root, origin, origin, now);
+        let db = cache.connection().unwrap();
+        db.execute_batch("CREATE TEMP TRIGGER refuse_index BEFORE INSERT ON certificates BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;").unwrap();
+        assert!(install().is_err());
+        assert!(cache.certificate(&uuid).unwrap().is_none());
+        assert!(cache.pins().is_empty());
+        db.execute_batch("DROP TRIGGER refuse_index").unwrap();
+
+        // A crash after the file write can leave that file without either
+        // SQLite record. Explicit enrollment must recover the same digest.
+        cache
+            .install_certificate(&document, &bytes, Some(&root), now)
+            .unwrap();
+        db.execute(
+            "DELETE FROM certificates WHERE repository_uuid = ?1",
+            [&uuid],
+        )
+        .unwrap();
+        assert!(cache.pins().is_empty());
+        install().unwrap();
+        assert_eq!(cache.pins().len(), 1);
+        assert_eq!(cache.certificate_claims(&uuid).unwrap().len(), 2);
     }
 }
 

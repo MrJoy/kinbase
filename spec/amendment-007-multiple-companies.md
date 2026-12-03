@@ -155,6 +155,9 @@ certificate stays held for the old UUID, which nothing points at.
 - Reinstalling a certificate cannot clear a recorded issuer revocation or replace
   a different certificate for the same UUID. Follow the steward's recovery or
   lineage process before reenrollment.
+- If `repo init` is interrupted after writing the certificate but before the pin
+  commits, retry with the same steward certificate. The file alone cannot
+  authorize access.
 - Deleting a Company's `cache_root` is the purge. Personal-store keys that name
   its issuer binding or repository UUIDs remain. A `company forget <name>` command is a
   follow-up.

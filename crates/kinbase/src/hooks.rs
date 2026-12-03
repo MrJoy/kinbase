@@ -1290,6 +1290,9 @@ fn session_start(
     // session would bury the one that matters.
     state.selection_notice = match &launcher.selection {
         crate::selection::Outcome::Refused(_) => Some(crate::selection::HOOK_REFUSED_NOTICE),
+        crate::selection::Outcome::Withheld { .. } => {
+            Some(crate::selection::HOOK_ENROLLMENT_NOTICE)
+        }
         crate::selection::Outcome::Unselected
             if cwd.join(".kin").join(crate::codebase::CONFIG_FILE).exists() =>
         {

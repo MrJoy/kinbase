@@ -5432,6 +5432,7 @@ nonce_retention_seconds = 1300
             receipt,
             &service.root.public(),
             &now,
+            None,
         )
         .expect("one full refresh follows the refused receipt");
         assert_eq!(stored["schema"], "kinbase-snapshot/1");

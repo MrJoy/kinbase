@@ -1336,9 +1336,11 @@ impl UserConfig {
     /// Derive the immutable shared-process configuration. Reads every token
     /// and key file under the cli.md file rules; contents are held in memory
     /// only. The Personal data root is deliberately not representable here.
-    pub fn shared(&self) -> Result<SharedConfig, ContractError> {
-        let _ = self.oidc()?;
-        let company = match &self.company {
+    pub(crate) fn shared(&self, include_company: bool) -> Result<SharedConfig, ContractError> {
+        if include_company {
+            let _ = self.oidc()?;
+        }
+        let company = match self.company.as_ref().filter(|_| include_company) {
             None => None,
             Some(company) => {
                 let facts_token = TokenRecord::load(&company.facts_token_file, "facts token")?;

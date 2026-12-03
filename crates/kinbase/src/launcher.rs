@@ -46,7 +46,7 @@ impl Launcher {
     /// load in a process attests; later loads reuse that launch-time record.
     pub fn load() -> Result<Self, ContractError> {
         let (user, selection, attestation) = Self::prepare(crate::config::load_user_config()?)?;
-        let shared = Self::load_shared(user.as_ref())?;
+        let shared = Self::load_shared(user.as_ref(), &selection)?;
         Ok(Self::from_config(user, selection, attestation, shared))
     }
 
@@ -69,7 +69,7 @@ impl Launcher {
             )
         })?;
         let (user, selection, attestation) = Self::prepare(user)?;
-        let shared = Self::load_shared(user.as_ref());
+        let shared = Self::load_shared(user.as_ref(), &selection);
         let scrubber = user
             .as_ref()
             .filter(|user| !user.companies.is_empty())
@@ -115,9 +115,20 @@ impl Launcher {
         Ok((user, selection, fd_attestation))
     }
 
-    fn load_shared(user: Option<&UserConfig>) -> Result<SharedConfig, ContractError> {
+    fn load_shared(
+        user: Option<&UserConfig>,
+        selection: &crate::selection::Outcome,
+    ) -> Result<SharedConfig, ContractError> {
+        use crate::selection::Outcome;
         match user {
-            Some(user) => user.shared(),
+            Some(user) => user.shared(matches!(
+                selection,
+                Outcome::Single
+                    | Outcome::Selected {
+                        enrollment: Some(_),
+                        ..
+                    }
+            )),
             None => Ok(crate::config::codebase_only_shared()),
         }
     }
@@ -170,9 +181,13 @@ impl Launcher {
             })
             .collect();
         let (outcome, reason, remediation) = match &self.selection {
-            crate::selection::Outcome::Selected { name, reason } => {
+            crate::selection::Outcome::Selected { name, reason, .. } => {
                 (json!({"selected": name}), *reason, None)
             }
+            crate::selection::Outcome::Withheld { name, reason, enrollment } => (
+                json!({"selected": name, "enrollment": enrollment}), *reason,
+                Some("Run `kinbase repo init --repo . --certificate <steward-file>` to enroll this repository, or ask the Company steward to resolve a revoked or conflicting binding.".to_owned()),
+            ),
             crate::selection::Outcome::Unselected => (
                 Value::String("none".to_owned()),
                 "no-evidence",
@@ -201,6 +216,13 @@ impl Launcher {
         self.user
             .as_ref()
             .is_some_and(|user| !user.companies.is_empty())
+    }
+
+    pub(crate) fn enrollment(&self) -> Option<&crate::selection::Enrollment> {
+        match &self.selection {
+            crate::selection::Outcome::Selected { enrollment, .. } => enrollment.as_ref(),
+            _ => None,
+        }
     }
 
     /// The refusal this invocation's Company selection ended in, if any.
@@ -285,6 +307,11 @@ impl Launcher {
         };
         let root = access.root_key()?;
         let cache = Cache::open(&access.cache_root)?;
+        if self.enrollment().is_some() {
+            cache
+                .check_observed_issuer(&access.root_public_key)
+                .map_err(crate::repository::named_enrollment_error)?;
+        }
         let client = Client::from_user_config(
             &access.url,
             access.facts_token.clone(),
@@ -309,10 +336,13 @@ impl Launcher {
         let Some(access) = &self.shared.company else {
             return Ok(None);
         };
-        Ok(Some((
-            Cache::open_for_read(&access.cache_root)?,
-            access.root_key()?,
-        )))
+        let cache = Cache::open_for_read(&access.cache_root)?;
+        if self.enrollment().is_some() {
+            cache
+                .check_observed_issuer(&access.root_public_key)
+                .map_err(crate::repository::named_enrollment_error)?;
+        }
+        Ok(Some((cache, access.root_key()?)))
     }
 
     /// Company cache for a command that records something in it.

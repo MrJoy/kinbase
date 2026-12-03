@@ -330,6 +330,9 @@ pub fn project_with(
         &as_of.as_of,
     ) {
         Ok((cursor, source)) => json!({"status": "ok", "source": source, "cursor": cursor}),
+        Err(error) if launcher.named_form() && error.code == "REPO_UNCERTIFIED" => {
+            return Err(error);
+        }
         Err(error) => json!({
             "status": "withheld",
             "code": error.code,

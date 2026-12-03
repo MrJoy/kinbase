@@ -12,7 +12,7 @@ which carries one organization's rulings into another's coding sessions, or swap
 
 This candidate adds a named form, `[companies.<name>]`, and one rule: **the launcher
 selects at most one Company per invocation, from the repository the invocation acts
-on, and selection only narrows.** Everything after selection is today's
+on, and selection only narrows.** After verifying enrollment, requests use the
 single-Company product, so the ratified "one externally configured Company root"
 (architecture.md, "Trust and key lifecycle") holds per repository and per invocation. Whenever
 the evidence on this machine does not point at exactly one configured Company, the
@@ -83,18 +83,31 @@ discovery_hints = ["github.com/acme-corp/*", "gitlab.acme.example/platform/**"]
   refuses (`company-unverifiable`). A repository without an origin contributes
   no hint or pin evidence and can still be selected by a verifying certificate.
   A failed Git origin lookup refuses selection even if a certificate verifies.
-- `S-05` Selection grants no trust. The selected Company's build_trust still checks
-  signature, pins, revocation and freshness, and fails closed as today.
+- `S-05` Selection grants no Company access. Before the named launcher reads a
+  facts credential or refreshes a snapshot, it verifies the installed certificate
+  against the selected root and checks the certificate UUID and digest against
+  the existing canonical or legacy pin. Missing, conflicting, unreadable, or
+  known-revoked bindings withhold access. With no Git origin, explicit installation
+  pins the local Git common directory shared by linked worktrees. Removing an
+  enrolled origin does not inherit an originless binding.
 - `S-06` `repo issue --company <name>` refuses `certified-elsewhere` when another
   configured Company holds or pins the repository, and `company-ambiguous` when
   another Company's `discovery_hints` match its origin: S-03 would refuse to install
   the certificate it issued.
+- `S-07` Named `repo issue` uses the configured administrative credential.
+  `repo init` takes the steward certificate from outside the worktree, verifies
+  and installs it, and records the pin locally. Any snapshot refresh follows
+  that installation through the normal repository gate. An existing certificate
+  and matching pin continue to work. An older certificate without a pin requires
+  explicit reinstall. For a new OIDC gateway enrollment without an existing
+  login, obtain the certificate from the steward, install it, then sign in.
 
 ## 3. Hosts and sessions
 
 - `H-01` Hooks need no reinstall: dispatch selects by the envelope `cwd`.
-- `H-02` A refused or empty selection never blocks the host. SessionStart projects no
-  Company or trusted Codebase facts, adds a constant notice to the context, and on
+- `H-02` A refused or empty selection or an unverified enrollment never blocks the
+  host. SessionStart projects no Company or trusted Codebase facts in these cases,
+  adds a constant notice to the context, and on
   Claude a constant `systemMessage` the person sees.
 - `H-03` Hook output carries no Company name, URL, cache path or company_id of a
   Company other than the selected one; names appear only in `status` and `doctor`.
@@ -135,6 +148,10 @@ certificate stays held for the old UUID, which nothing points at.
 - `certified-elsewhere` is a client-side check over this machine's caches; a Company
   server still certifies a UUID it did not mint. Server-side mint-only issuance is a
   follow-up.
+- Named clients refuse an issuer revocation already known locally, and do not
+  cache facts from a refresh that reports the issuer revoked. The repository
+  certificate has no independent online revocation or lease protocol. Server-side
+  repository ACLs and process isolation are separate changes.
 - Deleting a Company's `cache_root` is the purge. Personal-store keys that name
   its issuer binding or repository UUIDs remain. A `company forget <name>` command is a
   follow-up.

@@ -1754,6 +1754,24 @@ pub fn build_trust(
         }
     }
     let hint_uuid = repo.uuid_hint().map(str::to_owned);
+    let enrollment = if let Some(company) = launcher
+        .user
+        .as_ref()
+        .and_then(|user| user.company.as_ref())
+        && launcher.enrollment().is_some()
+    {
+        let checked = crate::selection::verify_enrollment(company, repo, None)
+            .map_err(named_enrollment_error)?;
+        if launcher
+            .enrollment()
+            .is_some_and(|enrolled| checked.company_id != enrolled.company_id)
+        {
+            return Err(named_enrollment_error("binding-conflict"));
+        }
+        Some(checked)
+    } else {
+        None
+    };
     let now = resolve_trust_clock(launcher, repo, as_of)?;
     // An offline read uses the cache as it is (and creates none); only an
     // online read opens the Company client, whose signing key it may mint.
@@ -1767,9 +1785,20 @@ pub fn build_trust(
             .map(|(cache, root)| (cache, root, None))
     };
     let Some((mut cache, company_root, client)) = company else {
+        if let crate::selection::Outcome::Withheld { enrollment, .. } = &launcher.selection {
+            trust.certificate_reason = format!("Company enrollment withheld ({enrollment})");
+            if *enrollment == "binding-conflict" {
+                trust.pin_state = "conflict".to_owned();
+            }
+        }
         if let Some(uuid) = hint_uuid {
             trust.repository_uuid = Some(uuid.clone());
-            trust.certificate_reason = "Codebase-only mode: no user config, so no certificate or root key resolves; events count as UNVERIFIED".to_owned();
+            if !matches!(
+                launcher.selection,
+                crate::selection::Outcome::Withheld { .. }
+            ) {
+                trust.certificate_reason = "Codebase-only mode: no user config, so no certificate or root key resolves; events count as UNVERIFIED".to_owned();
+            }
             trust.unknowns.push(certificate_unknown(&uuid, &now));
         }
         return Ok(trust);
@@ -1791,16 +1820,21 @@ pub fn build_trust(
         trust.company_query_attempted = true;
         // The certified identity if we have it, otherwise the configured hint:
         // either way the service filters to the direction that governs here.
-        let asking_as = trust
-            .repository_uuid
-            .clone()
+        let asking_as = enrollment
+            .as_ref()
+            .map(|verified| verified.repository_uuid.clone())
             .or_else(|| repo.uuid_hint().map(str::to_owned))
             .unwrap_or_default();
-        let known = cache.known_content_digest(&if asking_as.is_empty() {
+        let facts_scope = if asking_as.is_empty() {
             String::new()
         } else {
             format!("repository:{asking_as}")
-        });
+        };
+        let known = if enrollment.is_some() {
+            cache.known_enrollment_content_digest(&facts_scope)
+        } else {
+            cache.known_content_digest(&facts_scope)
+        };
         let snapshot = match client.as_ref() {
             Some(client) => client.refresh_for(&asking_as, known.as_deref()),
             None => Err(ContractError::internal(
@@ -1811,15 +1845,24 @@ pub fn build_trust(
             Ok(refresh) => {
                 trust.company_reachable = Some(true);
                 let stored = match client.as_ref() {
-                    Some(client) => {
-                        store_refresh(client, &mut cache, &asking_as, refresh, &company_root, &now)
-                            .map(|_| ())
-                    }
+                    Some(client) => store_refresh(
+                        client,
+                        &mut cache,
+                        &asking_as,
+                        refresh,
+                        &company_root,
+                        &now,
+                        enrollment.as_ref(),
+                    )
+                    .map(|_| ()),
                     None => Err(ContractError::internal(
                         "an online read has a Company client",
                     )),
                 };
                 if let Err(error) = stored {
+                    if enrollment.is_some() && error.code == "REPO_UNCERTIFIED" {
+                        return Err(error);
+                    }
                     crate::output::diagnostic("snapshot-refused", serde_json::to_value(&error).unwrap_or_else(|_| json!({"code": "RUN_INTEGRITY_FAILED", "message": "snapshot refusal detail was unreadable", "remediation": "Preserve the receipt.", "retryable": false, "evidence_id": "err_snapshot_refused"})));
                 }
             }
@@ -1979,14 +2022,20 @@ pub fn build_trust(
                 legacy.clone()
             };
             if !hint.is_empty() && trust.certificate_valid {
-                match cache.pin_origin(
-                    &hint,
-                    &legacy,
-                    &uuid,
-                    trust.certificate_digest.as_deref().unwrap_or_default(),
-                    &trust.authority_cursor,
-                    &now,
-                )? {
+                let digest = trust.certificate_digest.as_deref().unwrap_or_default();
+                let pin = if enrollment.is_some() {
+                    cache.carry_origin_pin(
+                        &hint,
+                        &legacy,
+                        &uuid,
+                        digest,
+                        &trust.authority_cursor,
+                        &now,
+                    )
+                } else {
+                    cache.pin_origin(&hint, &legacy, &uuid, digest, &trust.authority_cursor, &now)
+                };
+                match pin? {
                     crate::company::cache::PinOutcome::Pinned => {
                         trust.pin_state = "pinned".to_owned()
                     }
@@ -2070,20 +2119,39 @@ pub(crate) fn store_refresh(
     refresh: SnapshotRefresh,
     root: &PublicKey,
     now: &str,
+    enrollment: Option<&crate::selection::Enrollment>,
 ) -> Result<Value, ContractError> {
+    let verify_scope = |document: &Value| {
+        if let Some(binding) = enrollment
+            && (crate::json::get_str(document, "company_id") != Some(&binding.company_id)
+                || crate::json::get_str(document, "facts_scope")
+                    != Some(format!("repository:{}", binding.repository_uuid).as_str()))
+        {
+            return Err(named_enrollment_error("binding-conflict"));
+        }
+        Ok(())
+    };
+    let store_snapshot = |cache: &mut crate::company::cache::Cache, snapshot: &Value| {
+        verify_scope(snapshot)?;
+        match enrollment {
+            Some(binding) => cache.store_named_snapshot(snapshot, root, now, binding),
+            None => cache.store_snapshot(snapshot, root, now),
+        }
+    };
     let receipt = match refresh {
         SnapshotRefresh::Snapshot(snapshot) => {
-            cache.store_snapshot(&snapshot, root, now)?;
+            store_snapshot(cache, &snapshot)?;
             return Ok(snapshot);
         }
         SnapshotRefresh::Unchanged(receipt) => receipt,
     };
+    verify_scope(&receipt)?;
     match cache.store_unchanged(&receipt, root, now) {
         Ok(()) => Ok(receipt),
         Err(error) if error.code == "DIGEST_MISMATCH" => {
             match client.refresh_for(repository_uuid, None)? {
                 SnapshotRefresh::Snapshot(snapshot) => {
-                    cache.store_snapshot(&snapshot, root, now)?;
+                    store_snapshot(cache, &snapshot)?;
                     Ok(snapshot)
                 }
                 // refresh_for refuses a receipt to a request that offered no
@@ -2108,6 +2176,20 @@ pub fn ensure_authority_snapshot_for(
     requested_cursor: Option<&str>,
     as_of: &str,
 ) -> Result<(String, &'static str), ContractError> {
+    let repository_uuid = match launcher
+        .enrollment()
+        .map(|enrollment| enrollment.repository_uuid.as_str())
+    {
+        Some(enrolled) if repository_uuid.is_empty() || repository_uuid == enrolled => enrolled,
+        Some(_) => {
+            return Err(ContractError::user_action(
+                "REPO_UNCERTIFIED",
+                "authority refresh names a different repository",
+                "Run the command from the enrolled repository it acts on.",
+            ));
+        }
+        None => repository_uuid,
+    };
     let Some(mut company) = launcher.company()? else {
         return Err(ContractError::degraded(
             "CACHE_EXPIRED",
@@ -2143,7 +2225,11 @@ pub fn ensure_authority_snapshot_for(
     {
         return Ok((cached_cursor, "cache"));
     }
-    let known = company.cache.known_content_digest(&wanted_scope);
+    let known = if launcher.enrollment().is_some() {
+        company.cache.known_enrollment_content_digest(&wanted_scope)
+    } else {
+        company.cache.known_content_digest(&wanted_scope)
+    };
     match company
         .client
         .refresh_for(repository_uuid, known.as_deref())
@@ -2156,6 +2242,7 @@ pub fn ensure_authority_snapshot_for(
                 refresh,
                 &company.root,
                 &now,
+                launcher.enrollment(),
             )?;
             let cursor = crate::json::get_str(&answer, "authority_cursor")
                 .map(str::to_owned)
@@ -2326,40 +2413,75 @@ pub fn issue_certificate(
             crate::error::ExitCode::IntegrityFailure,
         ));
     }
-    let Some(access) = &launcher.shared.company else {
-        return Err(ContractError::user_action(
-            "REPO_UNCERTIFIED",
-            "no Company access is configured; a certificate request needs the launcher user config",
-            "Create the user config with [company] url, facts_token_file, root_public_key_file, cache_root and an admin_token_file.",
-        ));
+    let client = if named {
+        let user = launcher
+            .user
+            .as_ref()
+            .ok_or_else(|| ContractError::invariant("no user config for repository issuance"))?;
+        let company = user.company.as_ref().ok_or_else(|| {
+            ContractError::invariant("no selected Company for repository issuance")
+        })?;
+        let admin_path = company
+            .admin_token_file
+            .as_ref()
+            .ok_or_else(issuance_requires_admin)?;
+        if std::env::var_os("KINBASE_CLIENT_KEY_FD").is_some() {
+            return Err(ContractError::invariant(
+                "KINBASE_CLIENT_KEY_FD carries one client key and is refused with [companies.<name>]",
+            ));
+        }
+        crate::company::client::Client::from_user_config(
+            &company.url,
+            crate::config::TokenRecord::load(admin_path, "administrative token")?,
+            crate::crypto::PrivateKey::load_or_generate(&company.client_key_file, "client key")?,
+            Some(PublicKey::load(
+                &company.root_public_key_file,
+                "Company root public key",
+            )?),
+            company.cache_root.clone(),
+            company.allow_non_loopback,
+            Some(user),
+        )?
+    } else {
+        let Some(access) = &launcher.shared.company else {
+            return Err(ContractError::user_action(
+                "REPO_UNCERTIFIED",
+                "no Company access is configured; a certificate request needs the launcher user config",
+                "Create the user config with [company] url, facts_token_file, root_public_key_file, cache_root and an admin_token_file.",
+            ));
+        };
+        if access.url.trim_end_matches('/') != company_url.trim_end_matches('/') {
+            return Err(ContractError::refused(
+                "CONFIG_INVARIANT",
+                "--company differs from the configured Company endpoint",
+                "Pass the endpoint configured in the user config; worktree or argv values cannot introduce endpoints.",
+            ));
+        }
+        let admin = access
+            .admin_token
+            .clone()
+            .ok_or_else(issuance_requires_admin)?;
+        crate::company::client::Client::from_user_config(
+            &access.url,
+            admin,
+            access.client_key()?,
+            Some(access.root_key()?),
+            access.cache_root.clone(),
+            access.allow_non_loopback,
+            launcher.user.as_ref(),
+        )?
     };
-    if !named && access.url.trim_end_matches('/') != company_url.trim_end_matches('/') {
-        return Err(ContractError::refused(
-            "CONFIG_INVARIANT",
-            "--company differs from the configured Company endpoint",
-            "Pass the endpoint configured in the user config; worktree or argv values cannot introduce endpoints.",
-        ));
-    }
-    let Some(admin) = access.admin_token.clone() else {
-        return Err(ContractError::refused(
-            "AUTHORITY_SCOPE_DENIED",
-            "certificate issuance requires the administrative token capability",
-            "Ask the Company steward to issue the certificate, or configure admin_token_file.",
-        ));
+    // The service's existing issuance index uses legacy discovery keys.
+    let hint = if named {
+        crate::selection::git_origin(&repo.root)
+            .map_err(|_| named_enrollment_error("unverifiable"))?
+            .map(|(_, legacy)| legacy)
+            .unwrap_or_default()
+    } else {
+        crate::codebase::git(&repo.root, &["remote", "get-url", "origin"])
+            .map(|remote| legacy_normalize_hint(&remote))
+            .unwrap_or_default()
     };
-    let client = crate::company::client::Client::from_user_config(
-        &access.url,
-        admin,
-        access.client_key()?,
-        Some(access.root_key()?),
-        access.cache_root.clone(),
-        access.allow_non_loopback,
-        launcher.user.as_ref(),
-    )?;
-    let hint = crate::codebase::git(&repo.root, &["remote", "get-url", "origin"])
-        // The service's existing issuance index uses legacy discovery keys.
-        .map(|remote| legacy_normalize_hint(&remote))
-        .unwrap_or_default();
     let existing_uuid = repo.uuid_hint().map(str::to_owned);
     // An origin-less repository has no discovery hint. Sending "" made the
     // service treat every such repository as one: it answered the second
@@ -2387,6 +2509,14 @@ pub fn issue_certificate(
     });
     crate::output::emit(&result, json_output);
     Ok(())
+}
+
+fn issuance_requires_admin() -> ContractError {
+    ContractError::refused(
+        "AUTHORITY_SCOPE_DENIED",
+        "certificate issuance requires the administrative token capability",
+        "Ask the Company steward to issue the certificate, or configure admin_token_file.",
+    )
 }
 
 /// The most a steward certificate file may hold.
@@ -2437,6 +2567,26 @@ pub fn init(
         .with_detail(json!({"collisions": collisions, "planned_paths": planned})));
     }
     let init_clock = crate::time::proof_clock().as_of;
+    let named_enrollment = if launcher.named_form() {
+        let company = launcher
+            .user
+            .as_ref()
+            .and_then(|user| user.company.as_ref())
+            .ok_or_else(|| {
+                ContractError::user_action(
+                    "REPO_UNCERTIFIED",
+                    "no selected Company can install this certificate",
+                    "Use a certificate signed by a configured Company steward.",
+                )
+            })?;
+        let (hint, legacy) =
+            crate::selection::enrollment_pin(&repo).map_err(named_enrollment_error)?;
+        let root = PublicKey::load(&company.root_public_key_file, "Company root public key")?;
+        let cache = crate::company::cache::Cache::open(&company.cache_root)?;
+        Some((cache, root, hint, legacy))
+    } else {
+        None
+    };
     if let Some(existing) = &repo.config {
         let offered = crate::json::get_str(&document, "repository_uuid").unwrap_or_default();
         if offered != existing.repository_uuid_hint.as_str() {
@@ -2445,7 +2595,9 @@ pub fn init(
             // steward-owned identity Unknown is opened in the cache so every
             // later status reports it until a signed lineage/move event.
             let pinned = existing.repository_uuid_hint.clone();
-            if let Ok(Some((cache, _root))) = launcher.company_cache_for_write() {
+            if !launcher.named_form()
+                && let Ok(Some((cache, _root))) = launcher.company_cache_for_write()
+            {
                 let _ = cache.set_meta(
                     &format!("certificate_identity_conflict:{pinned}"),
                     &format!("{offered}:{}", crate::json::digest(&document)),
@@ -2465,15 +2617,37 @@ pub fn init(
             })));
         }
     }
-    let authority_snapshot = ensure_authority_snapshot(&launcher, None, &init_clock);
-    let Some((cache, root)) = launcher.company_cache()? else {
-        return Err(ContractError::user_action(
-            "REPO_UNCERTIFIED",
-            "no Company root or cache is configured to verify and install the certificate",
-            "Create the launcher user config with [company] root_public_key_file and cache_root first.",
-        ));
+    let mut authority_snapshot = None;
+    let installed = if let Some((cache, root, hint, legacy)) = named_enrollment {
+        cache
+            .check_enrollment_issuer(&root, &document)
+            .map_err(named_enrollment_error)?;
+        let uuid = crate::json::get_str(&document, "repository_uuid").unwrap_or_default();
+        let digest = crate::json::digest(&document);
+        if cache.enrollment_pin_conflicts(&hint, &legacy, uuid, &digest)? {
+            return Err(named_enrollment_error("binding-conflict"));
+        }
+        let installed = cache.install_certificate(&document, &bytes, Some(&root), &init_clock)?;
+        if cache.enrollment_conflicts(uuid, &digest)?
+            || matches!(
+                cache.pin_origin(&hint, &legacy, uuid, &digest, "0", &init_clock)?,
+                crate::company::cache::PinOutcome::Conflict { .. }
+            )
+        {
+            return Err(named_enrollment_error("binding-conflict"));
+        }
+        installed
+    } else {
+        authority_snapshot = Some(ensure_authority_snapshot(&launcher, None, &init_clock));
+        let Some((cache, root)) = launcher.company_cache()? else {
+            return Err(ContractError::user_action(
+                "REPO_UNCERTIFIED",
+                "no Company root or cache is configured to verify and install the certificate",
+                "Create the launcher user config with [company] root_public_key_file and cache_root first.",
+            ));
+        };
+        cache.install_certificate(&document, &bytes, Some(&root), &init_clock)?
     };
-    let installed = cache.install_certificate(&document, &bytes, Some(&root), &init_clock)?;
     let uuid = crate::json::get_str(&installed, "repository_uuid")
         .unwrap_or_default()
         .to_owned();
@@ -2554,6 +2728,15 @@ pub fn init(
         worktree_paths_written.push(".gitattributes".to_owned());
     }
     worktree_paths_written.sort();
+    if launcher.named_form() {
+        // Re-enter through the normal gate after the certificate, pin, and
+        // repository hint are installed. Initialization itself needs no facts
+        // credential and still succeeds when the refresh is unavailable.
+        crate::selection::set_target(crate::selection::Target::Repo(repo.root.clone()));
+        authority_snapshot = Some(Launcher::load().and_then(|enrolled| {
+            ensure_authority_snapshot_for(&enrolled, &uuid, None, &init_clock)
+        }));
+    }
     let result = json!({
         "status": "repo-initialized",
         "repository_uuid": uuid,
@@ -2566,12 +2749,21 @@ pub fn init(
         "commit_only": [format!(".kin/{}", crate::codebase::CONFIG_FILE), ".kin/events/".to_owned(), ".kin/manifests/".to_owned(), ".gitattributes".to_owned()],
         "trust_on_first_use": false,
         "authority_snapshot": match &authority_snapshot {
-            Ok((cursor, source)) => json!({"cursor": cursor, "source": source}),
-            Err(error) => json!({"source": "unavailable", "error": {"code": error.code, "message": error.message, "remediation": error.remediation}}),
+            Some(Ok((cursor, source))) => json!({"cursor": cursor, "source": source}),
+            Some(Err(error)) => json!({"source": "unavailable", "error": {"code": error.code, "message": error.message, "remediation": error.remediation}}),
+            None => Value::Null,
         }
     });
     crate::output::emit(&result, json_output);
     Ok(())
+}
+
+pub(crate) fn named_enrollment_error(reason: &'static str) -> ContractError {
+    ContractError::user_action(
+        "REPO_UNCERTIFIED",
+        format!("Company enrollment withheld ({reason})"),
+        "Ask the Company steward to verify the certificate and repository binding.",
+    )
 }
 
 fn planned_init_paths(repo: &Repository) -> Vec<String> {

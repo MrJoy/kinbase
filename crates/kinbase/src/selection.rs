@@ -43,11 +43,28 @@ pub enum Outcome {
     /// The single `[company]` form, or no Company configured at all.
     Single,
     /// The named form selected this Company.
-    Selected { name: String, reason: &'static str },
+    Selected {
+        name: String,
+        reason: &'static str,
+        enrollment: Option<Enrollment>,
+    },
+    /// Evidence identified a Company, but cannot authorize its access.
+    Withheld {
+        name: String,
+        reason: &'static str,
+        enrollment: &'static str,
+    },
     /// The named form found no Company for this target.
     Unselected,
     /// The named form refused to choose.
     Refused(Refusal),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Enrollment {
+    pub repository_uuid: String,
+    pub company_id: String,
+    pub certificate_digest: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +95,7 @@ impl Refusal {
 pub struct Evidence {
     pub repository_uuid: Option<String>,
     pub origin: Option<String>,
+    legacy_origin: Option<String>,
     pub origin_unreadable: bool,
     pub holders: Vec<String>,
     pub hint_matches: Vec<String>,
@@ -113,7 +131,7 @@ impl Evidence {
 }
 
 static TARGET: Mutex<Option<Target>> = Mutex::new(None);
-static RESOLVED: Mutex<Option<(Target, Outcome, Evidence)>> = Mutex::new(None);
+static RESOLVED: Mutex<Option<(Target, Vec<NamedCompany>, Outcome)>> = Mutex::new(None);
 
 /// Name what this invocation acts on. Called by the CLI once arguments are
 /// parsed and by hook dispatch once the envelope names its `cwd`; until then
@@ -143,19 +161,17 @@ pub fn apply(user: &mut UserConfig) -> Outcome {
         return Outcome::Single;
     }
     let target = target();
-    let cached = RESOLVED
-        .lock()
-        .ok()
-        .and_then(|slot| slot.clone())
-        .filter(|(resolved_for, _, _)| *resolved_for == target);
-    let (outcome, _) = match cached {
-        Some((_, outcome, evidence)) => (outcome, evidence),
+    let cached = RESOLVED.lock().ok().and_then(|slot| slot.clone()).filter(
+        |(resolved_for, companies, _)| *resolved_for == target && companies == &user.companies,
+    );
+    let outcome = match cached {
+        Some((_, _, outcome)) => outcome,
         None => {
-            let (outcome, evidence) = resolve(user, &target);
+            let (outcome, _) = resolve(user, &target);
             if let Ok(mut slot) = RESOLVED.lock() {
-                *slot = Some((target.clone(), outcome.clone(), evidence.clone()));
+                *slot = Some((target, user.companies.clone(), outcome.clone()));
             }
-            (outcome, evidence)
+            outcome
         }
     };
     user.company = match &outcome {
@@ -175,7 +191,34 @@ pub fn resolve(user: &UserConfig, target: &Target) -> (Outcome, Evidence) {
     match target {
         Target::Repo(repo) => {
             let evidence = gather(&user.companies, repo);
-            (decide(user, &evidence, None), evidence)
+            let outcome = match decide(user, &evidence, None) {
+                Outcome::Selected { name, reason, .. } => {
+                    let company = user.companies.iter().find(|company| company.name == name);
+                    match company.and_then(|company| {
+                        crate::codebase::Repository::discover(repo)
+                            .ok()
+                            .map(|repo| {
+                                if repo.uuid_hint() != evidence.repository_uuid.as_deref() {
+                                    return Err("unverifiable");
+                                }
+                                verify_enrollment(&company.config, &repo, Some(&evidence))
+                            })
+                    }) {
+                        Some(Ok(enrollment)) => Outcome::Selected {
+                            name,
+                            reason,
+                            enrollment: Some(enrollment),
+                        },
+                        enrollment => Outcome::Withheld {
+                            name,
+                            reason,
+                            enrollment: enrollment.and_then(Result::err).unwrap_or("unverifiable"),
+                        },
+                    }
+                }
+                outcome => outcome,
+            };
+            (outcome, evidence)
         }
         Target::Named { name, repo } => {
             let evidence = gather(&user.companies, repo);
@@ -259,6 +302,10 @@ pub fn resolve(user: &UserConfig, target: &Target) -> (Outcome, Evidence) {
         }
         Target::Install { repo, certificate } => {
             let mut evidence = gather(&user.companies, repo);
+            if certificate.is_null() {
+                // repo init will report its own file/parse error.
+                return (Outcome::Unselected, evidence);
+            }
             let signer = PublicKey::verify_document("repo-certificate", certificate);
             let mut signers = Vec::new();
             for company in &user.companies {
@@ -350,6 +397,7 @@ fn checked(user: &UserConfig, name: &str, reason: &'static str) -> Outcome {
     Outcome::Selected {
         name: name.to_owned(),
         reason,
+        enrollment: None,
     }
 }
 
@@ -439,15 +487,14 @@ pub fn gather(companies: &[NamedCompany], repo: &Path) -> Evidence {
         return evidence;
     };
     evidence.repository_uuid = repository.uuid_hint().map(str::to_owned);
-    let legacy_origin = match git_origin(&repository.root) {
+    match git_origin(&repository.root) {
         Ok(Some((canonical, legacy))) => {
             evidence.origin = Some(canonical);
-            Some(legacy)
+            evidence.legacy_origin = Some(legacy);
         }
-        Ok(None) => None,
+        Ok(None) => {}
         Err(()) => {
             evidence.origin_unreadable = true;
-            None
         }
     };
     for company in companies {
@@ -462,7 +509,10 @@ pub fn gather(companies: &[NamedCompany], repo: &Path) -> Evidence {
         match cache_evidence(
             &company.config,
             evidence.repository_uuid.as_deref(),
-            evidence.origin.as_deref().zip(legacy_origin.as_deref()),
+            evidence
+                .origin
+                .as_deref()
+                .zip(evidence.legacy_origin.as_deref()),
         ) {
             Ok((holds, pins)) => {
                 if holds {
@@ -478,7 +528,7 @@ pub fn gather(companies: &[NamedCompany], repo: &Path) -> Evidence {
     evidence
 }
 
-fn git_origin(repo: &Path) -> Result<Option<(String, String)>, ()> {
+pub(crate) fn git_origin(repo: &Path) -> Result<Option<(String, String)>, ()> {
     let output =
         crate::codebase::git_output(repo, &["remote", "get-url", "origin"]).map_err(|_| ())?;
     match output.status.code() {
@@ -497,6 +547,90 @@ fn git_origin(repo: &Path) -> Result<Option<(String, String)>, ()> {
         }
         _ => Err(()),
     }
+}
+
+/// An originless checkout can be enrolled explicitly, but removing an origin
+/// or copying its UUID must not pick up an existing authorization.
+pub(crate) fn enrollment_pin(
+    repo: &crate::codebase::Repository,
+) -> Result<(String, String), &'static str> {
+    let origin = git_origin(&repo.root).map_err(|_| "unverifiable")?;
+    enrollment_pin_for(repo, origin)
+}
+
+fn enrollment_pin_for(
+    repo: &crate::codebase::Repository,
+    origin: Option<(String, String)>,
+) -> Result<(String, String), &'static str> {
+    use std::os::unix::fs::MetadataExt as _;
+    const LOCAL_PIN: &str = "local-originless:";
+    if let Some(origin) = origin {
+        if origin.0.starts_with(LOCAL_PIN) || origin.1.starts_with(LOCAL_PIN) {
+            return Err("unverifiable");
+        }
+        return Ok(origin);
+    }
+    let git = repo.common_dir.canonicalize().map_err(|_| "unverifiable")?;
+    let metadata = git.metadata().map_err(|_| "unverifiable")?;
+    let mut identity = git.as_os_str().as_encoded_bytes().to_vec();
+    identity.extend(metadata.dev().to_be_bytes());
+    identity.extend(metadata.ino().to_be_bytes());
+    let key = format!("{LOCAL_PIN}{}", crate::hash::sha256_bytes(&identity));
+    Ok((key.clone(), key))
+}
+
+pub(crate) fn verify_enrollment(
+    company: &CompanyConfig,
+    repo: &crate::codebase::Repository,
+    expected: Option<&Evidence>,
+) -> Result<Enrollment, &'static str> {
+    use crate::company::cache::{Cache, pin_bindings};
+    let uuid = repo.uuid_hint().ok_or("certificate-required")?;
+    let origin = git_origin(&repo.root).map_err(|_| "unverifiable")?;
+    if let Some(expected) = expected
+        && expected
+            .origin
+            .as_deref()
+            .zip(expected.legacy_origin.as_deref())
+            != origin
+                .as_ref()
+                .map(|(hint, legacy)| (hint.as_str(), legacy.as_str()))
+    {
+        return Err("unverifiable");
+    }
+    let (hint, legacy) = enrollment_pin_for(repo, origin)?;
+    let cache = Cache::open_for_enrollment(&company.cache_root).map_err(|_| "unverifiable")?;
+    let connection = cache.connection.as_ref().ok_or("pin-required")?;
+    let pins = pin_bindings(connection, &hint, &legacy).map_err(|_| "unverifiable")?;
+    if pins.is_empty() {
+        return Err("pin-required");
+    }
+    let (certificate, digest) = cache
+        .certificate(uuid)
+        .map_err(|_| "unverifiable")?
+        .ok_or("certificate-required")?;
+    crate::company::cache::validate_certificate(&certificate).map_err(|_| "unverifiable")?;
+    let root = PublicKey::load(&company.root_public_key_file, "Company root public key")
+        .map_err(|_| "unverifiable")?;
+    if crate::json::get_str(&certificate, "repository_uuid") != Some(uuid)
+        || PublicKey::verify_document("repo-certificate", &certificate).as_ref() != Some(&root)
+        || pins
+            .iter()
+            .any(|(_, bound_uuid, bound_digest)| bound_uuid != uuid || bound_digest != &digest)
+        || cache
+            .enrollment_conflicts(uuid, &digest)
+            .map_err(|_| "unverifiable")?
+    {
+        return Err("binding-conflict");
+    }
+    cache.check_enrollment_issuer(&root, &certificate)?;
+    Ok(Enrollment {
+        repository_uuid: uuid.to_owned(),
+        company_id: crate::json::get_str(&certificate, "company_id")
+            .unwrap_or_default()
+            .to_owned(),
+        certificate_digest: digest,
+    })
 }
 
 /// Whether this Company's cache holds a verifying certificate for `uuid`
@@ -674,6 +808,7 @@ fn list(names: &[String]) -> String {
 /// Company names, ids, URLs and paths stay on the user's terminal.
 pub const HOOK_REFUSED_NOTICE: &str = "CONFIG_INVARIANT: Kinbase could not choose a Company for this repository, so no Company or trusted Codebase facts were loaded; run `kinbase status` in this repository";
 pub const HOOK_UNSELECTED_NOTICE: &str = "Kinbase found no Company for this repository; no Company facts were loaded; run `kinbase doctor --repo .` to see why";
+pub const HOOK_ENROLLMENT_NOTICE: &str = "Kinbase withheld Company facts because repository enrollment could not be verified; run `kinbase status` in this repository";
 
 /// Replace every other configured Company's name, URL, cache path and cached
 /// company_id in text bound for a hook's output. Hook output reaches the coding session and its

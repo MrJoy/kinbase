@@ -466,20 +466,18 @@ fn selection_target(command: &Command) -> Option<crate::selection::Target> {
         Command::Repo(RepoCommand::Init { repo, certificate }) => {
             // An unreadable or oversized certificate is `repo init`'s own
             // refusal to make; this read stops at the same ceiling.
-            match crate::paths::read_bounded(
+            let certificate = crate::paths::read_bounded(
                 certificate,
                 crate::repository::CERTIFICATE_CEILING,
                 "certificate",
             )
             .ok()
             .and_then(|bytes| crate::json::parse_strict_value(&bytes).ok())
-            {
-                Some(certificate) => Some(Target::Install {
-                    repo: repo.clone(),
-                    certificate,
-                }),
-                None => Some(Target::Repo(repo.clone())),
-            }
+            .unwrap_or(serde_json::Value::Null);
+            Some(Target::Install {
+                repo: repo.clone(),
+                certificate,
+            })
         }
         Command::Repo(RepoCommand::PublishManifest { repo }) => Some(Target::Repo(repo.clone())),
         Command::Status { repo: r, .. }

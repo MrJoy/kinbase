@@ -29,6 +29,16 @@ struct Service {
 }
 
 impl Service {
+    fn snapshot_requests(&self) -> i64 {
+        let db = rusqlite::Connection::open(self.dir.join("company.sqlite3")).unwrap();
+        db.query_row(
+            "SELECT count(*) FROM usage_events WHERE action = 'recall.snapshot'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
     fn candidate_destination(&self) -> String {
         let root =
             kinbase::crypto::PublicKey::load(&self.dir.join("company-root.pub"), "test root")
@@ -84,6 +94,7 @@ fn start_company(base: &Path, name: &str, company_id: String) -> Service {
              default_fact_freshness_seconds = 3600\n\
              candidate_lifetime_seconds = 900\n\
              clock_skew_seconds = 300\n\
+             record_usage = true\n\
              nonce_retention_seconds = 604800\n",
             dir = dir.display(),
         )
@@ -447,6 +458,111 @@ fn each_repository_is_served_by_the_company_its_evidence_names() {
 }
 
 #[test]
+fn discovery_without_enrollment_does_not_contact_the_company() {
+    let world = World::new();
+    let repo = world.repo("hint-only", "git@github.com:alpha-org/uninitialized.git");
+    let beta = world.repo("enrolled-beta", "git@github.com:beta-org/enrolled.git");
+    world.certify(&beta, BETA);
+    let cache = world.temp.path().join(format!("cache-{ALPHA}"));
+    let beta_requests = world.beta.snapshot_requests();
+    assert!(
+        beta_requests > 0,
+        "enrolled positive control did not fetch a snapshot"
+    );
+
+    let (_, status) = world.status(&repo);
+    assert!(
+        !cache.exists(),
+        "a hint alone created a Company cache: {status}"
+    );
+    assert_eq!(
+        status["company_selection"]["outcome"]["enrollment"],
+        "certificate-required"
+    );
+
+    let hook = world.hook(&repo, "SessionStart", true);
+    assert!(hook.status.success(), "{}", text(&hook));
+    let hook: Value = serde_json::from_slice(&hook.stdout).unwrap();
+    assert_eq!(hook["background_verification_started"], false);
+    assert!(!cache.exists(), "the hook created a Company cache");
+    assert_eq!(world.alpha.snapshot_requests(), 0);
+    assert_eq!(world.beta.snapshot_requests(), beta_requests);
+}
+
+#[test]
+fn named_enrollment_can_bootstrap_without_a_fact_credential() {
+    let world = World::new();
+    let repo = world.repo("bootstrap", "git@github.com:alpha-org/bootstrap.git");
+    let token = world.alpha.dir.join("facts.token");
+    let saved = world.alpha.dir.join("saved-facts.token");
+    fs::rename(&token, &saved).unwrap();
+    let uuid = world.certify(&repo, ALPHA);
+    assert_eq!(world.alpha.snapshot_requests(), 0);
+    assert_eq!(world.beta.snapshot_requests(), 0);
+
+    fs::rename(&saved, &token).unwrap();
+    let (code, status) = world.status(&repo);
+    assert_eq!(code, Some(0), "{status}");
+    assert_eq!(status["status"], "certified");
+    assert_eq!(status["repository_uuid"], uuid);
+    assert_eq!(world.alpha.snapshot_requests(), 1);
+    assert_eq!(world.beta.snapshot_requests(), 0);
+}
+
+#[test]
+fn an_enrolled_origin_mismatch_or_observed_issuer_revocation_denies_fact_refresh() {
+    use kinbase::company::cache::Cache;
+    use kinbase::crypto::PrivateKey;
+
+    let world = World::new();
+    let repo = world.repo("enrolled-alpha", "git@github.com:alpha-org/enrolled.git");
+    world.certify(&repo, ALPHA);
+    let before = world.alpha.snapshot_requests();
+    assert!(before > 0);
+    let change_origin = |url: &str| {
+        let mut git = Command::new("git");
+        git.args(["remote", "set-url", "origin", url])
+            .current_dir(&repo);
+        world.isolate(&mut git);
+        assert!(git.status_alone().unwrap().success());
+    };
+    change_origin("git@github.com:alpha-org/other.git");
+    let (_, denied) = world.status(&repo);
+    assert_eq!(
+        denied["company_selection"]["outcome"]["enrollment"],
+        "pin-required"
+    );
+    assert_eq!(world.alpha.snapshot_requests(), before);
+    assert_eq!(world.beta.snapshot_requests(), 0);
+
+    change_origin("git@github.com:alpha-org/enrolled.git");
+    let cache = world.temp.path().join(format!("cache-{ALPHA}"));
+    let mut cache = Cache::open(&cache).unwrap();
+    let root =
+        PrivateKey::load(&world.alpha.dir.join("company-root.key"), "fixture issuer").unwrap();
+    let now = kinbase::time::now_rfc3339_millis();
+    let mut snapshot = cache.snapshot().unwrap().unwrap();
+    snapshot.as_object_mut().unwrap().remove("signature");
+    snapshot["revocations"] = serde_json::json!([kinbase::reducer::Revocation::of_key(
+        root.public().to_hex(),
+        "100".to_owned(),
+        now.clone()
+    )]);
+    let snapshot = root.sign_document("receipt", &snapshot).unwrap();
+    cache
+        .store_snapshot(&snapshot, &root.public(), &now)
+        .unwrap();
+
+    let (_, denied) = world.status(&repo);
+    assert_eq!(
+        denied["company_selection"]["outcome"]["enrollment"],
+        "issuer-revoked"
+    );
+    assert_eq!(world.alpha.snapshot_requests(), before);
+    assert_eq!(world.beta.snapshot_requests(), 0);
+}
+
+#[test]
 fn a_worktree_uuid_cannot_carry_one_companys_certificate_into_anothers_repository() {
     let world = World::new();
     let alpha_repo = world.repo("alpha-src", "git@github.com:alpha-org/src.git");
@@ -599,13 +715,15 @@ fn unreadable_evidence_refuses_rather_than_falls_through() {
 fn a_missing_git_origin_still_allows_selection_by_certificate() {
     let world = World::new();
     let repo = world.repo("local-only", "git@github.com:alpha-org/local.git");
-    world.certify(&repo, ALPHA);
     let mut git = Command::new("git");
     git.args(["remote", "remove", "origin"]).current_dir(&repo);
     world.isolate(&mut git);
     assert!(git.status_alone().unwrap().success());
+    world.certify(&repo, ALPHA);
 
-    let (_, status) = world.status(&repo);
+    let (code, status) = world.status(&repo);
+    assert_eq!(code, Some(0));
+    assert_eq!(status["status"], "certified");
     not_a_selection_refusal(&status);
     let selection = &status["company_selection"];
     assert_eq!(selection["outcome"]["selected"], ALPHA, "{status}");

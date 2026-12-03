@@ -186,7 +186,7 @@ impl Launcher {
             }
             crate::selection::Outcome::Withheld { name, reason, enrollment } => (
                 json!({"selected": name, "enrollment": enrollment}), *reason,
-                Some("Run `kinbase repo init --repo . --certificate <steward-file>` to enroll this repository, or ask the Company steward to resolve a revoked or conflicting binding.".to_owned()),
+                Some(crate::repository::named_enrollment_remediation(enrollment).to_owned()),
             ),
             crate::selection::Outcome::Unselected => (
                 Value::String("none".to_owned()),

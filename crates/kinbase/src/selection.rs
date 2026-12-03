@@ -161,11 +161,12 @@ pub fn apply(user: &mut UserConfig) -> Outcome {
         return Outcome::Single;
     }
     let target = target();
-    let cached = RESOLVED.lock().ok().and_then(|slot| slot.clone()).filter(
-        |(resolved_for, companies, _)| *resolved_for == target && companies == &user.companies,
-    );
+    let cached = RESOLVED.lock().ok().and_then(|slot| {
+        let (resolved_for, companies, outcome) = slot.as_ref()?;
+        (resolved_for == &target && companies == &user.companies).then(|| outcome.clone())
+    });
     let outcome = match cached {
-        Some((_, _, outcome)) => outcome,
+        Some(outcome) => outcome,
         None => {
             let (outcome, _) = resolve(user, &target);
             if let Ok(mut slot) = RESOLVED.lock() {

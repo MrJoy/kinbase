@@ -104,17 +104,35 @@ impl Cache {
                 .any(|claim| crate::json::get_str(claim, "digest") != Some(digest)))
     }
 
-    pub(crate) fn enrollment_pin_conflicts(
+    pub(crate) fn install_enrollment(
         &self,
+        document: &Value,
+        bytes: &[u8],
+        root: &PublicKey,
         hint: &str,
         legacy: &str,
-        uuid: &str,
-        digest: &str,
-    ) -> Result<bool, ContractError> {
-        Ok(pin_bindings(self.connection()?, hint, legacy)
-            .map_err(sqlite_error("read enrollment pins"))?
-            .iter()
-            .any(|(_, pinned_uuid, pinned_digest)| pinned_uuid != uuid || pinned_digest != digest))
+        now: &str,
+    ) -> Result<Value, ContractError> {
+        self.in_write_transaction("install enrollment", |cache| {
+            cache
+                .check_enrollment_issuer(root, document)
+                .map_err(crate::repository::named_enrollment_error)?;
+            let uuid = crate::json::get_str(document, "repository_uuid").unwrap_or_default();
+            let digest = crate::json::digest(document);
+            if cache.enrollment_conflicts(uuid, &digest)?
+                || matches!(
+                    cache.pin_origin(hint, legacy, uuid, &digest, "0", now)?,
+                    PinOutcome::Conflict { .. }
+                )
+            {
+                return Err(crate::repository::named_enrollment_error(
+                    "binding-conflict",
+                ));
+            }
+            // The pin and index share the writer transaction. Install the
+            // file only after every binding conflict has been checked.
+            cache.install_certificate(document, bytes, Some(root), now)
+        })
     }
 
     pub(crate) fn check_enrollment_issuer(
@@ -1052,7 +1070,7 @@ impl Cache {
         if let (Some(outcome), _) = check_existing(self.connection()?)? {
             return Ok(outcome);
         }
-        self.in_write_transaction("pin origin", |cache| {
+        let record_pin = |cache: &Self| {
             let connection = cache.connection()?;
             let (outcome, carries_legacy) = check_existing(connection)?;
             if let Some(outcome) = outcome {
@@ -1072,7 +1090,12 @@ impl Cache {
             } else {
                 PinOutcome::Pinned
             })
-        })
+        };
+        if self.connection()?.is_autocommit() {
+            self.in_write_transaction("pin origin", record_pin)
+        } else {
+            record_pin(self)
+        }
     }
 
     pub fn pins(&self) -> Vec<Value> {
@@ -1619,6 +1642,56 @@ mod snapshot_guard_tests {
             cache.check_observed_issuer(&root.to_hex()),
             Err("issuer-revoked")
         );
+    }
+
+    #[test]
+    fn rejected_enrollment_preserves_the_certificate_and_pin_across_reissue() {
+        let dir = tempfile::tempdir().expect("dir");
+        let cache = Cache::open(dir.path()).expect("cache");
+        let key = PrivateKey::generate();
+        let root = key.public();
+        let uuid = uuid::Uuid::new_v4().to_string();
+        let origin = "github.com/acme/repo";
+        let sign = |issued_at: &str| {
+            key.sign_document(
+                "repo-certificate",
+                &json!({
+                    "schema": crate::model::CERTIFICATE_SCHEMA,
+                    "repository_uuid": uuid,
+                    "company_id": "acme",
+                    "issued_at": issued_at,
+                }),
+            )
+            .unwrap()
+        };
+        let now = "2026-12-01T00:00:00.000Z";
+        let original = sign(now);
+        let replacement = sign("2026-12-02T00:00:00.000Z");
+        let install = |document: &Value| {
+            cache.install_enrollment(
+                document,
+                &crate::json::record_bytes(document).unwrap(),
+                &root,
+                origin,
+                origin,
+                now,
+            )
+        };
+        let claim = format!("{SNAPSHOT_CLAIM_PREFIX}{uuid}");
+        let digest = crate::json::digest(&original);
+        cache
+            .set_meta(&claim, &crate::json::digest(&replacement))
+            .unwrap();
+        assert_eq!(install(&original).unwrap_err().code, "REPO_UNCERTIFIED");
+        assert!(cache.certificate(&uuid).unwrap().is_none());
+        assert!(cache.pins().is_empty());
+
+        cache.set_meta(&claim, &digest).unwrap();
+        install(&original).unwrap();
+        assert_eq!(install(&replacement).unwrap_err().code, "REPO_UNCERTIFIED");
+        assert_eq!(cache.certificate(&uuid).unwrap().unwrap().1, digest);
+        assert_eq!(cache.pins().len(), 1);
+        install(&original).unwrap();
     }
 }
 

@@ -2619,24 +2619,7 @@ pub fn init(
     }
     let mut authority_snapshot = None;
     let installed = if let Some((cache, root, hint, legacy)) = named_enrollment {
-        cache
-            .check_enrollment_issuer(&root, &document)
-            .map_err(named_enrollment_error)?;
-        let uuid = crate::json::get_str(&document, "repository_uuid").unwrap_or_default();
-        let digest = crate::json::digest(&document);
-        if cache.enrollment_pin_conflicts(&hint, &legacy, uuid, &digest)? {
-            return Err(named_enrollment_error("binding-conflict"));
-        }
-        let installed = cache.install_certificate(&document, &bytes, Some(&root), &init_clock)?;
-        if cache.enrollment_conflicts(uuid, &digest)?
-            || matches!(
-                cache.pin_origin(&hint, &legacy, uuid, &digest, "0", &init_clock)?,
-                crate::company::cache::PinOutcome::Conflict { .. }
-            )
-        {
-            return Err(named_enrollment_error("binding-conflict"));
-        }
-        installed
+        cache.install_enrollment(&document, &bytes, &root, &hint, &legacy, &init_clock)?
     } else {
         authority_snapshot = Some(ensure_authority_snapshot(&launcher, None, &init_clock));
         let Some((cache, root)) = launcher.company_cache()? else {
@@ -2762,8 +2745,20 @@ pub(crate) fn named_enrollment_error(reason: &'static str) -> ContractError {
     ContractError::user_action(
         "REPO_UNCERTIFIED",
         format!("Company enrollment withheld ({reason})"),
-        "Ask the Company steward to verify the certificate and repository binding.",
+        named_enrollment_remediation(reason),
     )
+}
+
+pub(crate) fn named_enrollment_remediation(reason: &str) -> &'static str {
+    match reason {
+        "issuer-revoked" => {
+            "Ask the Company steward for a replacement enrollment. Reinstalling into this cache cannot clear the recorded issuer revocation. Configure the replacement root and use a fresh cache only after the steward verifies them."
+        }
+        "certificate-required" | "pin-required" => {
+            "Run `kinbase repo init --repo . --certificate <steward-file>` to enroll this repository."
+        }
+        _ => "Ask the Company steward to verify the certificate and repository binding.",
+    }
 }
 
 fn planned_init_paths(repo: &Repository) -> Vec<String> {

@@ -348,7 +348,9 @@ fn record(
 }
 
 /// The events earlier retractions recorded, by destination.
-fn recorded_events(root: &Path) -> Result<HashMap<String, HashSet<String>>, ContractError> {
+pub(crate) fn recorded_events(
+    root: &Path,
+) -> Result<HashMap<String, HashSet<String>>, ContractError> {
     let mut recorded: HashMap<String, HashSet<String>> = HashMap::new();
     for_each_record(&root.join(RETRACTIONS), |record| {
         let Some(events) = record.get("events").and_then(Value::as_object) else {
@@ -527,7 +529,7 @@ fn str_of<'a>(record: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
 
 /// Call `visit` with each readable record of a JSONL ledger; an absent
 /// ledger has none.
-fn for_each_record(
+pub(crate) fn for_each_record(
     path: &Path,
     mut visit: impl FnMut(&Map<String, Value>),
 ) -> Result<(), ContractError> {

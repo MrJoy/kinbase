@@ -12,7 +12,12 @@
 //! and which candidate it came from), the earliest, and deletes the rest. A
 //! group is left whole when its fact has an event of another disposition,
 //! when another event names one of its events, or when an unfinished fan-out
-//! has bound one's bytes. The principal receipts that named a deleted event
+//! has bound one's bytes. An event a published manifest lists is never
+//! deleted, since fsck holds every published manifest to a subset of the
+//! local events, and the earliest of those is kept when there is one. An
+//! event an earlier retraction recorded is never the one kept, since
+//! `retract --repo` deletes it from a clone it had not visited. The principal
+//! receipts that named a deleted event
 //! name the kept one instead, with `"held": true`; every Personal receipt
 //! gains the `event_digest` a later admission reads its held event back by.
 //! Core marks a Personal fact whose statement another current fact states
@@ -50,6 +55,8 @@ struct Collapse {
     groups: usize,
     /// Of those, groups left whole, by why.
     left: BTreeMap<&'static str, usize>,
+    /// Repeats kept because a published manifest lists them.
+    kept_listed: usize,
 }
 
 impl Collapse {
@@ -59,6 +66,7 @@ impl Collapse {
             "repeated_assertions": self.groups,
             "events_to_delete": self.replaced.len(),
             "left_whole": self.left,
+            "repeats_kept_for_manifests": self.kept_listed,
         })
     }
 }
@@ -76,14 +84,24 @@ pub fn compact_facts(repos: &[PathBuf], apply: bool, json: bool) -> Result<(), C
     };
     let _admitting =
         crate::paths::lock_file(&root.join(".admission.lock"), "personal admission lock")?;
-    let personal = plan(&root.join("events"), &HashSet::new())?;
+    let recorded = crate::retract::recorded_events(&root)?;
+    let none = HashSet::new();
+    let personal = plan(
+        &root.join("events"),
+        &Protected {
+            bound: &none,
+            listed: &none,
+            recorded: recorded.get("personal").unwrap_or(&none),
+        },
+    )?;
     let mut result = json!({
         "status": if apply { "applied" } else { "planned" },
         "personal": personal.report(),
     });
     // Every repository's lock is held until its events are deleted, so no
     // admission holds an event this run deletes.
-    let mut repositories = Vec::new();
+    let mut found = Vec::new();
+    let mut named: HashMap<String, &PathBuf> = HashMap::new();
     for repo in repos {
         let repository = crate::codebase::Repository::discover(repo)?;
         let Some(uuid) = repository
@@ -97,8 +115,32 @@ pub fn compact_facts(repos: &[PathBuf], apply: bool, json: bool) -> Result<(), C
                 "Pass a repository `kinbase repo init` initialized.",
             ));
         };
+        // A second path to one repository (a linked worktree, or the same
+        // path twice) would wait on the lock the first already holds.
+        if let Some(first) = named.insert(uuid.clone(), repo) {
+            return Err(ContractError::refused(
+                "CONFIG_INVARIANT",
+                format!(
+                    "{} and {} are one repository ({uuid})",
+                    first.display(),
+                    repo.display()
+                ),
+                "Pass each repository once.",
+            ));
+        }
+        found.push((repository, uuid));
+    }
+    let mut repositories = Vec::new();
+    for (repository, uuid) in found {
         let lock = repository.admission_lock(&uuid)?;
-        let collapse = plan(&repository.kin.join("events"), &bound_digests(&repository))?;
+        let collapse = plan(
+            &repository.kin.join("events"),
+            &Protected {
+                bound: &bound_digests(&repository),
+                listed: &published_digests(&repository)?,
+                recorded: recorded.get(&format!("codebase:{uuid}")).unwrap_or(&none),
+            },
+        )?;
         repositories.push((repository, uuid, lock, collapse));
     }
     result["codebases"] = json!(
@@ -140,7 +182,7 @@ pub fn compact_facts(repos: &[PathBuf], apply: bool, json: bool) -> Result<(), C
         });
     } else {
         let mut amended = 0usize;
-        for_each_record(&decisions, |record| {
+        crate::retract::for_each_record(&decisions, |record| {
             let mut record = record.clone();
             if amend(&mut record, &stores) {
                 amended += 1;
@@ -164,8 +206,18 @@ pub fn compact_facts(repos: &[PathBuf], apply: bool, json: bool) -> Result<(), C
     Ok(())
 }
 
+/// What compaction must not delete, or must not keep, in one store.
+struct Protected<'a> {
+    /// Digests an unfinished fan-out has bound.
+    bound: &'a HashSet<String>,
+    /// Digests a published manifest lists.
+    listed: &'a HashSet<String>,
+    /// Event ids an earlier retraction recorded.
+    recorded: &'a HashSet<String>,
+}
+
 /// Group a store's events by what they assert and choose what to delete.
-fn plan(events_root: &Path, bound: &HashSet<String>) -> Result<Collapse, ContractError> {
+fn plan(events_root: &Path, protected: &Protected<'_>) -> Result<Collapse, ContractError> {
     struct Stored {
         path: PathBuf,
         kept: Kept,
@@ -228,7 +280,7 @@ fn plan(events_root: &Path, bound: &HashSet<String>) -> Result<Collapse, Contrac
             Some("named_by_another_event")
         } else if members
             .iter()
-            .any(|&index| bound.contains(&stored[index].kept.digest))
+            .any(|&index| protected.bound.contains(&stored[index].kept.digest))
         {
             Some("bound_by_unfinished_fanout")
         } else {
@@ -238,17 +290,42 @@ fn plan(events_root: &Path, bound: &HashSet<String>) -> Result<Collapse, Contrac
             *collapse.left.entry(why).or_default() += 1;
             continue;
         }
-        members.sort_by(|&left, &right| {
-            let key = |index: usize| {
-                (
-                    stored[index].event.asserted_at.as_str(),
-                    stored[index].event.event_id.as_str(),
-                )
-            };
-            key(left).cmp(&key(right))
-        });
-        let kept = stored[members[0]].kept.clone();
-        for &index in &members[1..] {
+        let key = |index: usize| {
+            (
+                stored[index].event.asserted_at.as_str(),
+                stored[index].event.event_id.as_str(),
+            )
+        };
+        let listed = |index: usize| protected.listed.contains(&stored[index].kept.digest);
+        let keepable = || {
+            members
+                .iter()
+                .copied()
+                .filter(|&index| !protected.recorded.contains(&stored[index].event.event_id))
+        };
+        let Some(keep) = keepable()
+            .filter(|&index| listed(index))
+            .min_by_key(|&index| key(index))
+            .or_else(|| keepable().min_by_key(|&index| key(index)))
+        else {
+            *collapse.left.entry("recorded_for_retraction").or_default() += 1;
+            continue;
+        };
+        let deleted: Vec<usize> = members
+            .iter()
+            .copied()
+            .filter(|&index| index != keep && !listed(index))
+            .collect();
+        if deleted.is_empty() {
+            *collapse
+                .left
+                .entry("listed_in_published_manifests")
+                .or_default() += 1;
+            continue;
+        }
+        collapse.kept_listed += members.len() - 1 - deleted.len();
+        let kept = stored[keep].kept.clone();
+        for index in deleted {
             collapse
                 .replaced
                 .insert(stored[index].event.event_id.clone(), kept.clone());
@@ -301,6 +378,25 @@ fn bound_digests(repository: &crate::codebase::Repository) -> HashSet<String> {
         }
     }
     bound
+}
+
+/// The event digests this repository's published manifests list.
+fn published_digests(
+    repository: &crate::codebase::Repository,
+) -> Result<HashSet<String>, ContractError> {
+    let mut listed = HashSet::new();
+    for file in repository.stored_manifests()? {
+        if let Ok(document) = serde_json::from_slice::<Value>(&file.bytes) {
+            listed.extend(
+                crate::json::get_array(&document, "event_digests")
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            );
+        }
+    }
+    Ok(listed)
 }
 
 /// Point a principal receipt at the event that stands for the one it named,
@@ -358,28 +454,19 @@ fn delete(paths: &[PathBuf]) -> Result<usize, ContractError> {
     Ok(deleted)
 }
 
-fn for_each_record(
-    path: &Path,
-    mut each: impl FnMut(&Map<String, Value>),
-) -> Result<(), ContractError> {
-    use std::io::BufRead as _;
-    let file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(ContractError::io("open ledger", error)),
-    };
-    for line in std::io::BufReader::new(file).split(b'\n') {
-        let line = line.map_err(|error| ContractError::io("read ledger", error))?;
-        if let Ok(record) = serde_json::from_slice::<Map<String, Value>>(&line) {
-            each(&record);
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nothing bound, listed or recorded.
+    fn nothing() -> Protected<'static> {
+        static NONE: std::sync::LazyLock<HashSet<String>> = std::sync::LazyLock::new(HashSet::new);
+        Protected {
+            bound: &NONE,
+            listed: &NONE,
+            recorded: &NONE,
+        }
+    }
 
     const UUID: &str = "01234567-89ab-cdef-0123-456789abcdef";
     const STATEMENT: &str = "The retry scheduler caps backoff at 30 seconds.";
@@ -449,7 +536,7 @@ mod tests {
         for event in [&third, &second, &other] {
             store(root.path(), event);
         }
-        let collapse = plan(&root.path().join("events"), &HashSet::new()).expect("plan");
+        let collapse = plan(&root.path().join("events"), &nothing()).expect("plan");
         assert_eq!(collapse.groups, 1);
         assert_eq!(collapse.replaced.len(), 2);
         for removed in [&second, &third] {
@@ -483,7 +570,7 @@ mod tests {
                 },
             ),
         );
-        let collapse = plan(&root.path().join("events"), &HashSet::new()).expect("plan");
+        let collapse = plan(&root.path().join("events"), &nothing()).expect("plan");
         assert_eq!(collapse.groups, 0);
         assert!(collapse.replaced.is_empty());
     }
@@ -507,7 +594,7 @@ mod tests {
                 },
             ),
         );
-        let collapse = plan(&withdrawn.path().join("events"), &HashSet::new()).expect("plan");
+        let collapse = plan(&withdrawn.path().join("events"), &nothing()).expect("plan");
         assert!(collapse.replaced.is_empty());
         assert_eq!(collapse.left.get("fact_not_current"), Some(&1));
 
@@ -528,16 +615,124 @@ mod tests {
                 },
             ),
         );
-        let collapse = plan(&named.path().join("events"), &HashSet::new()).expect("plan");
+        let collapse = plan(&named.path().join("events"), &nothing()).expect("plan");
         assert!(collapse.replaced.is_empty());
         assert_eq!(collapse.left.get("named_by_another_event"), Some(&1));
 
         let bound = tempfile::tempdir().expect("store");
         store(bound.path(), &first);
         let digest = store(bound.path(), &second);
-        let collapse = plan(&bound.path().join("events"), &HashSet::from([digest])).expect("plan");
+        let digests = HashSet::from([digest]);
+        let none = HashSet::new();
+        let collapse = plan(
+            &bound.path().join("events"),
+            &Protected {
+                bound: &digests,
+                listed: &none,
+                recorded: &none,
+            },
+        )
+        .expect("plan");
         assert!(collapse.replaced.is_empty());
         assert_eq!(collapse.left.get("bound_by_unfinished_fanout"), Some(&1));
+    }
+
+    #[test]
+    fn a_listed_event_stays_and_a_recorded_one_is_not_kept() {
+        let key = crate::crypto::PrivateKey::generate();
+        let first = event(&key, STATEMENT, "2026-12-01T00:00:00.000Z");
+        let second = event(&key, STATEMENT, "2026-12-02T00:00:00.000Z");
+        let third = event(&key, STATEMENT, "2026-12-03T00:00:00.000Z");
+        let none = HashSet::new();
+
+        // A published manifest lists the second: it stays and is kept.
+        let manifest = tempfile::tempdir().expect("store");
+        store(manifest.path(), &first);
+        let listed = HashSet::from([store(manifest.path(), &second)]);
+        store(manifest.path(), &third);
+        let collapse = plan(
+            &manifest.path().join("events"),
+            &Protected {
+                bound: &none,
+                listed: &listed,
+                recorded: &none,
+            },
+        )
+        .expect("plan");
+        assert_eq!(collapse.replaced.len(), 2);
+        for removed in [&first, &third] {
+            assert_eq!(collapse.replaced[&id(removed)].event_id, id(&second));
+        }
+
+        // Every event but one listed: those stay beside the kept one.
+        let listed = HashSet::from([
+            store(manifest.path(), &first),
+            store(manifest.path(), &second),
+        ]);
+        let collapse = plan(
+            &manifest.path().join("events"),
+            &Protected {
+                bound: &none,
+                listed: &listed,
+                recorded: &none,
+            },
+        )
+        .expect("plan");
+        assert_eq!(collapse.replaced.len(), 1);
+        assert_eq!(collapse.replaced[&id(&third)].event_id, id(&first));
+        assert_eq!(collapse.kept_listed, 1);
+
+        // Every event listed: nothing goes.
+        let all = HashSet::from([
+            store(manifest.path(), &first),
+            store(manifest.path(), &second),
+            store(manifest.path(), &third),
+        ]);
+        let collapse = plan(
+            &manifest.path().join("events"),
+            &Protected {
+                bound: &none,
+                listed: &all,
+                recorded: &none,
+            },
+        )
+        .expect("plan");
+        assert!(collapse.replaced.is_empty());
+        assert_eq!(collapse.left.get("listed_in_published_manifests"), Some(&1));
+
+        // An earlier retraction recorded the first: the second is kept.
+        let retracted = tempfile::tempdir().expect("store");
+        for event in [&first, &second, &third] {
+            store(retracted.path(), event);
+        }
+        let recorded = HashSet::from([id(&first)]);
+        let collapse = plan(
+            &retracted.path().join("events"),
+            &Protected {
+                bound: &none,
+                listed: &none,
+                recorded: &recorded,
+            },
+        )
+        .expect("plan");
+        assert_eq!(collapse.replaced.len(), 2);
+        for removed in [&first, &third] {
+            assert_eq!(collapse.replaced[&id(removed)].event_id, id(&second));
+        }
+
+        // All of them recorded: the group is left to the retraction.
+        let recorded = HashSet::from([id(&first), id(&second), id(&third)]);
+        let collapse = plan(
+            &retracted.path().join("events"),
+            &Protected {
+                bound: &none,
+                listed: &none,
+                recorded: &recorded,
+            },
+        )
+        .expect("plan");
+        assert!(collapse.replaced.is_empty());
+        assert_eq!(collapse.left.get("recorded_for_retraction"), Some(&1));
     }
 
     #[test]

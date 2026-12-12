@@ -506,3 +506,164 @@ fn a_statement_the_repository_holds_is_not_committed_again() {
     let events = events_under(&world.repo.join(".kin").join("events"));
     assert_eq!(events.len(), 1, "{events:?}");
 }
+
+fn compact(world: &Certified, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_kinbase"))
+        .current_dir(&world.repo)
+        .arg("compact-facts")
+        .args(args)
+        .args(["--json", "--repo"])
+        .arg(&world.repo)
+        .env("HOME", &world.home)
+        .env("XDG_CONFIG_HOME", &world.config_home)
+        .env("XDG_STATE_HOME", world._temp.path().join("state"))
+        .env_remove("KINBASE_COMPANY_URL")
+        .output_alone()
+        .expect("run kinbase")
+}
+
+/// Two Codebase events of one assertion, as admissions before held facts
+/// left them: the first is moved aside while the second is admitted.
+fn repeated_in_repository(world: &Certified) -> PathBuf {
+    fn restore(from: &Path, to: &Path) {
+        for entry in fs::read_dir(from).expect("aside").flatten() {
+            let target = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                fs::create_dir_all(&target).expect("shard");
+                restore(&entry.path(), &target);
+            } else {
+                fs::rename(entry.path(), target).expect("restore");
+            }
+        }
+    }
+    let statement = "The retry scheduler caps backoff at 30 seconds.";
+    observe_in(
+        world,
+        &world.repo,
+        "session-a",
+        "m1",
+        statement,
+        "repo_code",
+    );
+    let events = world.repo.join(".kin").join("events");
+    let aside = world._temp.path().join("aside");
+    fs::rename(&events, &aside).expect("aside");
+    observe_in(
+        world,
+        &world.repo,
+        "session-b",
+        "m1",
+        statement,
+        "repo_code",
+    );
+    restore(&aside, &events);
+    assert_eq!(events_under(&events).len(), 2);
+    events
+}
+
+fn compacted(output: &Output) -> Value {
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("compact JSON")
+}
+
+#[test]
+fn compaction_of_a_repository_keeps_one_event_and_repoints_its_receipts() {
+    let world = certified();
+    let events = repeated_in_repository(&world);
+
+    // One repository named twice is refused, not left waiting on its lock.
+    let twice = Command::new(env!("CARGO_BIN_EXE_kinbase"))
+        .current_dir(&world.repo)
+        .args(["compact-facts", "--json", "--repo"])
+        .arg(&world.repo)
+        .arg("--repo")
+        .arg(world.repo.join("src"))
+        .env("HOME", &world.home)
+        .env("XDG_CONFIG_HOME", &world.config_home)
+        .env_remove("KINBASE_COMPANY_URL")
+        .output_alone()
+        .expect("run kinbase");
+    assert!(!twice.status.success());
+    assert!(
+        String::from_utf8_lossy(&twice.stderr).contains("are one repository"),
+        "{}",
+        String::from_utf8_lossy(&twice.stderr)
+    );
+
+    // An unfinished fan-out binds its event: the group is left whole.
+    let sagas: Vec<PathBuf> = fs::read_dir(world.repo.join(".kin/local/journal/fanout"))
+        .expect("journal")
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(sagas.len(), 2);
+    let finished = fs::read(sagas[1].join("done.json")).expect("done");
+    fs::remove_file(sagas[1].join("done.json")).expect("unfinish");
+    let bound = compacted(&compact(&world, &[]));
+    assert_eq!(bound["codebases"][0]["events_to_delete"], 0, "{bound}");
+    assert_eq!(
+        bound["codebases"][0]["left_whole"]["bound_by_unfinished_fanout"], 1,
+        "{bound}"
+    );
+    fs::write(sagas[1].join("done.json"), finished).expect("finish");
+
+    let planned = compacted(&compact(&world, &[]));
+    assert_eq!(planned["status"], "planned");
+    assert_eq!(planned["codebases"][0]["events_to_delete"], 1, "{planned}");
+    assert_eq!(events_under(&events).len(), 2);
+
+    let applied = compacted(&compact(&world, &["--apply"]));
+    assert_eq!(applied["codebases"][0]["events_deleted"], 1, "{applied}");
+    let remaining = events_under(&events);
+    assert_eq!(remaining.len(), 1);
+    let kept = remaining[0]["event_id"].as_str().expect("event id");
+
+    let decisions =
+        fs::read_to_string(world.personal.join("proposal-decisions.jsonl")).expect("receipts");
+    let receipts: Vec<Value> = decisions
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|receipt| {
+            receipt["destination"] == format!("codebase:{REPOSITORY}")
+                && receipt["state"] == "committed"
+        })
+        .collect();
+    assert_eq!(receipts.len(), 2, "{decisions}");
+    for receipt in &receipts {
+        assert_eq!(receipt["event_id"], kept, "{receipt}");
+        let path = receipt["event_path"].as_str().expect("event path");
+        assert!(world.repo.join(path).is_file(), "{receipt}");
+    }
+    assert_eq!(
+        receipts
+            .iter()
+            .filter(|receipt| receipt["held"] == true)
+            .count(),
+        1
+    );
+
+    // The index cache and fsck agree with what is left.
+    let status = status_from(&world, &world.repo);
+    let status: Value = serde_json::from_slice(&status.stdout).expect("status JSON");
+    assert_eq!(status["event_count"], 1, "{status}");
+    let fsck = Command::new(env!("CARGO_BIN_EXE_kinbase"))
+        .current_dir(&world.repo)
+        .args(["fsck", "--json", "--repo"])
+        .arg(&world.repo)
+        .env("HOME", &world.home)
+        .env("XDG_CONFIG_HOME", &world.config_home)
+        .env_remove("KINBASE_COMPANY_URL")
+        .output_alone()
+        .expect("run fsck");
+    let fsck: Value = serde_json::from_slice(&fsck.stdout).expect("fsck JSON");
+    assert_eq!(fsck["status"], "ok", "{fsck}");
+
+    let again = compacted(&compact(&world, &[]));
+    assert_eq!(again["codebases"][0]["events_to_delete"], 0, "{again}");
+    assert_eq!(again["receipts_to_amend"], 0, "{again}");
+}

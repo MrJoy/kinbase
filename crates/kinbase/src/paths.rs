@@ -5,7 +5,7 @@
 use crate::error::ContractError;
 use std::fs;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 pub(crate) fn lock_file(path: &Path, role: &str) -> Result<fs::File, ContractError> {
@@ -131,8 +131,8 @@ pub fn reject_symlink(path: &Path, role: &str) -> Result<(), ContractError> {
     Ok(())
 }
 
-/// Create (if needed) a directory and force mode 0700; refuse symlinks and
-/// group/other-writable existing directories that cannot be tightened.
+/// Create (if needed) a directory and ensure mode 0700; refuse symlinks and
+/// existing directories with another mode that cannot be tightened.
 pub fn ensure_private_dir(path: &Path, role: &str) -> Result<(), ContractError> {
     reject_symlink(path, role)?;
     if !path.exists() {
@@ -154,6 +154,16 @@ pub fn ensure_private_dir(path: &Path, role: &str) -> Result<(), ContractError> 
             format!("{role} path is not a directory"),
             "Point the configuration at a directory.",
         ));
+    }
+    // Only chmod when the directory is not already ours at 0700. A host
+    // sandbox (Codex seatbelt) mounts `~/.config` read-only and refuses chmod
+    // even when it would be a no-op, which turned every sandboxed hook into
+    // exit 4. The owner check keeps the refusal chmod used to give for a
+    // directory owned by someone else.
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if metadata.permissions().mode() & 0o7777 == 0o700 && metadata.uid() == euid {
+        return Ok(());
     }
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|error| {
         ContractError::refused(
@@ -426,6 +436,60 @@ pub fn config_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir().join(".config"))
         .join("kinbase")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mode_of(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[test]
+    fn private_dir_tightens_any_other_mode_to_0700() {
+        // 0o1700 is 0700 plus the sticky bit: the special bits must be cleared too.
+        for mode in [0o755, 0o1700] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().join("cache");
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(mode_of(&dir), mode);
+
+            ensure_private_dir(&dir, "test cache").unwrap();
+
+            assert_eq!(mode_of(&dir), 0o700, "starting mode {mode:o}");
+        }
+    }
+
+    /// `uchg` makes chmod fail with EPERM for the owner, the same refusal a
+    /// read-only sandbox mount gives. A directory already at 0700 must pass.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn private_dir_accepts_0700_when_chmod_is_refused() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("cache");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        // Clears the flag on drop, even if an assert below panics, so TempDir can clean up.
+        struct Immutable(CString);
+        impl Drop for Immutable {
+            fn drop(&mut self) {
+                unsafe { libc::chflags(self.0.as_ptr(), 0) };
+            }
+        }
+        let flag = Immutable(CString::new(dir.as_os_str().as_bytes()).unwrap());
+        assert_eq!(
+            unsafe { libc::chflags(flag.0.as_ptr(), libc::UF_IMMUTABLE as _) },
+            0
+        );
+        assert!(fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).is_err());
+
+        ensure_private_dir(&dir, "test cache").unwrap();
+    }
 }
 
 #[cfg(test)]

@@ -148,8 +148,8 @@ fn a_statement_the_personal_store_holds_is_not_signed_again() {
     assert_eq!(second["state"], "committed", "{second}");
     assert_ne!(first["candidate_id"], second["candidate_id"]);
     assert_ne!(first["receipt_id"], second["receipt_id"]);
-    assert!(first.get("held").is_none(), "{first}");
-    assert_eq!(second["held"], true, "{second}");
+    assert!(first.get("reused").is_none(), "{first}");
+    assert_eq!(second["reused"], true, "{second}");
     assert_eq!(second["event_id"], first["event_id"]);
     assert_eq!(second["event_digest"], first["event_digest"]);
     assert_eq!(second["fact_id"], first["fact_id"]);
@@ -171,7 +171,7 @@ fn a_different_statement_is_signed_on_its_own() {
     let first = personal_receipt(&observe(&world, "session-a", STATEMENT));
     let other = "The expired-token test then failed.";
     let second = personal_receipt(&observe(&world, "session-b", other));
-    assert!(second.get("held").is_none(), "{second}");
+    assert!(second.get("reused").is_none(), "{second}");
     assert_ne!(second["event_id"], first["event_id"]);
     assert_eq!(event_count(&world.personal), 2);
 }
@@ -182,7 +182,7 @@ fn an_event_that_is_gone_is_not_held() {
     observe(&world, "session-a", STATEMENT);
     fs::remove_dir_all(world.personal.join("events")).expect("remove events");
     let second = personal_receipt(&observe(&world, "session-b", STATEMENT));
-    assert!(second.get("held").is_none(), "{second}");
+    assert!(second.get("reused").is_none(), "{second}");
     assert_eq!(event_count(&world.personal), 1);
 }
 
@@ -278,11 +278,11 @@ fn compaction_collapses_repeats_an_older_store_holds() {
         .iter()
         .find(|receipt| receipt["candidate_id"] == second["candidate_id"])
         .expect("second receipt");
-    assert_eq!(moved["held"], true);
+    assert_eq!(moved["reused"], true);
 
     // The digest it learned lets the next admission hold the event.
     let third = personal_receipt(&observe(&world, "session-c", STATEMENT));
-    assert_eq!(third["held"], true, "{third}");
+    assert_eq!(third["reused"], true, "{third}");
     assert_eq!(third["event_id"], first["event_id"]);
     assert_eq!(event_count(&world.personal), 1);
 

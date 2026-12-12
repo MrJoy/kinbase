@@ -184,7 +184,7 @@ is left whole when its fact has an event of another disposition, when another ev
 names one of its events, or when an unfinished fan-out bound one. An event a
 published manifest lists is never deleted, and the earliest of those is the one kept;
 an event an earlier retraction recorded is never the one kept. Receipts that named a
-deleted event name the kept one, with `"held": true`; Personal receipts gain
+deleted event name the kept one, with `"reused": true`; Personal receipts gain
 `event_digest`; Core marks a Personal fact that repeats a current statement
 `duplicate`. Two `--repo` paths to one repository are refused. Without `--apply` it
 reports and writes nothing.

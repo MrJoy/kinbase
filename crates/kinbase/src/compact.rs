@@ -18,7 +18,7 @@
 //! event an earlier retraction recorded is never the one kept, since
 //! `retract --repo` deletes it from a clone it had not visited. The principal
 //! receipts that named a deleted event
-//! name the kept one instead, with `"held": true`; every Personal receipt
+//! name the kept one instead, with `"reused": true`; every Personal receipt
 //! gains the `event_digest` a later admission reads its held event back by.
 //! Core marks a Personal fact whose statement another current fact states
 //! `duplicate`, the earliest staying current.
@@ -422,7 +422,7 @@ fn amend(record: &mut Map<String, Value>, stores: &HashMap<String, &Collapse>) -
                 json!(format!(".kin/events/{}", kept.relative)),
             );
         }
-        record.insert("held".to_owned(), json!(true));
+        record.insert("reused".to_owned(), json!(true));
         return true;
     }
     if !codebase
@@ -766,12 +766,12 @@ mod tests {
         assert!(amend(&mut moved, &stores));
         assert_eq!(moved["event_id"], "event_kept");
         assert_eq!(moved["event_digest"], kept.digest);
-        assert_eq!(moved["held"], true);
+        assert_eq!(moved["reused"], true);
 
         let mut learned = record(json!({"destination": "personal", "event_id": "event_kept"}));
         assert!(amend(&mut learned, &stores));
         assert_eq!(learned["event_digest"], kept.digest);
-        assert!(learned.get("held").is_none());
+        assert!(learned.get("reused").is_none());
         assert!(
             !amend(&mut learned, &stores),
             "a second pass changes nothing"

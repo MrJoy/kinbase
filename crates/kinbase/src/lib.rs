@@ -40,6 +40,7 @@ pub mod projector;
 pub mod questions;
 pub mod reducer;
 pub mod repository;
+pub mod retract;
 pub mod sandbox;
 pub mod scanner;
 pub mod score;

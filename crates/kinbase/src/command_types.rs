@@ -31,6 +31,31 @@ pub enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Withdraw what selected source prompts became: their Personal records
+    /// and facts, and their events in the Personal store and in each named
+    /// repository's Codebase store. A dry run unless `--apply`.
+    Retract {
+        /// Prompts whose first sentence opens with a harness frame (a task
+        /// notification, a subagent's hand-back), which the person never wrote.
+        #[arg(long)]
+        harness_turns: bool,
+        /// A prompt by its message id (`prompt_...`). Repeatable.
+        #[arg(long = "message")]
+        messages: Vec<String>,
+        /// Every prompt of a session. Repeatable.
+        #[arg(long = "session")]
+        sessions: Vec<String>,
+        /// A repository whose Codebase store's retracted events are deleted.
+        /// Repeatable.
+        #[arg(long = "repo")]
+        repos: Vec<PathBuf>,
+        /// Why, recorded with each retraction.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Make the changes; without it nothing is written.
+        #[arg(long)]
+        apply: bool,
+    },
     Ingest {
         source_kind: String,
         source: PathBuf,

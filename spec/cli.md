@@ -152,10 +152,19 @@ kinbase corpus rebuild --store personal|company|codebase --repo PATH
 kinbase fsck --repo PATH [--full]
 kinbase explain LOGICAL_KEY --repo PATH --decision TEXT
 kinbase project --repo PATH --task TEXT --decision TEXT --working-set ID...
+kinbase retract --harness-turns|--message ID...|--session ID... [--repo PATH...] \
+  [--reason TEXT] [--apply]
 ```
 
 `ingest` returns adapter receipt and observation/fact counts, never success by count
-alone. `explain` shows reducer steps, rejected events, current/conflict/Unknown state,
+alone. `retract` withdraws what selected source prompts became: a prompt
+whose text opens with a harness frame (`--harness-turns`), one message, or a
+whole session. It records each in the Personal store's `retractions.jsonl`, marks
+the derived Personal facts `retracted`, deletes the admitted events from the
+Personal store and from the Codebase store of each `--repo`, and removes the
+records from the Personal ledgers, keeping each replaced ledger as a dated backup
+for a week. Without `--apply` it reports and writes nothing; a Codebase store it
+reached but was not given is listed under `codebases_not_visited`. `explain` shows reducer steps, rejected events, current/conflict/Unknown state,
 and evidence that would change it. Ceiling breaches return omitted/refused counts.
 
 ## Session, candidates, and approval

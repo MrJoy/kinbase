@@ -4,6 +4,19 @@ Notable changes to Kinbase. Dates are UTC.
 
 ## Unreleased
 
+### Added
+
+- `kinbase retract` withdraws what selected source prompts became, in every
+  store this machine wrote it to. `--harness-turns` selects prompts whose text
+  opens with a harness frame, which is what earlier versions recorded as the
+  person's words; `--message` and `--session` select by id. With `--apply` it
+  appends a record per prompt to the Personal store's `retractions.jsonl`, marks
+  the derived Personal facts `retracted`, deletes the admitted events from the
+  Personal store and from the Codebase store of each `--repo`, and removes the
+  prompt's records from the Personal ledgers. The ledgers are rewritten the way
+  a dream compacts them, under the dream lease, and each replaced ledger is kept
+  as a dated backup for a week. Without `--apply` it only reports.
+
 ### Changed
 
 - A statement goes to the Company only when it claims organization-wide

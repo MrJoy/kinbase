@@ -45,6 +45,10 @@ const LEDGERS: &[&str] = &[
     "session-checkpoints.jsonl",
 ];
 
+/// Ledgers a retraction rewrites that a dream does not compact. Their
+/// replaced generations are kept and expired the same way.
+const RETRACT_ONLY_LEDGERS: &[&str] = &["proposal-decisions.jsonl", "nonce-reservations.jsonl"];
+
 /// Whether a dream is due in the Personal store at `root`: none has
 /// finished within the interval. One `stat`, so SessionEnd can ask.
 pub fn due(root: &Path) -> bool {
@@ -75,7 +79,10 @@ pub fn start_if_due(root: &Path) {
 
 /// Dream over the Personal store at `root`. `force` dreams even when one is
 /// not due.
-pub fn dream(root: &Path, force: bool) -> Result<Value, ContractError> {
+/// Take the dream lease on the Personal store at `root` without waiting:
+/// `None` when another dream (or a retraction) holds it. The lease is held
+/// until the returned file is dropped.
+pub(crate) fn try_lease(root: &Path) -> Result<Option<fs::File>, ContractError> {
     crate::paths::ensure_private_dir(root, "physical store root")?;
     let lease = fs::OpenOptions::new()
         .create(true)
@@ -84,9 +91,17 @@ pub fn dream(root: &Path, force: bool) -> Result<Value, ContractError> {
         .mode(0o600)
         .open(root.join(LEASE_FILE))
         .map_err(|error| ContractError::io("open dream lease", error))?;
+    // SAFETY: the descriptor is owned and stays open while the lease is held.
     if unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Ok(json!({"status": "busy"}));
+        return Ok(None);
     }
+    Ok(Some(lease))
+}
+
+pub fn dream(root: &Path, force: bool) -> Result<Value, ContractError> {
+    let Some(_lease) = try_lease(root)? else {
+        return Ok(json!({"status": "busy"}));
+    };
     if !force && !due(root) {
         return Ok(json!({"status": "not_due"}));
     }
@@ -130,10 +145,14 @@ fn remove_old_backups(root: &Path) -> Vec<String> {
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(stamp) = LEDGERS.iter().find_map(|ledger| {
-            name.strip_prefix(&format!("{ledger}{BACKUP_SUFFIX}"))
-                .and_then(|stamp| stamp.parse::<u64>().ok())
-        }) else {
+        let Some(stamp) = LEDGERS
+            .iter()
+            .chain(RETRACT_ONLY_LEDGERS)
+            .find_map(|ledger| {
+                name.strip_prefix(&format!("{ledger}{BACKUP_SUFFIX}"))
+                    .and_then(|stamp| stamp.parse::<u64>().ok())
+            })
+        else {
             continue;
         };
         if now.saturating_sub(stamp) >= BACKUP_RETENTION.as_secs()
@@ -153,9 +172,15 @@ fn unix_seconds() -> u64 {
         .unwrap_or(0)
 }
 
+/// Whether a record is one a retraction removes.
+pub(crate) type Removal<'a> = &'a dyn Fn(&Map<String, Value>) -> bool;
+
 /// What a dream keeps of a ledger, line by line, carrying what it has seen.
-struct Filter {
-    spec: &'static crate::ledger_index::Spec,
+struct Filter<'a> {
+    /// The ledger's identity, for compaction; `None` keeps every identity.
+    spec: Option<&'static crate::ledger_index::Spec>,
+    /// Records a retraction removes, whatever their identity.
+    remove: Option<Removal<'a>>,
     checkpoints: bool,
     seen: HashSet<[u8; 32]>,
     /// Per session, the receipts an earlier checkpoint listed as settled.
@@ -164,7 +189,7 @@ struct Filter {
     reencoded: u64,
 }
 
-impl Filter {
+impl Filter<'_> {
     /// The line to keep in place of `line`, or `None` to drop it.
     fn keep(&mut self, line: &[u8]) -> Option<Vec<u8>> {
         if line.iter().all(u8::is_ascii_whitespace) {
@@ -174,6 +199,10 @@ impl Filter {
             // A dream never discards what it cannot read.
             return Some(line.to_vec());
         };
+        if self.remove.is_some_and(|remove| remove(&record)) {
+            self.dropped += 1;
+            return None;
+        }
         let mut line = line.to_vec();
         if self.checkpoints {
             let original = record.clone();
@@ -192,9 +221,10 @@ impl Filter {
                 Err(_) => record = original,
             }
         }
-        if !self
-            .seen
-            .insert(crate::ledger_index::identity(self.spec, &record, &line))
+        if let Some(spec) = self.spec
+            && !self
+                .seen
+                .insert(crate::ledger_index::identity(spec, &record, &line))
         {
             self.dropped += 1;
             return None;
@@ -256,7 +286,7 @@ impl Filter {
 fn copy_lines(
     source: &fs::File,
     start: u64,
-    filter: &mut Filter,
+    filter: &mut Filter<'_>,
     out: &mut impl std::io::Write,
 ) -> Result<(u64, u64), ContractError> {
     let mut reader = std::io::BufReader::new(source);
@@ -290,6 +320,46 @@ fn compact(path: &Path) -> Result<Value, ContractError> {
     let Some(spec) = crate::ledger_index::spec_for(path) else {
         return Ok(json!({"status": "not_indexed"}));
     };
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let filter = Filter {
+        spec: Some(spec),
+        remove: None,
+        checkpoints: name == "session-checkpoints.jsonl",
+        seen: HashSet::new(),
+        settled: HashMap::new(),
+        dropped: 0,
+        reencoded: 0,
+    };
+    rewrite(path, filter, "compacted")
+}
+
+/// Remove the records `remove` names from one Personal ledger in place, the
+/// way a dream compacts it: copied without the lock, the tail copied and the
+/// copy swapped in under it, the replaced ledger kept as a dated backup. The
+/// caller holds the dream lease. Nothing else is dropped or re-encoded.
+pub(crate) fn remove_records(path: &Path, remove: Removal<'_>) -> Result<Value, ContractError> {
+    let filter = Filter {
+        spec: None,
+        remove: Some(remove),
+        checkpoints: false,
+        seen: HashSet::new(),
+        settled: HashMap::new(),
+        dropped: 0,
+        reencoded: 0,
+    };
+    let report = rewrite(path, filter, "rewritten")?;
+    if report["status"] == "rewritten" && crate::ledger_index::spec_for(path).is_some() {
+        crate::ledger_index::refresh(path)?;
+    }
+    Ok(report)
+}
+
+/// Rewrite one ledger through `filter`; reports what it read and kept, with
+/// `changed` as the status when anything was dropped or re-encoded.
+fn rewrite(path: &Path, mut filter: Filter<'_>, changed: &str) -> Result<Value, ContractError> {
     let source = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -305,14 +375,6 @@ fn compact(path: &Path) -> Result<Value, ContractError> {
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let staged: PathBuf = path.with_file_name(format!(".{name}.dream-{}", std::process::id()));
-    let mut filter = Filter {
-        spec,
-        checkpoints: name == "session-checkpoints.jsonl",
-        seen: HashSet::new(),
-        settled: HashMap::new(),
-        dropped: 0,
-        reencoded: 0,
-    };
     let mut out = std::io::BufWriter::new(
         fs::OpenOptions::new()
             .create(true)
@@ -388,7 +450,7 @@ fn compact(path: &Path) -> Result<Value, ContractError> {
                 .and_then(|directory| directory.sync_all())
                 .map_err(|error| ContractError::io("sync ledger directory", error))?;
         }
-        report["status"] = json!("compacted");
+        report["status"] = json!(changed);
         report["backup"] = json!(backup_name);
         drop(locked);
         Ok(report)

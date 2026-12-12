@@ -1,0 +1,582 @@
+//! `kinbase retract`: withdraw what a source prompt became, in every store
+//! this machine wrote it to.
+//!
+//! A prompt the host recorded is one Personal observation. Its sentences
+//! became atoms, its atoms candidates, and each admitted candidate a signed
+//! event in the store it was destined for: the Personal store, or a
+//! repository's Codebase store under `.kin/events`. When the prompt was never
+//! the person's (a task notification, a subagent's hand-back), all of that is
+//! wrong, and nothing else removes it.
+//!
+//! A retraction selects observations (by the harness frame their text opens
+//! with, by message id, or by session), then:
+//!
+//! - appends one record per observation to `retractions.jsonl`, the audit of
+//!   what was removed and why;
+//! - marks the Personal facts derived from its atoms `retracted` in Core;
+//! - deletes its admitted events: the Personal store's, and in each
+//!   repository named with `--repo`, the Codebase store's (under the
+//!   repository's admission lock), refreshing that repository's index;
+//! - removes its records from the Personal ledgers, the way a dream rewrites
+//!   them, keeping each replaced ledger as a dated backup for a week.
+//!
+//! Without `--apply` it changes nothing and reports what it would do. The
+//! Codebase deletions are working-tree changes the person commits.
+
+use crate::error::ContractError;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::io::BufRead as _;
+use std::path::{Path, PathBuf};
+
+pub const RETRACTIONS: &str = "retractions.jsonl";
+
+/// How much of an observation's text, rejoined from its atoms, the harness
+/// check reads.
+const OPENING_BYTES: usize = 4096;
+
+/// What to retract. At least one selector is required.
+#[derive(Debug, Default, Clone)]
+pub struct Selection {
+    /// Observations whose text opens with a harness frame.
+    pub harness_turns: bool,
+    /// Observations with these native (message) ids.
+    pub messages: Vec<String>,
+    /// Every observation of these sessions.
+    pub sessions: Vec<String>,
+}
+
+impl Selection {
+    fn is_empty(&self) -> bool {
+        !self.harness_turns && self.messages.is_empty() && self.sessions.is_empty()
+    }
+
+    /// The selector that chose an observation, for its retraction record.
+    fn chose(&self, message: &str, session: &str, opening: &str) -> Option<&'static str> {
+        if self.messages.iter().any(|id| id == message) {
+            Some("message")
+        } else if self.sessions.iter().any(|id| id == session) {
+            Some("session")
+        } else if self.harness_turns && crate::classify::is_harness_turn(opening) {
+            Some("harness-turn")
+        } else {
+            None
+        }
+    }
+}
+
+/// One selected observation and everything derived from it.
+#[derive(Debug, Default)]
+struct Retracted {
+    observation_id: String,
+    message_id: String,
+    session_id: String,
+    selector: &'static str,
+    atom_ids: Vec<String>,
+    candidate_ids: BTreeSet<String>,
+    /// Admitted event ids, by destination.
+    events: BTreeMap<String, BTreeSet<String>>,
+}
+
+pub fn retract(
+    selection: &Selection,
+    reason: Option<&str>,
+    repos: &[PathBuf],
+    apply: bool,
+    json: bool,
+) -> Result<(), ContractError> {
+    if selection.is_empty() {
+        return Err(ContractError::refused(
+            "CONFIG_INVARIANT",
+            "retract needs a selector",
+            "Pass --harness-turns, --message <id> or --session <id>.",
+        ));
+    }
+    let cwd =
+        std::env::current_dir().map_err(|error| ContractError::io("current directory", error))?;
+    let root = crate::store::store_root(crate::StoreKind::Personal, &cwd);
+    // The lease keeps a dream from rewriting the ledgers under the plan; a
+    // dry run takes it too, so what it reports is what an apply would see.
+    let Some(_lease) = crate::dream::try_lease(&root)? else {
+        return Err(ContractError::refused(
+            "CONFIG_INVARIANT",
+            "a dream or another retraction is running in the Personal store",
+            "Retry when it finishes.",
+        ));
+    };
+    let plan = plan(&root, selection)?;
+    let mut result = summarize(&plan, repos);
+    result["applied"] = json!(apply);
+    if apply {
+        let now = crate::time::now_rfc3339_millis();
+        result["retractions_recorded"] = json!(record(&root, &plan, reason, &now)?);
+        let fact_ids = plan
+            .iter()
+            .flat_map(|item| item.atom_ids.iter().map(|atom| format!("fact_{atom}")))
+            .collect::<Vec<_>>();
+        result["core_facts_retracted"] = if crate::private::PrivateStore::core_exists() {
+            json!(crate::private::PrivateStore::open_core()?.retract_personal_facts(&fact_ids)?)
+        } else {
+            json!(0)
+        };
+        let personal_events = event_ids(&plan, |destination| destination == "personal");
+        result["personal_events_deleted"] = json!(delete_events(&root, &personal_events)?);
+        let mut codebases = Vec::new();
+        for repo in repos {
+            codebases.push(retract_codebase(repo, &plan)?);
+        }
+        result["codebases"] = json!(codebases);
+        result["ledgers"] = prune(&root, &plan)?;
+    }
+    if json {
+        println!("{}", crate::json::canonical_text(&result));
+    } else {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result).unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+/// Read the Personal ledgers once each and gather what the selection reaches.
+fn plan(root: &Path, selection: &Selection) -> Result<Vec<Retracted>, ContractError> {
+    // observation id -> (message id, session id)
+    let mut observations: HashMap<String, (String, String)> = HashMap::new();
+    for_each_record(&root.join("observations.jsonl"), |record| {
+        let (Some(observation), Some(message)) = (
+            str_of(record, "observation_id"),
+            str_of(record, "native_id"),
+        ) else {
+            return;
+        };
+        let session = str_of(record, "source_identity")
+            .and_then(|identity| identity.strip_prefix("session:"))
+            .unwrap_or_default();
+        observations.insert(
+            observation.to_owned(),
+            (message.to_owned(), session.to_owned()),
+        );
+    })?;
+    // observation id -> (opening text, atom ids), in ledger order. The
+    // opening is the observation's first sentences, rejoined: enough to see a
+    // frame, and to see past a reminder block to the words after it.
+    let mut atoms: HashMap<String, (String, Vec<String>)> = HashMap::new();
+    for_each_record(&root.join("atoms.jsonl"), |record| {
+        let (Some(observation), Some(atom)) =
+            (str_of(record, "observation_id"), str_of(record, "atom_id"))
+        else {
+            return;
+        };
+        let entry = atoms.entry(observation.to_owned()).or_default();
+        if entry.0.len() < OPENING_BYTES {
+            if !entry.0.is_empty() {
+                entry.0.push('\n');
+            }
+            entry
+                .0
+                .push_str(str_of(record, "statement").unwrap_or_default());
+        }
+        entry.1.push(atom.to_owned());
+    })?;
+    let mut selected: BTreeMap<(String, String), Retracted> = BTreeMap::new();
+    for (observation, (message, session)) in &observations {
+        let (opening, atom_ids) = atoms
+            .get(observation)
+            .map(|(opening, ids)| (opening.as_str(), ids.clone()))
+            .unwrap_or_default();
+        let Some(selector) = selection.chose(message, session, opening) else {
+            continue;
+        };
+        selected.insert(
+            (session.clone(), message.clone()),
+            Retracted {
+                observation_id: observation.clone(),
+                message_id: message.clone(),
+                session_id: session.clone(),
+                selector,
+                atom_ids,
+                ..Retracted::default()
+            },
+        );
+    }
+    let mut by_candidate: HashMap<String, (String, String)> = HashMap::new();
+    for_each_record(&root.join("candidates.jsonl"), |record| {
+        let (Some(candidate), Some(session), Some(message)) = (
+            str_of(record, "candidate_id"),
+            str_of(record, "session_id"),
+            str_of(record, "message_id"),
+        ) else {
+            return;
+        };
+        let key = (session.to_owned(), message.to_owned());
+        if let Some(item) = selected.get_mut(&key) {
+            item.candidate_ids.insert(candidate.to_owned());
+            by_candidate.insert(candidate.to_owned(), key);
+        }
+    })?;
+    for_each_record(&root.join("proposal-decisions.jsonl"), |record| {
+        let Some(key) = str_of(record, "candidate_id").and_then(|id| by_candidate.get(id)) else {
+            return;
+        };
+        let (Some(destination), Some(event)) =
+            (str_of(record, "destination"), str_of(record, "event_id"))
+        else {
+            return;
+        };
+        if let Some(item) = selected.get_mut(key) {
+            item.events
+                .entry(destination.to_owned())
+                .or_default()
+                .insert(event.to_owned());
+        }
+    })?;
+    Ok(selected.into_values().collect())
+}
+
+fn summarize(plan: &[Retracted], repos: &[PathBuf]) -> Value {
+    let mut selectors: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut destinations: BTreeMap<&str, usize> = BTreeMap::new();
+    for item in plan {
+        *selectors.entry(item.selector).or_default() += 1;
+        for (destination, events) in &item.events {
+            *destinations.entry(destination.as_str()).or_default() += events.len();
+        }
+    }
+    let visited: BTreeSet<String> = repos
+        .iter()
+        .filter_map(|repo| crate::codebase::Repository::discover(repo).ok())
+        .filter_map(|repository| repository.config.map(|config| config.repository_uuid_hint))
+        .map(|uuid| format!("codebase:{uuid}"))
+        .collect();
+    let unvisited: Vec<&str> = destinations
+        .keys()
+        .copied()
+        .filter(|destination| {
+            destination.starts_with("codebase:") && !visited.contains(*destination)
+        })
+        .collect();
+    json!({
+        "status": "planned",
+        "observation_count": plan.len(),
+        "selectors": selectors,
+        "atom_count": plan.iter().map(|item| item.atom_ids.len()).sum::<usize>(),
+        "candidate_count": plan.iter().map(|item| item.candidate_ids.len()).sum::<usize>(),
+        "admitted_events": destinations,
+        // A Codebase store reached but not named with --repo keeps its events.
+        "codebases_not_visited": unvisited,
+    })
+}
+
+fn event_ids(plan: &[Retracted], destination: impl Fn(&str) -> bool) -> HashSet<String> {
+    plan.iter()
+        .flat_map(|item| item.events.iter())
+        .filter(|(name, _)| destination(name))
+        .flat_map(|(_, events)| events.iter().cloned())
+        .collect()
+}
+
+/// Append one retraction record per observation not already retracted.
+fn record(
+    root: &Path,
+    plan: &[Retracted],
+    reason: Option<&str>,
+    now: &str,
+) -> Result<usize, ContractError> {
+    let path = root.join(RETRACTIONS);
+    let mut known = HashSet::new();
+    for_each_record(&path, |record| {
+        if let Some(id) = str_of(record, "retraction_id") {
+            known.insert(id.to_owned());
+        }
+    })?;
+    let mut recorded = 0;
+    for item in plan {
+        let retraction_id = format!(
+            "retraction_{}",
+            &crate::hash::sha256_text(&item.observation_id)[..40]
+        );
+        if known.contains(&retraction_id) {
+            continue;
+        }
+        let events: BTreeMap<&str, &BTreeSet<String>> = item
+            .events
+            .iter()
+            .map(|(destination, events)| (destination.as_str(), events))
+            .collect();
+        crate::store::append_jsonl(
+            &path,
+            &json!({
+                "retraction_id": retraction_id,
+                "observation_id": item.observation_id,
+                "message_id": item.message_id,
+                "session_id": item.session_id,
+                "selector": item.selector,
+                "reason": reason,
+                "retracted_at": now,
+                "candidate_ids": item.candidate_ids,
+                "events": events,
+            }),
+        )?;
+        recorded += 1;
+    }
+    Ok(recorded)
+}
+
+/// Delete the events with these ids from a store's `events/` tree; returns
+/// how many files were removed.
+fn delete_events(store: &Path, ids: &HashSet<String>) -> Result<usize, ContractError> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let mut deleted = 0;
+    for path in event_files(&store.join("events"))? {
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_slice::<Map<String, Value>>(&bytes) else {
+            continue;
+        };
+        if str_of(&record, "event_id").is_some_and(|id| ids.contains(id)) {
+            match fs::remove_file(&path) {
+                Ok(()) => deleted += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(ContractError::io("delete retracted event", error)),
+            }
+            if let Some(parent) = path.parent() {
+                // Only an emptied shard directory goes.
+                let _ = fs::remove_dir(parent);
+                if let Some(grandparent) = parent.parent() {
+                    let _ = fs::remove_dir(grandparent);
+                }
+            }
+        }
+    }
+    Ok(deleted)
+}
+
+/// Every regular file under `root`, which is sharded two levels deep.
+fn event_files(root: &Path) -> Result<Vec<PathBuf>, ContractError> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(ContractError::io("read event store", error)),
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() {
+                files.push(entry.path());
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Delete one repository's Codebase events that the plan retracts.
+fn retract_codebase(repo: &Path, plan: &[Retracted]) -> Result<Value, ContractError> {
+    let repository = crate::codebase::Repository::discover(repo)?;
+    let Some(uuid) = repository
+        .config
+        .as_ref()
+        .map(|config| config.repository_uuid_hint.clone())
+    else {
+        return Ok(json!({
+            "repo": repository.root,
+            "status": "not_initialized",
+            "events_deleted": 0
+        }));
+    };
+    let destination = format!("codebase:{uuid}");
+    let ids = event_ids(plan, |name| name == destination);
+    let deleted = {
+        let _generation = repository.admission_lock(&uuid)?;
+        let deleted = delete_events(&repository.kin, &ids)?;
+        if deleted > 0 {
+            repository.update_index_cache()?;
+        }
+        deleted
+    };
+    Ok(json!({
+        "repo": repository.root,
+        "destination": destination,
+        "status": "retracted",
+        "events_selected": ids.len(),
+        "events_deleted": deleted
+    }))
+}
+
+/// Remove the retracted records from the Personal ledgers.
+fn prune(root: &Path, plan: &[Retracted]) -> Result<Value, ContractError> {
+    let observations: HashSet<&str> = plan
+        .iter()
+        .map(|item| item.observation_id.as_str())
+        .collect();
+    let messages: HashSet<(&str, &str)> = plan
+        .iter()
+        .map(|item| (item.session_id.as_str(), item.message_id.as_str()))
+        .collect();
+    let candidates: HashSet<&str> = plan
+        .iter()
+        .flat_map(|item| item.candidate_ids.iter().map(String::as_str))
+        .collect();
+    let by_observation = |record: &Map<String, Value>| {
+        str_of(record, "observation_id").is_some_and(|id| observations.contains(id))
+    };
+    let by_candidate = |record: &Map<String, Value>| {
+        str_of(record, "candidate_id").is_some_and(|id| candidates.contains(id))
+    };
+    let by_message = |record: &Map<String, Value>| {
+        matches!(
+            (str_of(record, "session_id"), str_of(record, "event_id")),
+            (Some(session), Some(event)) if messages.contains(&(session, event))
+        )
+    };
+    let ledgers: [(&str, crate::dream::Removal<'_>); 6] = [
+        ("observations.jsonl", &by_observation),
+        ("session-events.jsonl", &by_message),
+        ("atoms.jsonl", &by_observation),
+        ("candidates.jsonl", &by_candidate),
+        ("proposal-decisions.jsonl", &by_candidate),
+        ("nonce-reservations.jsonl", &by_candidate),
+    ];
+    let mut reports = Map::new();
+    for (name, remove) in ledgers {
+        let mut report = crate::dream::remove_records(&root.join(name), remove)?;
+        report["ledger"] = json!(name);
+        reports.insert(name.to_owned(), report);
+    }
+    Ok(Value::Object(reports))
+}
+
+fn str_of<'a>(record: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    record.get(key).and_then(Value::as_str)
+}
+
+/// Call `visit` with each readable record of a JSONL ledger; an absent
+/// ledger has none.
+fn for_each_record(
+    path: &Path,
+    mut visit: impl FnMut(&Map<String, Value>),
+) -> Result<(), ContractError> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(ContractError::io("read ledger", error)),
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|error| ContractError::io("read ledger", error))?;
+        if read == 0 {
+            return Ok(());
+        }
+        if let Ok(record) = serde_json::from_slice::<Map<String, Value>>(&line) {
+            visit(&record);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git_repo(uuid: &str) -> tempfile::TempDir {
+        let temp = tempfile::tempdir().expect("tempdir");
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(temp.path())
+                .status()
+                .expect("git")
+                .success()
+        );
+        let kin = temp.path().join(".kin");
+        fs::create_dir_all(&kin).expect("kin");
+        fs::write(
+            kin.join(crate::codebase::CONFIG_FILE),
+            format!(
+                "schema_version = \"kinbase-repo/1\"\nrepository_uuid_hint = \"{uuid}\"\nsafe_name = \"probe\"\ndomains = []\n"
+            ),
+        )
+        .expect("config");
+        temp
+    }
+
+    fn event(kin: &Path, shard: &str, event_id: &str) -> PathBuf {
+        let path = kin
+            .join("events")
+            .join(shard)
+            .join("ab")
+            .join(format!("{event_id}.json"));
+        fs::create_dir_all(path.parent().unwrap()).expect("shard");
+        fs::write(&path, json!({"event_id": event_id}).to_string()).expect("event");
+        path
+    }
+
+    #[test]
+    fn only_the_retracted_events_of_this_repositorys_codebase_are_deleted() {
+        let uuid = "01234567-89ab-cdef-0123-456789abcdef";
+        let repo = git_repo(uuid);
+        let kin = repo.path().join(".kin");
+        let retracted = event(&kin, "aa", "event_retracted");
+        let kept = event(&kin, "bb", "event_kept");
+        let elsewhere = event(&kin, "cc", "event_other_store");
+        let mut events = BTreeMap::new();
+        events.insert(
+            format!("codebase:{uuid}"),
+            BTreeSet::from(["event_retracted".to_owned()]),
+        );
+        // The same id destined for another store is not this repository's.
+        events.insert(
+            "codebase:fedcba98-7654-3210-fedc-ba9876543210".to_owned(),
+            BTreeSet::from(["event_other_store".to_owned()]),
+        );
+        let plan = vec![Retracted {
+            observation_id: "obs_1".to_owned(),
+            events,
+            ..Retracted::default()
+        }];
+        let report = retract_codebase(repo.path(), &plan).expect("retract");
+        assert_eq!(report["events_deleted"], 1, "{report}");
+        assert!(!retracted.exists());
+        assert!(
+            !retracted.parent().unwrap().exists(),
+            "an emptied shard goes"
+        );
+        assert!(kept.exists());
+        assert!(elsewhere.exists());
+    }
+
+    #[test]
+    fn a_turn_is_judged_by_its_opening_not_only_its_first_sentence() {
+        let selection = Selection {
+            harness_turns: true,
+            ..Selection::default()
+        };
+        assert_eq!(
+            selection.chose("m", "s", "<task-notification> <task-id>a1</task-id>"),
+            Some("harness-turn")
+        );
+        assert_eq!(
+            selection.chose(
+                "m",
+                "s",
+                "<system-reminder> Today is Tuesday.\n</system-reminder> Keep the retries bounded."
+            ),
+            None
+        );
+        assert_eq!(selection.chose("m", "s", "Keep the retries bounded."), None);
+    }
+}

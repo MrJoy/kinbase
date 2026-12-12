@@ -173,9 +173,14 @@ reached but was not given is listed under `codebases_not_visited`, and events
 admitted to a Company store, which it never deletes, under
 `company_events_not_deleted`. Each `--repo` is also cleaned of the events earlier
 retractions recorded, so a clone or worktree can be visited after the first
-retraction. A repository with a published manifest reports
-`manifest_republish_needed`; run `kinbase repo publish-manifest` there, or fsck
-reports `MANIFEST_INCOMPLETE`.
+retraction. A published manifest that lists a deleted event stays in
+`.kin/manifests`, and `fsck` compares every manifest there, so it classifies the
+store `INCOMPLETE` (`MANIFEST_INCOMPLETE`) against it. Publishing a newer
+manifest does not retire the old one, and once the deletion is committed
+`repo publish-manifest` is refused with `MANIFEST_HEAD_REGRESSION` unless a
+maintainer-signed rollback exception explains it. Each `--repo` report names
+the affected manifests under `manifests_listing_retracted_events`; `retract`
+does not repair them.
 
 `compact-facts` collapses the events that repeat an assertion (the same signed
 document but for when it was signed and which candidate it came from) to the

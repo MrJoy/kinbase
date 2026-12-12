@@ -21,9 +21,14 @@
 //!   them, keeping each replaced ledger as a dated backup for a week.
 //!
 //! Without `--apply` it changes nothing and reports what it would do. The
-//! Codebase deletions are working-tree changes the person commits, and a
-//! repository with a published manifest needs `kinbase repo publish-manifest`
-//! afterwards, or fsck reports `MANIFEST_INCOMPLETE`. Events admitted to a
+//! Codebase deletions are working-tree changes the person commits. A manifest
+//! already published stays in `.kin/manifests` and still lists the deleted
+//! events; fsck compares every manifest there, so it classifies the store
+//! INCOMPLETE against each, and publishing a newer manifest does not change
+//! that. Once the deletion is committed, `repo publish-manifest` is refused
+//! with `MANIFEST_HEAD_REGRESSION` unless a maintainer-signed rollback
+//! exception explains it. The report names the affected manifests under
+//! `manifests_listing_retracted_events`; retract does not fix them. Events admitted to a
 //! Company store are not deleted; the plan lists them under
 //! `company_events_not_deleted`.
 
@@ -127,7 +132,7 @@ pub fn retract(
         };
         let personal_events = event_ids(&plan, |destination| destination == "personal");
         result["personal_events_deleted"] =
-            json!(delete_events(&root, &personal_events, true, None)?);
+            json!(delete_events(&root, &personal_events, true, None)?.0);
     }
     // A repository is cleaned of everything retracted so far, not only of
     // this run's selection: a clone or worktree visited after the first
@@ -410,9 +415,10 @@ fn delete_events(
     ids: &HashSet<String>,
     delete: bool,
     receipts: Option<&Path>,
-) -> Result<usize, ContractError> {
+) -> Result<(usize, BTreeSet<String>), ContractError> {
+    let mut digests = BTreeSet::new();
     if ids.is_empty() {
-        return Ok(0);
+        return Ok((0, digests));
     }
     let mut deleted = 0;
     for path in event_files(&store.join("events"))? {
@@ -423,6 +429,11 @@ fn delete_events(
             continue;
         };
         if str_of(&record, "event_id").is_some_and(|id| ids.contains(id)) {
+            if let Ok(relative) = path.strip_prefix(store.join("events"))
+                && let Some(digest) = crate::paths::digest_from_sharded(relative)
+            {
+                digests.insert(digest);
+            }
             if !delete {
                 deleted += 1;
                 continue;
@@ -451,7 +462,7 @@ fn delete_events(
             }
         }
     }
-    Ok(deleted)
+    Ok((deleted, digests))
 }
 
 /// Every regular file under `root`, which is sharded two levels deep.
@@ -504,14 +515,14 @@ fn retract_codebase(
     let selected = event_ids(plan, |name| name == destination);
     let earlier = recorded.get(&destination).cloned().unwrap_or_default();
     let ids: HashSet<String> = selected.union(&earlier).cloned().collect();
-    let found = {
+    let (found, listing) = {
         let _generation = repository.admission_lock(&uuid)?;
         let receipts = repository.local_dir().join("receipts").join(&uuid);
-        let found = delete_events(&repository.kin, &ids, apply, Some(&receipts))?;
+        let (found, digests) = delete_events(&repository.kin, &ids, apply, Some(&receipts))?;
         if apply && found > 0 {
             repository.update_index_cache()?;
         }
-        found
+        (found, manifests_listing(&repository, &digests)?)
     };
     Ok(json!({
         "repo": repository.root,
@@ -521,10 +532,41 @@ fn retract_codebase(
         "events_recorded_earlier": earlier.len(),
         "events_present": found,
         "events_deleted": if apply { found } else { 0 },
-        // The published manifest still counts the deleted events, so fsck
-        // reports MANIFEST_INCOMPLETE until it is published again.
-        "manifest_republish_needed": apply && found > 0
+        // Published manifests are signed and stay in `.kin/manifests`. Each
+        // one that lists a retracted event makes fsck classify the store
+        // INCOMPLETE. Publishing again does not retire it, and once the
+        // deletion is committed `repo publish-manifest` is refused with
+        // MANIFEST_HEAD_REGRESSION unless a signed rollback exception exists.
+        "manifests_listing_retracted_events": listing
     }))
+}
+
+/// The published manifests (paths relative to the repository) that list any
+/// of these event digests.
+fn manifests_listing(
+    repository: &crate::codebase::Repository,
+    digests: &BTreeSet<String>,
+) -> Result<Vec<String>, ContractError> {
+    let mut listing = Vec::new();
+    if digests.is_empty() {
+        return Ok(listing);
+    }
+    for file in repository.stored_manifests()? {
+        let Ok(document) = crate::json::parse_strict_value(&file.bytes) else {
+            continue;
+        };
+        let lists = crate::json::get_array(&document, "event_digests").is_some_and(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|digest| digests.contains(digest))
+        });
+        if lists {
+            listing.push(format!(".kin/manifests/{}", file.relative.display()));
+        }
+    }
+    listing.sort();
+    Ok(listing)
 }
 
 /// Remove the retracted records from the Personal ledgers.
@@ -691,6 +733,20 @@ mod tests {
         let other = receipts.join(format!("{}.json", "cd".repeat(32)));
         fs::write(&receipt, "{}").expect("receipt");
         fs::write(&other, "{}").expect("other receipt");
+        // A published manifest lists the event; another lists something else.
+        let manifests = kin.join("manifests");
+        let listed = manifests.join("11").join("22");
+        fs::create_dir_all(&listed).expect("manifests");
+        fs::write(
+            listed.join(format!("{}.json", "3".repeat(60))),
+            json!({"event_digests": [digest]}).to_string(),
+        )
+        .expect("manifest");
+        fs::write(
+            listed.join(format!("{}.json", "4".repeat(60))),
+            json!({"event_digests": ["f".repeat(64)]}).to_string(),
+        )
+        .expect("other manifest");
         let plan = vec![Retracted {
             events: BTreeMap::from([(
                 format!("codebase:{uuid}"),
@@ -700,7 +756,10 @@ mod tests {
         }];
         let report = retract_codebase(repo.path(), &plan, &HashMap::new(), true).expect("retract");
         assert_eq!(report["events_deleted"], 1, "{report}");
-        assert_eq!(report["manifest_republish_needed"], true);
+        assert_eq!(
+            report["manifests_listing_retracted_events"],
+            json!([format!(".kin/manifests/11/22/{}.json", "3".repeat(60))])
+        );
         assert!(!path.exists());
         assert!(!receipt.exists());
         assert!(other.exists(), "another event's receipt stays");

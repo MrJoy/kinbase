@@ -31,9 +31,10 @@ Notable changes to Kinbase. Dates are UTC.
   later. Without `--apply` it only reports. A deleted Codebase event's local
   receipt is removed with it, the retraction record lists the atom ids, and the
   plan lists Company events it leaves in the remote under
-  `company_events_not_deleted`. A repository that had a published manifest
-  reports `manifest_republish_needed`; `kinbase repo publish-manifest` clears
-  the fsck `MANIFEST_INCOMPLETE` that follows.
+  `company_events_not_deleted`. Each `--repo` report names the published
+  manifests that still list a deleted event under
+  `manifests_listing_retracted_events`. fsck classifies the store INCOMPLETE
+  against them, and publishing a new manifest does not change that.
 
 ### Changed
 

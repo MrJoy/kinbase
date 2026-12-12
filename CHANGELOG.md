@@ -38,8 +38,12 @@ Notable changes to Kinbase. Dates are UTC.
   61,216 events for 19,260 facts, and one repository 3,655 for 672. Personal
   and Codebase admission now return the event the store holds when it makes
   the same assertion from the same signer (everything but when it was signed
-  and which candidate it came from), and the receipt says `"held": true`. A
-  Codebase event is not held once anything in the store withdraws or names it.
+  and which candidate it came from), and the receipt says `"reused": true`.
+  A Codebase event is not held once the store names it or withdraws or closes
+  its fact afterwards; a fact withdrawn before the held event was asserted
+  does not stop it. Two sessions admitting one statement at once sign one
+  Codebase event, and a Company failure after a reused admission opens no
+  apology against the event it reused.
   Personal receipts now carry `event_digest`, which is how a later admission
   finds the held event; receipts written before this find nothing, so the next
   admission of such a statement signs it once more.

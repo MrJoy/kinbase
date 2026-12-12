@@ -3126,6 +3126,7 @@ fn reserve_nonce(
     };
     if !journal.is_complete("nonce_reservation") {
         let _generation = repository.admission_lock(repository_uuid)?;
+        let mut reused = false;
         // Two concurrent retries both found no reservation and each built
         // its own bytes (a different `asserted_at`); the second used to
         // rebind the nonce to them and commit a second event. Bytes another
@@ -3139,6 +3140,7 @@ fn reserve_nonce(
             // The repository holds this assertion from this signer already:
             // bind its bytes, and every later step finds them committed.
             (canonical, event) = held;
+            reused = true;
         }
         if journal.is_complete("nonce_reservation") {
             return Ok((canonical.into_bytes(), event));
@@ -3152,6 +3154,7 @@ fn reserve_nonce(
                 "principal": record.get("principal").cloned().unwrap_or(Value::Null),
                 "event_canonical": canonical,
                 "event_digest": sha256_text(&canonical),
+                "reused": reused,
                 "event_id": event.get("event_id").cloned().unwrap_or(Value::Null),
                 "fact_id": event.get("fact_id").cloned().unwrap_or(Value::Null),
                 "logical_key": event.get("logical_key").cloned().unwrap_or(Value::Null)
@@ -3168,6 +3171,15 @@ fn reserve_nonce(
                 "event_digest": sha256_text(&canonical)
             }),
         )?;
+        // The event lands under the lock that bound it. Bound here and
+        // written under a later acquisition, two sessions admitting one
+        // statement both found nothing held and each signed an event.
+        if store == crate::StoreKind::Codebase {
+            let digest = sha256_text(&canonical);
+            let relative = crate::paths::sharded_relative(&digest)?;
+            let final_path = crate::paths::contained(&repository.kin.join("events"), &relative)?;
+            crate::paths::write_atomic(&final_path, canonical.as_bytes(), 0o644, true)?;
+        }
         journal.complete("nonce_reservation", json!({}))?;
     }
     Ok((canonical.into_bytes(), event))
@@ -3310,10 +3322,16 @@ fn receipt_summary(
     })?;
     // The destination receipt of a held event is the first admission's;
     // this candidate keeps its own receipt id.
-    let held = crate::json::get_str(&stored, "candidate_id") != Some(journal.candidate_id.as_str());
+    // The reservation records that the event was another candidate's. The
+    // receipt on disk says so too, but a clone without `.kin/local` has only
+    // the receipt this admission just wrote.
+    let reused = journal
+        .read("nonce_reservation")
+        .is_some_and(|marker| marker.get("reused") == Some(&Value::Bool(true)))
+        || crate::json::get_str(&stored, "candidate_id") != Some(journal.candidate_id.as_str());
     let mut summary = json!({
         "state": "committed",
-        "receipt_id": if held {
+        "receipt_id": if reused {
             receipt_id
         } else {
             crate::json::get_str(&stored, "receipt_id").unwrap_or(receipt_id)
@@ -3325,8 +3343,8 @@ fn receipt_summary(
         "logical_key": event.get("logical_key").cloned().unwrap_or(Value::Null),
         "journal_generation": journal.candidate_id
     });
-    if held {
-        summary["held"] = json!(true);
+    if reused {
+        summary["reused"] = json!(true);
     }
     Ok(summary)
 }
@@ -3569,7 +3587,11 @@ fn committed_siblings(record: &Value) -> Result<Vec<Value>, ContractError> {
             .filter(|decision| crate::json::get_str(decision, "candidate_id") == Some(sibling_id))
             .last()
         {
+            // A receipt that reused an event another candidate signed owns
+            // nothing to apologize against: the event stands on the first
+            // admission's support, which withdrawing it would take away.
             if decision_state(decision) == "committed"
+                && decision.get("reused") != Some(&Value::Bool(true))
                 && matches!(
                     crate::json::get_str(decision, "decision"),
                     Some("approve" | "admit")
@@ -4760,7 +4782,8 @@ fn line_holds_marker(line: &[u8], markers: &std::collections::HashSet<String>) -
     false
 }
 
-/// Admit a candidate that has no settled receipt for its exact bytes.
+/// Admit a shared-destination candidate that has no settled receipt for its
+/// exact bytes.
 fn admit_unsettled(
     launcher: &crate::launcher::Launcher,
     repo: &Path,
@@ -4779,25 +4802,24 @@ fn admit_unsettled(
         "receipt_id": receipt_id,
         "state": "pending"
     });
-    match destination_store(destination)? {
-        crate::StoreKind::Personal => PersonalAdmissions::open(repo, &[record])?
-            .admit(record, digest)
-            .map(Admission::into_value),
-        _ => {
-            let saga = fanout_saga_result(
-                launcher,
-                repo,
-                record,
-                destination,
-                digest,
-                &receipt_id,
-                &receipt,
-            )?;
-            let mut receipt = receipt;
-            merge_receipt(&mut receipt, &saga);
-            Ok(receipt)
-        }
-    }
+    // Personal candidates are admitted in batches by `PersonalAdmissions`,
+    // which `observe` and `checkpoint` both route them to before this.
+    debug_assert!(!matches!(
+        destination_store(destination)?,
+        crate::StoreKind::Personal
+    ));
+    let saga = fanout_saga_result(
+        launcher,
+        repo,
+        record,
+        destination,
+        digest,
+        &receipt_id,
+        &receipt,
+    )?;
+    let mut receipt = receipt;
+    merge_receipt(&mut receipt, &saga);
+    Ok(receipt)
 }
 
 /// Personal admissions, one at a time across processes. The observe worker
@@ -4817,9 +4839,11 @@ struct PersonalAdmissions {
     root: std::path::PathBuf,
     /// The last receipt for each candidate in the batch.
     latest: std::collections::HashMap<ReceiptKey, Value>,
-    /// The last committed Personal receipt naming each fact the batch
-    /// asserts, when it names the bytes it committed.
-    held: std::collections::HashMap<String, Value>,
+    /// The digest of every event a committed Personal receipt names for each
+    /// fact the batch asserts, newest first. A fact signed with different
+    /// atom kinds or confidences in turn holds one event for each.
+    held: std::collections::HashMap<String, Vec<String>>,
+    repo: std::path::PathBuf,
 }
 
 impl PersonalAdmissions {
@@ -4859,10 +4883,10 @@ impl PersonalAdmissions {
                 }
                 if crate::json::get_str(&receipt, "destination") == Some("personal")
                     && decision_state(&receipt) == "committed"
-                    && crate::json::get_str(&receipt, "event_digest").is_some()
+                    && let Some(digest) = crate::json::get_str(&receipt, "event_digest")
                     && let Some(fact) = crate::json::get_str(&receipt, "fact_id")
                 {
-                    held.insert(fact.to_owned(), receipt);
+                    remember_held(&mut held, fact, digest);
                 }
             }
         }
@@ -4871,6 +4895,7 @@ impl PersonalAdmissions {
             root,
             latest,
             held,
+            repo: repo.to_owned(),
         })
     }
 
@@ -4901,7 +4926,7 @@ impl PersonalAdmissions {
         if let Some((event_id, event_digest)) = self.held_event(&fact_id, &event) {
             outcome["event_id"] = json!(event_id);
             outcome["event_digest"] = json!(event_digest);
-            outcome["held"] = json!(true);
+            outcome["reused"] = json!(true);
         } else {
             let parsed = FactEvent::from_value(&event).map_err(|error| {
                 ContractError::integrity("DIGEST_MISMATCH", error, "Use the exact candidate bytes.")
@@ -4911,27 +4936,51 @@ impl PersonalAdmissions {
             outcome["event_id"] = json!(parsed.event_id);
             outcome["event_digest"] = json!(event_digest);
         }
-        let receipt = finalize_principal_receipt(&receipt, &outcome)?;
+        // The batch read the ledger under this lock and `latest` has no
+        // settled receipt for these bytes, so there is nothing to find again:
+        // append without reading the ledger back.
+        let mut receipt = receipt;
+        merge_receipt(&mut receipt, &outcome);
+        crate::store::append_record_durable(
+            crate::StoreKind::Personal,
+            &self.repo,
+            "proposal-decisions.jsonl",
+            &receipt,
+        )?;
         if let Some(key) = receipt_key(&receipt) {
             self.latest.insert(key, receipt.clone());
         }
-        self.held.insert(fact_id, receipt.clone());
+        if let Some(digest) = crate::json::get_str(&receipt, "event_digest") {
+            remember_held(&mut self.held, &fact_id, digest);
+        }
         Ok(Admission::Decided(receipt))
     }
 
     /// The id and digest of the event the store holds for the assertion
     /// `fresh` makes, read back from the bytes a receipt names.
     fn held_event(&self, fact_id: &str, fresh: &Value) -> Option<(String, String)> {
-        let digest = crate::json::get_str(self.held.get(fact_id)?, "event_digest")?;
-        let relative = crate::paths::sharded_relative(digest).ok()?;
-        let bytes = std::fs::read(self.root.join("events").join(relative)).ok()?;
-        if sha256_bytes(&bytes) != digest {
-            return None;
-        }
-        let event = FactEvent::parse(&bytes).ok()?;
-        (event.fact_id == fact_id && same_assertion(&event, fresh))
-            .then(|| (event.event_id, digest.to_owned()))
+        self.held.get(fact_id)?.iter().find_map(|digest| {
+            let relative = crate::paths::sharded_relative(digest).ok()?;
+            let bytes = std::fs::read(self.root.join("events").join(relative)).ok()?;
+            if sha256_bytes(&bytes) != *digest {
+                return None;
+            }
+            let event = FactEvent::parse(&bytes).ok()?;
+            (event.fact_id == fact_id && same_assertion(&event, fresh))
+                .then(|| (event.event_id, digest.clone()))
+        })
     }
+}
+
+/// Put `digest` first among the events held for `fact`, once.
+fn remember_held(
+    held: &mut std::collections::HashMap<String, Vec<String>>,
+    fact: &str,
+    digest: &str,
+) {
+    let digests = held.entry(fact.to_owned()).or_default();
+    digests.retain(|kept| kept != digest);
+    digests.insert(0, digest.to_owned());
 }
 
 /// The fact a candidate would assert in `store`, from its bytes alone.
@@ -4979,9 +5028,11 @@ fn same_assertion(held: &FactEvent, fresh: &Value) -> bool {
 }
 
 /// The event this repository already holds for the assertion `fresh` makes,
-/// as its stored text and value. Nothing is held when an event for the same
-/// fact has another disposition (it was withdrawn or settled otherwise) or
-/// when another event names the held one (it was superseded or answered).
+/// as its stored text and value. The newest matching event is held unless
+/// another event names it (it was superseded or answered) or an event of the
+/// same fact with another disposition postdates it (the fact was withdrawn
+/// or closed since). A non-current event that predates the held one, or
+/// closes an older assertion, does not stop a later one from being held.
 fn held_in_repository(
     repository: &crate::codebase::Repository,
     fresh: &Value,
@@ -4991,7 +5042,9 @@ fn held_in_repository(
     };
     let fact_marker = format!("\"fact_id\":{}", value_marker(fact_id));
     let files = repository.stored_events()?;
-    let mut held: Option<(&crate::codebase::StoredFile, FactEvent)> = None;
+    let mut matching: Vec<(&crate::codebase::StoredFile, FactEvent)> = Vec::new();
+    // When the latest event of the fact that is not `current` was asserted.
+    let mut closed_at: Option<String> = None;
     for file in &files {
         if !crate::store::bytes_contain(&file.bytes, fact_marker.as_bytes()) {
             continue;
@@ -5003,33 +5056,44 @@ fn held_in_repository(
             continue;
         }
         if event.disposition != "current" {
-            return Ok(None);
+            if closed_at
+                .as_deref()
+                .is_none_or(|kept| kept < event.asserted_at.as_str())
+            {
+                closed_at = Some(event.asserted_at.clone());
+            }
+            continue;
         }
         if file.path_alias || !same_assertion(&event, fresh) {
             continue;
         }
-        let earlier = held.as_ref().is_none_or(|(_, kept)| {
-            (event.asserted_at.as_str(), event.event_id.as_str())
-                < (kept.asserted_at.as_str(), kept.event_id.as_str())
-        });
-        if earlier {
-            held = Some((file, event));
+        matching.push((file, event));
+    }
+    matching.sort_by(|(_, left), (_, right)| {
+        (right.asserted_at.as_str(), right.event_id.as_str())
+            .cmp(&(left.asserted_at.as_str(), left.event_id.as_str()))
+    });
+    for (file, event) in matching {
+        if closed_at
+            .as_deref()
+            .is_some_and(|closed| closed >= event.asserted_at.as_str())
+        {
+            // Everything older than this one is closed too.
+            return Ok(None);
         }
+        let id_marker = value_marker(&event.event_id);
+        if files.iter().any(|other| {
+            other.relative != file.relative
+                && crate::store::bytes_contain(&other.bytes, id_marker.as_bytes())
+        }) {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(file.bytes.clone()) else {
+            return Ok(None);
+        };
+        return Ok(Some((text, event.document())));
     }
-    let Some((file, event)) = held else {
-        return Ok(None);
-    };
-    let id_marker = value_marker(&event.event_id);
-    if files.iter().any(|other| {
-        other.relative != file.relative
-            && crate::store::bytes_contain(&other.bytes, id_marker.as_bytes())
-    }) {
-        return Ok(None);
-    }
-    let Ok(text) = String::from_utf8(file.bytes.clone()) else {
-        return Ok(None);
-    };
-    Ok(Some((text, event.document())))
+    Ok(None)
 }
 
 /// Route unresolved evidence to one durable question per scope and decision.
@@ -5473,5 +5537,100 @@ mod held_fact_tests {
                 .expect("lookup")
                 .is_none()
         );
+    }
+
+    fn closed(key: &crate::crypto::PrivateKey, base: &Value, at: &str, disposition: &str) -> Value {
+        resigned(
+            key,
+            &event(key, STATEMENT, at),
+            |document: &mut Map<String, Value>| {
+                document.insert("disposition".to_owned(), json!(disposition));
+                document.insert("parents".to_owned(), json!([base["event_id"]]));
+            },
+        )
+    }
+
+    #[test]
+    fn a_statement_asserted_again_after_its_fact_was_closed_is_held() {
+        let (_temp, repository) = repository();
+        let key = crate::crypto::PrivateKey::generate();
+        let first = event(&key, STATEMENT, "2026-12-01T00:00:00.000Z");
+        store(&repository, &first);
+        store(
+            &repository,
+            &closed(&key, &first, "2026-12-01T01:00:00.000Z", "orphan_abandoned"),
+        );
+        let fresh = event(&key, STATEMENT, "2026-12-02T00:00:00.000Z");
+        // Nothing stands for the statement while the closure is the latest.
+        assert!(
+            held_in_repository(&repository, &fresh)
+                .expect("lookup")
+                .is_none()
+        );
+        // Once it is asserted again, repeats hold that assertion instead of
+        // adding an event each time.
+        let again = event(&key, STATEMENT, "2026-12-03T00:00:00.000Z");
+        store(&repository, &again);
+        let fresh = event(&key, STATEMENT, "2026-12-04T00:00:00.000Z");
+        let (_, held) = held_in_repository(&repository, &fresh)
+            .expect("lookup")
+            .expect("held");
+        assert_eq!(held["event_id"], again["event_id"]);
+    }
+
+    #[test]
+    fn an_event_closed_before_the_held_one_was_asserted_does_not_stop_it() {
+        let (_temp, repository) = repository();
+        let key = crate::crypto::PrivateKey::generate();
+        let early = event(&key, STATEMENT, "2026-11-01T00:00:00.000Z");
+        store(
+            &repository,
+            &closed(&key, &early, "2026-11-02T00:00:00.000Z", "withdrawn"),
+        );
+        let current = event(&key, STATEMENT, "2026-12-01T00:00:00.000Z");
+        store(&repository, &current);
+        let fresh = event(&key, STATEMENT, "2026-12-02T00:00:00.000Z");
+        let (_, held) = held_in_repository(&repository, &fresh)
+            .expect("lookup")
+            .expect("held");
+        assert_eq!(held["event_id"], current["event_id"]);
+    }
+
+    #[test]
+    fn a_personal_fact_signed_with_other_kinds_in_turn_holds_each() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let key = crate::crypto::PrivateKey::generate();
+        let claim = event(&key, STATEMENT, "2026-12-01T00:00:00.000Z");
+        let decision = resigned(
+            &key,
+            &event(&key, STATEMENT, "2026-12-02T00:00:00.000Z"),
+            |document| {
+                document.insert("atom_kind".to_owned(), json!("decision"));
+            },
+        );
+        let mut held = std::collections::HashMap::new();
+        for signed in [&claim, &decision] {
+            let parsed = FactEvent::from_value(signed).expect("parse");
+            let (_, digest) =
+                crate::store::write_content_addressed_event(temp.path(), &parsed).expect("write");
+            remember_held(&mut held, &parsed.fact_id, &digest);
+        }
+        let admissions = PersonalAdmissions {
+            _lock: std::fs::File::open(temp.path()).expect("lock"),
+            root: temp.path().to_owned(),
+            latest: std::collections::HashMap::new(),
+            held,
+            repo: temp.path().to_owned(),
+        };
+        let fact = claim["fact_id"].as_str().expect("fact");
+        // The newest receipt names the decision; the claim is still held.
+        let fresh = event(&key, STATEMENT, "2026-12-03T00:00:00.000Z");
+        let (id, _) = admissions.held_event(fact, &fresh).expect("claim held");
+        assert_eq!(id, claim["event_id"].as_str().expect("id"));
+        let fresh = resigned(&key, &fresh, |document| {
+            document.insert("atom_kind".to_owned(), json!("decision"));
+        });
+        let (id, _) = admissions.held_event(fact, &fresh).expect("decision held");
+        assert_eq!(id, decision["event_id"].as_str().expect("id"));
     }
 }

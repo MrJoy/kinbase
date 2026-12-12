@@ -77,8 +77,6 @@ pub fn start_if_due(root: &Path) {
         .spawn();
 }
 
-/// Dream over the Personal store at `root`. `force` dreams even when one is
-/// not due.
 /// Take the dream lease on the Personal store at `root` without waiting:
 /// `None` when another dream (or a retraction) holds it. The lease is held
 /// until the returned file is dropped.
@@ -98,6 +96,8 @@ pub(crate) fn try_lease(root: &Path) -> Result<Option<fs::File>, ContractError> 
     Ok(Some(lease))
 }
 
+/// Dream over the Personal store at `root`. `force` dreams even when one is
+/// not due.
 pub fn dream(root: &Path, force: bool) -> Result<Value, ContractError> {
     let Some(_lease) = try_lease(root)? else {
         return Ok(json!({"status": "busy"}));

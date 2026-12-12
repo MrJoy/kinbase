@@ -158,24 +158,36 @@ kinbase compact-facts [--repo PATH...] [--apply]
 ```
 
 `ingest` returns adapter receipt and observation/fact counts, never success by count
-alone. `retract` withdraws what selected source prompts became: a prompt
-whose text opens with a harness frame (`--harness-turns`), one message, or a
-whole session. It records each in the Personal store's `retractions.jsonl`, marks
-the derived Personal facts `retracted`, deletes the admitted events from the
+alone. `explain` shows reducer steps, rejected events, current/conflict/Unknown state,
+and evidence that would change it. Ceiling breaches return omitted/refused counts.
+
+`retract` withdraws what selected source prompts became: a prompt whose text
+opens with a harness frame (`--harness-turns`), one message, or a whole session.
+It records each in the Personal store's `retractions.jsonl` (with the atom ids,
+candidate ids and event ids involved), marks the derived Personal facts
+`retracted`, deletes the admitted events and their local receipts from the
 Personal store and from the Codebase store of each `--repo`, and removes the
 records from the Personal ledgers, keeping each replaced ledger as a dated backup
-for a week. Without `--apply` it reports and writes nothing; a Codebase store it
-reached but was not given is listed under `codebases_not_visited`. Each `--repo` is
-also cleaned of the events earlier retractions recorded, so a clone or worktree
-can be visited after the first retraction. `compact-facts` collapses the events that repeat an assertion (the same signed
+for a week. Without `--apply` it reports and writes nothing. A Codebase store it
+reached but was not given is listed under `codebases_not_visited`, and events
+admitted to a Company store, which it never deletes, under
+`company_events_not_deleted`. Each `--repo` is also cleaned of the events earlier
+retractions recorded, so a clone or worktree can be visited after the first
+retraction. A repository with a published manifest reports
+`manifest_republish_needed`; run `kinbase repo publish-manifest` there, or fsck
+reports `MANIFEST_INCOMPLETE`.
+
+`compact-facts` collapses the events that repeat an assertion (the same signed
 document but for when it was signed and which candidate it came from) to the
 earliest, in the Personal store and in the Codebase store of each `--repo`. A group
 is left whole when its fact has an event of another disposition, when another event
-names one of its events, or when an unfinished fan-out bound one. Receipts that
-named a deleted event name the kept one, with `"held": true`; Personal receipts gain
+names one of its events, or when an unfinished fan-out bound one. An event a
+published manifest lists is never deleted, and the earliest of those is the one kept;
+an event an earlier retraction recorded is never the one kept. Receipts that named a
+deleted event name the kept one, with `"held": true`; Personal receipts gain
 `event_digest`; Core marks a Personal fact that repeats a current statement
-`duplicate`. Without `--apply` it reports and writes nothing. `explain` shows reducer steps, rejected events, current/conflict/Unknown state,
-and evidence that would change it. Ceiling breaches return omitted/refused counts.
+`duplicate`. Two `--repo` paths to one repository are refused. Without `--apply` it
+reports and writes nothing.
 
 ## Session, candidates, and approval
 

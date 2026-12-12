@@ -11,8 +11,10 @@ Notable changes to Kinbase. Dates are UTC.
   each, in the Personal store and in the Codebase store of each `--repo`. It
   points the receipts that named a deleted event at the kept one, gives every
   Personal receipt the `event_digest` a later admission holds its event by,
-  and marks Core facts that repeat a current statement `duplicate`. Without
-  `--apply` it only reports.
+  and marks Core facts that repeat a current statement `duplicate`. An event
+  a published manifest lists is never deleted, an event an earlier
+  retraction recorded is never the one kept, and two `--repo` paths to one
+  repository are refused. Without `--apply` it only reports.
 - Retracting the Core fact that made a statement current makes the earliest
   remaining duplicate of it current.
 - `kinbase retract` withdraws what selected source prompts became, in every
@@ -26,7 +28,12 @@ Notable changes to Kinbase. Dates are UTC.
   a dream compacts them, under the dream lease, and each replaced ledger is kept
   as a dated backup for a week. Each `--repo` is also cleaned of the events
   earlier retractions recorded, so other clones and worktrees can be visited
-  later. Without `--apply` it only reports.
+  later. Without `--apply` it only reports. A deleted Codebase event's local
+  receipt is removed with it, the retraction record lists the atom ids, and the
+  plan lists Company events it leaves in the remote under
+  `company_events_not_deleted`. A repository that had a published manifest
+  reports `manifest_republish_needed`; `kinbase repo publish-manifest` clears
+  the fsck `MANIFEST_INCOMPLETE` that follows.
 
 ### Changed
 

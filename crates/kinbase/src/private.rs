@@ -771,22 +771,40 @@ impl PrivateStore {
         let logical_key = crate::json::get_str(fact, "logical_key")
             .unwrap_or_default()
             .to_owned();
-        // A statement already current is not added again: each atom used to
-        // add its own row, so one statement repeated across prompts stood as
-        // many facts (12,708 current rows held 4,130 statements).
+        // A statement another current fact states is recorded as a
+        // `duplicate`, which no reader takes as current: each atom used to
+        // add its own current row, so one statement repeated across prompts
+        // stood as many facts (12,708 current rows held 4,130 statements).
+        // The row stays, so the statement can become current again through
+        // it when the fact that stated it first is retracted.
         let statement = crate::json::get_str(fact, "statement");
+        let status = if self.statement_is_current(statement)? {
+            "duplicate"
+        } else {
+            "current"
+        };
         let inserted = self
             .connection
             .execute(
-                "INSERT OR IGNORE INTO personal_facts(fact_id, logical_key, record, created_at, status)
-                 SELECT ?1, ?2, ?3, ?4, 'current'
-                 WHERE ?5 IS NULL OR NOT EXISTS (
-                     SELECT 1 FROM personal_facts
-                     WHERE status = 'current' AND json_extract(record, '$.statement') = ?5)",
-                params![fact_id, logical_key, canonical_record(fact)?, now, statement],
+                "INSERT OR IGNORE INTO personal_facts(fact_id, logical_key, record, created_at, status) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![fact_id, logical_key, canonical_record(fact)?, now, status],
             )
             .map_err(sqlite_error("personal fact"))?;
-        Ok(inserted == 1)
+        Ok(inserted == 1 && status == "current")
+    }
+
+    fn statement_is_current(&self, statement: Option<&str>) -> Result<bool, ContractError> {
+        let Some(statement) = statement else {
+            return Ok(false);
+        };
+        self.connection
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM personal_facts
+                 WHERE status = 'current' AND json_extract(record, '$.statement') = ?1)",
+                params![statement],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(sqlite_error("personal fact statement"))
     }
 
     pub fn personal_facts(&self) -> Result<Vec<Value>, ContractError> {
@@ -1922,6 +1940,15 @@ mod personal_fact_tests {
                 .expect("c")
         );
         assert_eq!(store.personal_facts().expect("facts").len(), 2);
+        let duplicates: i64 = store
+            .connection
+            .query_row(
+                "SELECT count(*) FROM personal_facts WHERE status = 'duplicate'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(duplicates, 1);
     }
 
     #[test]

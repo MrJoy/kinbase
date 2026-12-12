@@ -49,7 +49,8 @@ Notable changes to Kinbase. Dates are UTC.
   Personal admissions now run under a lock in the Personal store and read the
   receipts inside it.
 - Core keeps one current Personal fact per statement. Each atom added its own
-  row, so 12,708 current rows held 4,130 statements.
+  current row, so 12,708 current rows held 4,130 statements. A fact whose
+  statement is already current is recorded as `duplicate`, which readers skip.
 - `hooks dispatch` no longer exits 4 (`CONFIG_INVARIANT`, "inherited
   descriptor(s) outside the frozen allowlist") when the host leaks an open
   descriptor into the hook. Startup attestation closes such descriptors for a

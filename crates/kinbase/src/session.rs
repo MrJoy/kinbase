@@ -4235,7 +4235,7 @@ fn build_destination_event(
 
 /// The destination event for a candidate, signed by `key` at `now`.
 /// `company_authority` is the registered identity of `key`, if any.
-fn signed_destination_event(
+pub(crate) fn signed_destination_event(
     store: crate::StoreKind,
     repository_uuid: &str,
     record: &Value,
@@ -4962,16 +4962,25 @@ const SIGNING_FIELDS: &[&str] = &[
 ];
 
 /// Whether `held` makes the assertion `fresh` makes, signed by the same key,
-/// and stands on its own: `current`, with no end to its validity (asserting
-/// a transient fact again renews it), and correctly signed.
+/// and stands on its own.
 fn same_assertion(held: &FactEvent, fresh: &Value) -> bool {
-    if held.disposition != "current"
-        || held.effective_until.is_some()
-        || held.verify_signature().is_none()
-    {
-        return false;
-    }
-    let assertion = |document: Value| match document {
+    held_assertion(held).is_some_and(|assertion| assertion == assertion_of(fresh.clone()))
+}
+
+/// What `event` asserts, when it can stand for every event that asserts the
+/// same: `current`, with no end to its validity (asserting a transient fact
+/// again renews it), and correctly signed.
+pub(crate) fn held_assertion(event: &FactEvent) -> Option<Value> {
+    (event.disposition == "current"
+        && event.effective_until.is_none()
+        && event.verify_signature().is_some())
+    .then(|| assertion_of(event.document()))
+}
+
+/// A signed event document without the fields that say when it was signed
+/// and which candidate it came from.
+fn assertion_of(document: Value) -> Value {
+    match document {
         Value::Object(mut map) => {
             for field in SIGNING_FIELDS {
                 map.remove(*field);
@@ -4979,8 +4988,7 @@ fn same_assertion(held: &FactEvent, fresh: &Value) -> bool {
             Value::Object(map)
         }
         other => other,
-    };
-    assertion(held.document()) == assertion(fresh.clone())
+    }
 }
 
 /// The event this repository already holds for the assertion `fresh` makes,

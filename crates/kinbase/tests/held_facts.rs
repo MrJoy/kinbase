@@ -225,3 +225,68 @@ fn two_stops_admitting_one_candidate_sign_it_once() {
         .collect();
     assert_eq!(committed.len(), 1, "{receipts}");
 }
+
+fn receipts(world: &World) -> Vec<Value> {
+    fs::read_to_string(world.personal.join("proposal-decisions.jsonl"))
+        .expect("receipts")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("receipt"))
+        .collect()
+}
+
+#[test]
+fn compaction_collapses_repeats_an_older_store_holds() {
+    let world = world();
+    let first = personal_receipt(&observe(&world, "session-a", STATEMENT));
+    // As an older store holds it: receipts without the event digest, so the
+    // next admission of the statement signs it again.
+    let decisions = world.personal.join("proposal-decisions.jsonl");
+    let stripped: String = receipts(&world)
+        .into_iter()
+        .map(|mut receipt| {
+            receipt
+                .as_object_mut()
+                .expect("object")
+                .remove("event_digest");
+            format!("{}\n", kinbase::json::canonical_text(&receipt))
+        })
+        .collect();
+    fs::write(&decisions, stripped).expect("strip digests");
+    let second = personal_receipt(&observe(&world, "session-b", STATEMENT));
+    assert_ne!(second["event_id"], first["event_id"]);
+    assert_eq!(event_count(&world.personal), 2);
+
+    let planned = ok(&kinbase(&world, &["compact-facts", "--json"]));
+    assert_eq!(planned["status"], "planned", "{planned}");
+    assert_eq!(planned["personal"]["events_to_delete"], 1, "{planned}");
+    assert_eq!(planned["receipts_to_amend"], 2, "{planned}");
+    assert_eq!(event_count(&world.personal), 2);
+
+    let applied = ok(&kinbase(&world, &["compact-facts", "--apply", "--json"]));
+    assert_eq!(applied["personal"]["events_deleted"], 1, "{applied}");
+    assert_eq!(event_count(&world.personal), 1);
+    let committed: Vec<Value> = receipts(&world)
+        .into_iter()
+        .filter(|receipt| receipt["state"] == "committed")
+        .collect();
+    assert_eq!(committed.len(), 2);
+    for receipt in &committed {
+        assert_eq!(receipt["event_id"], first["event_id"], "{receipt}");
+        assert_eq!(receipt["event_digest"], first["event_digest"], "{receipt}");
+    }
+    let moved = committed
+        .iter()
+        .find(|receipt| receipt["candidate_id"] == second["candidate_id"])
+        .expect("second receipt");
+    assert_eq!(moved["held"], true);
+
+    // The digest it learned lets the next admission hold the event.
+    let third = personal_receipt(&observe(&world, "session-c", STATEMENT));
+    assert_eq!(third["held"], true, "{third}");
+    assert_eq!(third["event_id"], first["event_id"]);
+    assert_eq!(event_count(&world.personal), 1);
+
+    let again = ok(&kinbase(&world, &["compact-facts", "--json"]));
+    assert_eq!(again["personal"]["events_to_delete"], 0, "{again}");
+    assert_eq!(again["receipts_to_amend"], 0, "{again}");
+}

@@ -145,6 +145,9 @@ fn dispatch(json: bool, command: Command, native_stop: &mut bool) -> Result<(), 
                 );
             }
         }
+        Command::CompactFacts { repos, apply } => {
+            crate::compact::compact_facts(&repos, apply, json)?;
+        }
         Command::Retract {
             harness_turns,
             messages,

@@ -154,6 +154,7 @@ kinbase explain LOGICAL_KEY --repo PATH --decision TEXT
 kinbase project --repo PATH --task TEXT --decision TEXT --working-set ID...
 kinbase retract --harness-turns|--message ID...|--session ID... [--repo PATH...] \
   [--reason TEXT] [--apply]
+kinbase compact-facts [--repo PATH...] [--apply]
 ```
 
 `ingest` returns adapter receipt and observation/fact counts, never success by count
@@ -166,7 +167,14 @@ records from the Personal ledgers, keeping each replaced ledger as a dated backu
 for a week. Without `--apply` it reports and writes nothing; a Codebase store it
 reached but was not given is listed under `codebases_not_visited`. Each `--repo` is
 also cleaned of the events earlier retractions recorded, so a clone or worktree
-can be visited after the first retraction. `explain` shows reducer steps, rejected events, current/conflict/Unknown state,
+can be visited after the first retraction. `compact-facts` collapses the events that repeat an assertion (the same signed
+document but for when it was signed and which candidate it came from) to the
+earliest, in the Personal store and in the Codebase store of each `--repo`. A group
+is left whole when its fact has an event of another disposition, when another event
+names one of its events, or when an unfinished fan-out bound one. Receipts that
+named a deleted event name the kept one, with `"held": true`; Personal receipts gain
+`event_digest`; Core marks a Personal fact that repeats a current statement
+`duplicate`. Without `--apply` it reports and writes nothing. `explain` shows reducer steps, rejected events, current/conflict/Unknown state,
 and evidence that would change it. Ceiling breaches return omitted/refused counts.
 
 ## Session, candidates, and approval

@@ -410,7 +410,7 @@ fn delete_events(
 }
 
 /// Every regular file under `root`, which is sharded two levels deep.
-fn event_files(root: &Path) -> Result<Vec<PathBuf>, ContractError> {
+pub(crate) fn event_files(root: &Path) -> Result<Vec<PathBuf>, ContractError> {
     let mut files = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {

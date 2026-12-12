@@ -56,6 +56,18 @@ pub enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// Collapse the events that repeat an assertion to the earliest, in the
+    /// Personal store and in each named repository's Codebase store; point
+    /// the receipts that named the others at it, and mark the Core facts that
+    /// repeat a current statement `duplicate`. A dry run unless `--apply`.
+    CompactFacts {
+        /// A repository whose Codebase store is compacted. Repeatable.
+        #[arg(long = "repo")]
+        repos: Vec<PathBuf>,
+        /// Make the changes; without it nothing is written.
+        #[arg(long)]
+        apply: bool,
+    },
     Ingest {
         source_kind: String,
         source: PathBuf,

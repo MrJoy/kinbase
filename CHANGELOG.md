@@ -6,6 +6,15 @@ Notable changes to Kinbase. Dates are UTC.
 
 ### Added
 
+- `kinbase compact-facts` collapses the events that repeat an assertion,
+  which stores admitted before held facts are full of, to the earliest of
+  each, in the Personal store and in the Codebase store of each `--repo`. It
+  points the receipts that named a deleted event at the kept one, gives every
+  Personal receipt the `event_digest` a later admission holds its event by,
+  and marks Core facts that repeat a current statement `duplicate`. Without
+  `--apply` it only reports.
+- Retracting the Core fact that made a statement current makes the earliest
+  remaining duplicate of it current.
 - `kinbase retract` withdraws what selected source prompts became, in every
   store this machine wrote it to. `--harness-turns` selects prompts whose text
   opens with a harness frame, which is what earlier versions recorded as the

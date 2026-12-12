@@ -175,12 +175,17 @@ fn unix_seconds() -> u64 {
 /// Whether a record is one a retraction removes.
 pub(crate) type Removal<'a> = &'a dyn Fn(&Map<String, Value>) -> bool;
 
+/// A change to a record a rewrite keeps; true when it changed the record.
+pub(crate) type Amendment<'a> = &'a dyn Fn(&mut Map<String, Value>) -> bool;
+
 /// What a dream keeps of a ledger, line by line, carrying what it has seen.
 struct Filter<'a> {
     /// The ledger's identity, for compaction; `None` keeps every identity.
     spec: Option<&'static crate::ledger_index::Spec>,
     /// Records a retraction removes, whatever their identity.
     remove: Option<Removal<'a>>,
+    /// A change made to each record kept.
+    amend: Option<Amendment<'a>>,
     checkpoints: bool,
     seen: HashSet<[u8; 32]>,
     /// Per session, the receipts an earlier checkpoint listed as settled.
@@ -204,6 +209,20 @@ impl Filter<'_> {
             return None;
         }
         let mut line = line.to_vec();
+        if let Some(amend) = self.amend {
+            let original = record.clone();
+            if amend(&mut record) {
+                match crate::json::try_canonical_bytes(&Value::Object(record.clone())) {
+                    Ok(amended) => {
+                        line = amended;
+                        self.reencoded += 1;
+                    }
+                    // Kept as written: a rewrite never discards what it
+                    // cannot write back.
+                    Err(_) => record = original,
+                }
+            }
+        }
         if self.checkpoints {
             let original = record.clone();
             if !self.reencode_checkpoint(&mut record) {
@@ -327,6 +346,7 @@ fn compact(path: &Path) -> Result<Value, ContractError> {
     let filter = Filter {
         spec: Some(spec),
         remove: None,
+        amend: None,
         checkpoints: name == "session-checkpoints.jsonl",
         seen: HashSet::new(),
         settled: HashMap::new(),
@@ -341,9 +361,24 @@ fn compact(path: &Path) -> Result<Value, ContractError> {
 /// copy swapped in under it, the replaced ledger kept as a dated backup. The
 /// caller holds the dream lease. Nothing else is dropped or re-encoded.
 pub(crate) fn remove_records(path: &Path, remove: Removal<'_>) -> Result<Value, ContractError> {
+    edit_records(path, Some(remove), None)
+}
+
+/// Change the records `amend` changes in one Personal ledger in place, as
+/// [`remove_records`] removes them.
+pub(crate) fn amend_records(path: &Path, amend: Amendment<'_>) -> Result<Value, ContractError> {
+    edit_records(path, None, Some(amend))
+}
+
+fn edit_records(
+    path: &Path,
+    remove: Option<Removal<'_>>,
+    amend: Option<Amendment<'_>>,
+) -> Result<Value, ContractError> {
     let filter = Filter {
         spec: None,
-        remove: Some(remove),
+        remove,
+        amend,
         checkpoints: false,
         seen: HashSet::new(),
         settled: HashMap::new(),

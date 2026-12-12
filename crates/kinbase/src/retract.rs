@@ -105,7 +105,7 @@ pub fn retract(
             "Retry when it finishes.",
         ));
     };
-    let plan = plan(&root, selection)?;
+    let (plan, kept) = plan(&root, selection)?;
     let mut result = summarize(&plan, repos);
     result["applied"] = json!(apply);
     if apply {
@@ -127,7 +127,10 @@ pub fn retract(
     // A repository is cleaned of everything retracted so far, not only of
     // this run's selection: a clone or worktree visited after the first
     // retraction still holds events the ledgers no longer name.
-    let recorded = recorded_events(&root)?;
+    let mut recorded = recorded_events(&root)?;
+    for ids in recorded.values_mut() {
+        ids.retain(|id| !kept.contains(id));
+    }
     let mut codebases = Vec::new();
     for repo in repos {
         codebases.push(retract_codebase(repo, &plan, &recorded, apply)?);
@@ -148,7 +151,12 @@ pub fn retract(
 }
 
 /// Read the Personal ledgers once each and gather what the selection reaches.
-fn plan(root: &Path, selection: &Selection) -> Result<Vec<Retracted>, ContractError> {
+/// What the selection reaches, and the events receipts outside it name: a
+/// receipt that holds another candidate's event keeps that event standing.
+fn plan(
+    root: &Path,
+    selection: &Selection,
+) -> Result<(Vec<Retracted>, HashSet<String>), ContractError> {
     // observation id -> (message id, session id)
     let mut observations: HashMap<String, (String, String)> = HashMap::new();
     for_each_record(&root.join("observations.jsonl"), |record| {
@@ -223,13 +231,15 @@ fn plan(root: &Path, selection: &Selection) -> Result<Vec<Retracted>, ContractEr
             by_candidate.insert(candidate.to_owned(), key);
         }
     })?;
+    let mut kept: HashSet<String> = HashSet::new();
     for_each_record(&root.join("proposal-decisions.jsonl"), |record| {
-        let Some(key) = str_of(record, "candidate_id").and_then(|id| by_candidate.get(id)) else {
-            return;
-        };
         let (Some(destination), Some(event)) =
             (str_of(record, "destination"), str_of(record, "event_id"))
         else {
+            return;
+        };
+        let Some(key) = str_of(record, "candidate_id").and_then(|id| by_candidate.get(id)) else {
+            kept.insert(event.to_owned());
             return;
         };
         if let Some(item) = selected.get_mut(key) {
@@ -239,7 +249,13 @@ fn plan(root: &Path, selection: &Selection) -> Result<Vec<Retracted>, ContractEr
                 .insert(event.to_owned());
         }
     })?;
-    Ok(selected.into_values().collect())
+    for item in selected.values_mut() {
+        for events in item.events.values_mut() {
+            events.retain(|event| !kept.contains(event));
+        }
+        item.events.retain(|_, events| !events.is_empty());
+    }
+    Ok((selected.into_values().collect(), kept))
 }
 
 fn summarize(plan: &[Retracted], repos: &[PathBuf]) -> Value {
@@ -639,6 +655,60 @@ mod tests {
         assert_eq!(applied["events_deleted"], 1, "{applied}");
         assert!(!retracted.exists());
         assert!(kept.exists());
+    }
+
+    #[test]
+    fn an_event_a_surviving_receipt_names_is_kept() {
+        let root = tempfile::tempdir().expect("personal");
+        let write = |name: &str, records: &[Value]| {
+            let text: String = records.iter().map(|record| format!("{record}\n")).collect();
+            fs::write(root.path().join(name), text).expect(name);
+        };
+        write(
+            "observations.jsonl",
+            &[
+                json!({"observation_id": "obs_a", "native_id": "m_a", "source_identity": "session:s1"}),
+                json!({"observation_id": "obs_b", "native_id": "m_b", "source_identity": "session:s2"}),
+            ],
+        );
+        write(
+            "atoms.jsonl",
+            &[
+                json!({"observation_id": "obs_a", "atom_id": "atom_a", "statement": "<task-notification> <status>completed</status>"}),
+                json!({"observation_id": "obs_b", "atom_id": "atom_b", "statement": "The retry test then failed."}),
+            ],
+        );
+        write(
+            "candidates.jsonl",
+            &[
+                json!({"candidate_id": "cand_a", "session_id": "s1", "message_id": "m_a"}),
+                json!({"candidate_id": "cand_b", "session_id": "s2", "message_id": "m_b"}),
+            ],
+        );
+        // cand_b's receipt holds the event cand_a's admission signed.
+        write(
+            "proposal-decisions.jsonl",
+            &[
+                json!({"candidate_id": "cand_a", "destination": "personal", "event_id": "event_shared"}),
+                json!({"candidate_id": "cand_a", "destination": "codebase:x", "event_id": "event_own"}),
+                json!({"candidate_id": "cand_b", "destination": "personal", "event_id": "event_shared", "held": true}),
+            ],
+        );
+        let selection = Selection {
+            harness_turns: true,
+            ..Selection::default()
+        };
+        let (plan, kept) = plan(root.path(), &selection).expect("plan");
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].observation_id, "obs_a");
+        assert!(kept.contains("event_shared"));
+        assert_eq!(
+            plan[0].events,
+            BTreeMap::from([(
+                "codebase:x".to_owned(),
+                BTreeSet::from(["event_own".to_owned()])
+            )])
+        );
     }
 
     #[test]

@@ -34,7 +34,8 @@ Notable changes to Kinbase. Dates are UTC.
 
 - A user turn the host's harness wrote is no longer recorded as the person's
   prompt. Claude Code delivers background-task notifications, subagent and
-  peer hand-backs, coordinator messages, compaction summaries, interruption
+  peer hand-backs (with or without their `<agent-message>` envelope),
+  coordinator messages, compaction summaries, interruption
   markers, local command output and bare system reminders through
   UserPromptSubmit and records them as `user` transcript lines. Each sentence
   of a subagent's report became a Personal claim in the person's voice,

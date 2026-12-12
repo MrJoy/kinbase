@@ -5,6 +5,7 @@
 //! - `status` closes only its own repository's overdue apologies, writes the
 //!   terminal event at the repository root, and the orphaned claim is
 //!   withdrawn by the reducer.
+//! - A statement the repository already holds is not committed again.
 
 mod support;
 
@@ -422,4 +423,86 @@ fn status_closes_only_its_own_overdue_apologies_at_the_repository_root() {
         .filter(|event| event["disposition"] == "orphan_abandoned")
         .count();
     assert_eq!(terminal, 1);
+}
+
+/// `session observe` of one message in `session`, from `directory`, in the
+/// certified world.
+fn observe_in(
+    world: &Certified,
+    directory: &Path,
+    session: &str,
+    id: &str,
+    text: &str,
+    source_kind: &str,
+) -> Value {
+    let event = world._temp.path().join(format!("{session}-{id}.jsonl"));
+    fs::write(
+        &event,
+        jsonl(&[json!({"id": id, "role": "user", "text": text,
+                       "observed_at": now(), "source_kind": source_kind})]),
+    )
+    .expect("event");
+    let output = Command::new(env!("CARGO_BIN_EXE_kinbase"))
+        .current_dir(directory)
+        .args(["session", "observe", session, "--json", "--event"])
+        .arg(&event)
+        .env("HOME", &world.home)
+        .env("XDG_CONFIG_HOME", &world.config_home)
+        .env("XDG_STATE_HOME", world._temp.path().join("state"))
+        .env_remove("KINBASE_COMPANY_URL")
+        .output_alone()
+        .expect("run kinbase");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("observe JSON")
+}
+
+fn admissions_to<'a>(observed: &'a Value, destination: &str) -> Vec<&'a Value> {
+    observed["admissions"]
+        .as_array()
+        .expect("admissions")
+        .iter()
+        .filter(|receipt| {
+            receipt["destination"]
+                .as_str()
+                .is_some_and(|name| name.starts_with(destination))
+        })
+        .collect()
+}
+
+#[test]
+fn a_statement_the_repository_holds_is_not_committed_again() {
+    let world = certified();
+    let statement = "The retry scheduler caps backoff at 30 seconds.";
+    let first = observe_in(
+        &world,
+        &world.repo,
+        "session-a",
+        "m1",
+        statement,
+        "repo_code",
+    );
+    let second = observe_in(
+        &world,
+        &world.repo,
+        "session-b",
+        "m1",
+        statement,
+        "repo_code",
+    );
+    let first = admissions_to(&first, "codebase:");
+    let second = admissions_to(&second, "codebase:");
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(second.len(), 1, "{second:?}");
+    assert_eq!(first[0]["state"], "committed", "{first:?}");
+    assert_eq!(second[0]["state"], "committed", "{second:?}");
+    assert_ne!(first[0]["receipt_id"], second[0]["receipt_id"]);
+    assert_eq!(second[0]["event_id"], first[0]["event_id"], "{second:?}");
+    assert_eq!(second[0]["held"], true);
+    let events = events_under(&world.repo.join(".kin").join("events"));
+    assert_eq!(events.len(), 1, "{events:?}");
 }

@@ -809,6 +809,17 @@ pub fn observe(
             crate::json::get_str(candidate, "destination")
                 .is_some_and(|destination| destination.starts_with("company"))
         });
+    // Personal first, as one batch under the Personal admission lock.
+    let (personal, local): (Vec<&Value>, Vec<&Value>) = local
+        .into_iter()
+        .partition(|candidate| crate::json::get_str(candidate, "destination") == Some("personal"));
+    if !personal.is_empty() {
+        let mut admitting = PersonalAdmissions::open(&repo, &personal)?;
+        for candidate in personal {
+            let digest = candidate_digest(candidate)?;
+            admissions.push(admitting.admit(candidate, &digest)?.into_value());
+        }
+    }
     for candidate in local.into_iter().chain(company) {
         admissions.push(admit_candidate(&launcher, &repo, candidate)?);
     }
@@ -2104,14 +2115,40 @@ pub fn checkpoint_internal(session: &str) -> Result<(Value, Option<ContractError
         let launcher = crate::launcher::Launcher::load();
         let latest = latest_receipts(&candidates.keys().map(String::as_str).collect());
         let mut decisions_synced = false;
-        // Company last, as `observe` admits: a Codebase sibling committed
-        // after the Company attempt failed would be owed no apology.
+        // Personal first and Company last, as `observe` admits: a Codebase
+        // sibling committed after the Company attempt failed would be owed no
+        // apology. The Personal admissions share one batch under the Personal
+        // admission lock, released before any shared destination is tried.
+        let is_personal =
+            |candidate: &Value| crate::json::get_str(candidate, "destination") == Some("personal");
         let mut ordered: Vec<&Value> = candidates.values().collect();
         ordered.sort_by_key(|candidate| {
-            crate::json::get_str(candidate, "destination")
-                .is_some_and(|destination| destination.starts_with("company"))
+            (
+                !is_personal(candidate),
+                crate::json::get_str(candidate, "destination")
+                    .is_some_and(|destination| destination.starts_with("company")),
+            )
         });
+        let unsettled_personal: Vec<&Value> = ordered
+            .iter()
+            .copied()
+            .filter(|candidate| is_personal(candidate))
+            .filter(|candidate| {
+                let Ok(latest) = latest.as_ref() else {
+                    return true;
+                };
+                candidate_digest(candidate)
+                    .ok()
+                    .and_then(|digest| candidate_key(candidate, &digest))
+                    .and_then(|key| latest.get(&key))
+                    .is_none_or(|receipt| !receipt_settled(receipt))
+            })
+            .collect();
+        let mut personal: Option<PersonalAdmissions> = None;
         for candidate in ordered {
+            if !is_personal(candidate) {
+                personal = None;
+            }
             let admitted = (|| {
                 let digest = candidate_digest(candidate)?;
                 let latest = latest.as_ref().map_err(Clone::clone)?;
@@ -2130,6 +2167,14 @@ pub fn checkpoint_internal(session: &str) -> Result<(Value, Option<ContractError
                         decisions_synced = true;
                     }
                     return Ok(Admission::Settled(previous.clone()));
+                }
+                if is_personal(candidate) {
+                    if personal.is_none() {
+                        personal = Some(PersonalAdmissions::open(&repo, &unsettled_personal)?);
+                    }
+                    if let Some(personal) = personal.as_mut() {
+                        return personal.admit(candidate, &digest);
+                    }
                 }
                 match &launcher {
                     Ok(launcher) => {
@@ -3093,6 +3138,12 @@ fn reserve_nonce(
         // or crashed after beginning it.
         if let Some(reserved) = bound()? {
             (canonical, event) = reserved;
+        } else if store == crate::StoreKind::Codebase
+            && let Some(held) = held_in_repository(repository, &event)?
+        {
+            // The repository holds this assertion from this signer already:
+            // bind its bytes, and every later step finds them committed.
+            (canonical, event) = held;
         }
         if journal.is_complete("nonce_reservation") {
             return Ok((canonical.into_bytes(), event));
@@ -3262,16 +3313,27 @@ fn receipt_summary(
             "Run fsck; the receipt store is corrupt.",
         )
     })?;
-    Ok(json!({
+    // The destination receipt of a held event is the first admission's;
+    // this candidate keeps its own receipt id.
+    let held = crate::json::get_str(&stored, "candidate_id") != Some(journal.candidate_id.as_str());
+    let mut summary = json!({
         "state": "committed",
-        "receipt_id": crate::json::get_str(&stored, "receipt_id").unwrap_or(receipt_id),
+        "receipt_id": if held {
+            receipt_id
+        } else {
+            crate::json::get_str(&stored, "receipt_id").unwrap_or(receipt_id)
+        },
         "event_digest": event_digest,
         "event_path": event_path,
         "event_id": event.get("event_id").cloned().unwrap_or(Value::Null),
         "fact_id": event.get("fact_id").cloned().unwrap_or(Value::Null),
         "logical_key": event.get("logical_key").cloned().unwrap_or(Value::Null),
         "journal_generation": journal.candidate_id
-    }))
+    });
+    if held {
+        summary["held"] = json!(true);
+    }
+    Ok(summary)
 }
 
 fn commit_company(
@@ -4143,26 +4205,6 @@ pub fn destination_store(destination: &str) -> Result<crate::StoreKind, Contract
     }
 }
 
-pub fn write_fact_event(
-    store: crate::StoreKind,
-    repo: &Path,
-    record: &Value,
-) -> Result<(String, String), ContractError> {
-    let event = build_destination_event(None, store, "", record)?;
-    let fact_id = crate::json::get_str(&event, "fact_id")
-        .unwrap_or_default()
-        .to_owned();
-    let event_id = crate::json::get_str(&event, "event_id")
-        .unwrap_or_default()
-        .to_owned();
-    let parsed = FactEvent::from_value(&event).map_err(|error| {
-        ContractError::integrity("DIGEST_MISMATCH", error, "Use the exact candidate bytes.")
-    })?;
-    let root = crate::store::ensure_store_root(store, repo)?;
-    crate::store::write_content_addressed_event(&root, &parsed)?;
-    Ok((fact_id, event_id))
-}
-
 /// Build and sign the destination event for an admitted candidate. The
 /// admitting principal's local destination key signs it; the event carries
 /// the candidate id as evidence and binds the certified repository identity
@@ -4633,6 +4675,14 @@ enum Admission {
     Decided(Value),
 }
 
+impl Admission {
+    fn into_value(self) -> Value {
+        match self {
+            Admission::Settled(receipt) | Admission::Decided(receipt) => receipt,
+        }
+    }
+}
+
 /// What a receipt decides: one candidate's exact bytes for one destination.
 type ReceiptKey = (String, String, String);
 
@@ -4735,13 +4785,9 @@ fn admit_unsettled(
         "state": "pending"
     });
     match destination_store(destination)? {
-        crate::StoreKind::Personal => {
-            let (fact_id, event_id) = write_fact_event(crate::StoreKind::Personal, repo, record)?;
-            finalize_principal_receipt(
-                &receipt,
-                &json!({"fact_id": fact_id, "event_id": event_id, "state": "committed"}),
-            )
-        }
+        crate::StoreKind::Personal => PersonalAdmissions::open(repo, &[record])?
+            .admit(record, digest)
+            .map(Admission::into_value),
         _ => {
             let saga = fanout_saga_result(
                 launcher,
@@ -4757,6 +4803,238 @@ fn admit_unsettled(
             Ok(receipt)
         }
     }
+}
+
+/// Personal admissions, one at a time across processes. The observe worker
+/// and a Stop checkpoint both admit a session's candidates: each found no
+/// receipt for a candidate, each signed an event, and the second receipt
+/// deduplicated into the first, leaving an event no receipt names (6,508 in
+/// one store). Under this lock an admission sees every receipt written before
+/// it, from one read of the decision ledger for the whole batch.
+///
+/// The batch also knows which facts the store already holds: an admission
+/// whose assertion the store holds from the same signer returns the held
+/// event instead of signing the statement again. Repeating a statement in
+/// another prompt used to add one event per prompt: 34,718 of one store's
+/// 61,216 events repeated a fact it held.
+struct PersonalAdmissions {
+    _lock: std::fs::File,
+    root: std::path::PathBuf,
+    /// The last receipt for each candidate in the batch.
+    latest: std::collections::HashMap<ReceiptKey, Value>,
+    /// The last committed Personal receipt naming each fact the batch
+    /// asserts, when it names the bytes it committed.
+    held: std::collections::HashMap<String, Value>,
+}
+
+impl PersonalAdmissions {
+    fn open(repo: &Path, candidates: &[&Value]) -> Result<Self, ContractError> {
+        let root = crate::store::ensure_store_root(crate::StoreKind::Personal, repo)?;
+        let lock =
+            crate::paths::lock_file(&root.join(".admission.lock"), "personal admission lock")?;
+        let ids: BTreeSet<&str> = candidates
+            .iter()
+            .filter_map(|candidate| crate::json::get_str(candidate, "candidate_id"))
+            .collect();
+        let markers: std::collections::HashSet<String> = ids
+            .iter()
+            .map(|id| value_marker(id))
+            .chain(
+                candidates
+                    .iter()
+                    .filter_map(|candidate| {
+                        candidate_fact_id(candidate, crate::StoreKind::Personal)
+                    })
+                    .map(|fact| value_marker(&fact)),
+            )
+            .collect();
+        let mut latest = std::collections::HashMap::new();
+        let mut held = std::collections::HashMap::new();
+        if !markers.is_empty() {
+            for receipt in crate::store::read_records_complete_where(
+                crate::StoreKind::Personal,
+                repo,
+                "proposal-decisions.jsonl",
+                |line| line_holds_marker(line, &markers),
+            )? {
+                if let Some(key) = receipt_key(&receipt)
+                    && ids.contains(key.0.as_str())
+                {
+                    latest.insert(key, receipt.clone());
+                }
+                if crate::json::get_str(&receipt, "destination") == Some("personal")
+                    && decision_state(&receipt) == "committed"
+                    && crate::json::get_str(&receipt, "event_digest").is_some()
+                    && let Some(fact) = crate::json::get_str(&receipt, "fact_id")
+                {
+                    held.insert(fact.to_owned(), receipt);
+                }
+            }
+        }
+        Ok(Self {
+            _lock: lock,
+            root,
+            latest,
+            held,
+        })
+    }
+
+    fn admit(&mut self, record: &Value, digest: &str) -> Result<Admission, ContractError> {
+        if let Some(previous) = candidate_key(record, digest)
+            .and_then(|key| self.latest.get(&key))
+            .filter(|receipt| receipt_settled(receipt))
+        {
+            sync_personal("proposal-decisions.jsonl")?;
+            return Ok(Admission::Settled(previous.clone()));
+        }
+        let candidate = crate::json::get_str(record, "candidate_id").unwrap_or_default();
+        let destination = crate::json::get_str(record, "destination").unwrap_or_default();
+        let receipt = json!({
+            "candidate_id": candidate,
+            "destination": destination,
+            "decision": "admit",
+            "digest": digest,
+            "decided_at": now_rfc3339_millis(),
+            "receipt_id": receipt_id(candidate, destination, digest),
+            "state": "pending"
+        });
+        let event = build_destination_event(None, crate::StoreKind::Personal, "", record)?;
+        let fact_id = crate::json::get_str(&event, "fact_id")
+            .unwrap_or_default()
+            .to_owned();
+        let mut outcome = json!({"fact_id": fact_id, "state": "committed"});
+        if let Some((event_id, event_digest)) = self.held_event(&fact_id, &event) {
+            outcome["event_id"] = json!(event_id);
+            outcome["event_digest"] = json!(event_digest);
+            outcome["held"] = json!(true);
+        } else {
+            let parsed = FactEvent::from_value(&event).map_err(|error| {
+                ContractError::integrity("DIGEST_MISMATCH", error, "Use the exact candidate bytes.")
+            })?;
+            let (_, event_digest) =
+                crate::store::write_content_addressed_event(&self.root, &parsed)?;
+            outcome["event_id"] = json!(parsed.event_id);
+            outcome["event_digest"] = json!(event_digest);
+        }
+        let receipt = finalize_principal_receipt(&receipt, &outcome)?;
+        if let Some(key) = receipt_key(&receipt) {
+            self.latest.insert(key, receipt.clone());
+        }
+        self.held.insert(fact_id, receipt.clone());
+        Ok(Admission::Decided(receipt))
+    }
+
+    /// The id and digest of the event the store holds for the assertion
+    /// `fresh` makes, read back from the bytes a receipt names.
+    fn held_event(&self, fact_id: &str, fresh: &Value) -> Option<(String, String)> {
+        let digest = crate::json::get_str(self.held.get(fact_id)?, "event_digest")?;
+        let relative = crate::paths::sharded_relative(digest).ok()?;
+        let bytes = std::fs::read(self.root.join("events").join(relative)).ok()?;
+        if sha256_bytes(&bytes) != digest {
+            return None;
+        }
+        let event = FactEvent::parse(&bytes).ok()?;
+        (event.fact_id == fact_id && same_assertion(&event, fresh))
+            .then(|| (event.event_id, digest.to_owned()))
+    }
+}
+
+/// The fact a candidate would assert in `store`, from its bytes alone.
+fn candidate_fact_id(record: &Value, store: crate::StoreKind) -> Option<String> {
+    let map = parse_strict_object(crate::json::get_str(record, "canonical")?.as_bytes()).ok()?;
+    let scope = map
+        .get("scope")
+        .and_then(Value::as_str)
+        .unwrap_or("repository");
+    let statement = map.get("statement").and_then(Value::as_str)?;
+    Some(crate::model::fact_id(store_name(store), scope, statement))
+}
+
+/// The fields of a fact event that say when it was signed and which
+/// candidate it came from. Two events that differ only in these make the
+/// same assertion.
+const SIGNING_FIELDS: &[&str] = &[
+    "asserted_at",
+    "effective_from",
+    "event_id",
+    "evidence_refs",
+    "signature",
+];
+
+/// Whether `held` makes the assertion `fresh` makes, signed by the same key,
+/// and stands on its own: `current`, with no end to its validity (asserting
+/// a transient fact again renews it), and correctly signed.
+fn same_assertion(held: &FactEvent, fresh: &Value) -> bool {
+    if held.disposition != "current"
+        || held.effective_until.is_some()
+        || held.verify_signature().is_none()
+    {
+        return false;
+    }
+    let assertion = |document: Value| match document {
+        Value::Object(mut map) => {
+            for field in SIGNING_FIELDS {
+                map.remove(*field);
+            }
+            Value::Object(map)
+        }
+        other => other,
+    };
+    assertion(held.document()) == assertion(fresh.clone())
+}
+
+/// The event this repository already holds for the assertion `fresh` makes,
+/// as its stored text and value. Nothing is held when an event for the same
+/// fact has another disposition (it was withdrawn or settled otherwise) or
+/// when another event names the held one (it was superseded or answered).
+fn held_in_repository(
+    repository: &crate::codebase::Repository,
+    fresh: &Value,
+) -> Result<Option<(String, Value)>, ContractError> {
+    let Some(fact_id) = crate::json::get_str(fresh, "fact_id") else {
+        return Ok(None);
+    };
+    let fact_marker = format!("\"fact_id\":{}", value_marker(fact_id));
+    let files = repository.stored_events()?;
+    let mut held: Option<(&crate::codebase::StoredFile, FactEvent)> = None;
+    for file in &files {
+        if !crate::store::bytes_contain(&file.bytes, fact_marker.as_bytes()) {
+            continue;
+        }
+        let Ok(event) = FactEvent::parse(&file.bytes) else {
+            continue;
+        };
+        if event.fact_id != fact_id {
+            continue;
+        }
+        if event.disposition != "current" {
+            return Ok(None);
+        }
+        if file.path_alias || !same_assertion(&event, fresh) {
+            continue;
+        }
+        let earlier = held.as_ref().is_none_or(|(_, kept)| {
+            (event.asserted_at.as_str(), event.event_id.as_str())
+                < (kept.asserted_at.as_str(), kept.event_id.as_str())
+        });
+        if earlier {
+            held = Some((file, event));
+        }
+    }
+    let Some((file, event)) = held else {
+        return Ok(None);
+    };
+    let id_marker = value_marker(&event.event_id);
+    if files.iter().any(|other| {
+        other.relative != file.relative
+            && crate::store::bytes_contain(&other.bytes, id_marker.as_bytes())
+    }) {
+        return Ok(None);
+    }
+    let Ok(text) = String::from_utf8(file.bytes.clone()) else {
+        return Ok(None);
+    };
+    Ok(Some((text, event.document())))
 }
 
 /// Route unresolved evidence to one durable question per scope and decision.
@@ -5043,5 +5321,162 @@ mod saga_identity_tests {
             json!(crate::json::digest(&registered.to_value()))
         );
         assert_eq!(token["candidate_id"], "cand_1");
+    }
+}
+
+#[cfg(test)]
+mod held_fact_tests {
+    use super::*;
+
+    const UUID: &str = "01234567-89ab-cdef-0123-456789abcdef";
+
+    fn repository() -> (tempfile::TempDir, crate::codebase::Repository) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(temp.path())
+                .status()
+                .expect("git")
+                .success()
+        );
+        let kin = temp.path().join(".kin");
+        std::fs::create_dir_all(&kin).expect("kin");
+        std::fs::write(
+            kin.join(crate::codebase::CONFIG_FILE),
+            format!(
+                "schema_version = \"kinbase-repo/1\"\nrepository_uuid_hint = \"{UUID}\"\nsafe_name = \"probe\"\ndomains = []\n"
+            ),
+        )
+        .expect("config");
+        let repository = crate::codebase::Repository::discover(temp.path()).expect("discover");
+        (temp, repository)
+    }
+
+    fn event(key: &crate::crypto::PrivateKey, statement: &str, at: &str) -> Value {
+        let record = json!({
+            "candidate_id": format!("cand_{at}"),
+            "canonical": crate::json::record_text(&json!({
+                "atom_kind": "claim",
+                "destination": format!("codebase:{UUID}"),
+                "scope": "host-session",
+                "statement": statement
+            }))
+            .expect("canonical"),
+            "confidence": 8000
+        });
+        signed_destination_event(crate::StoreKind::Codebase, UUID, &record, key, None, at)
+            .expect("event")
+    }
+
+    fn store(repository: &crate::codebase::Repository, event: &Value) {
+        let parsed = FactEvent::from_value(event).expect("parse");
+        crate::store::write_content_addressed_event(&repository.kin, &parsed).expect("write");
+    }
+
+    /// `event`, changed by `change` and signed again.
+    fn resigned(
+        key: &crate::crypto::PrivateKey,
+        event: &Value,
+        change: impl FnOnce(&mut Map<String, Value>),
+    ) -> Value {
+        let mut document = event.as_object().expect("object").clone();
+        document.remove("signature");
+        document.remove("signer");
+        change(&mut document);
+        key.sign_document("fact-event", &Value::Object(document))
+            .expect("sign")
+    }
+
+    const STATEMENT: &str = "The retry scheduler caps backoff at 30 seconds.";
+
+    #[test]
+    fn the_same_assertion_by_the_same_signer_is_held() {
+        let (_temp, repository) = repository();
+        let key = crate::crypto::PrivateKey::generate();
+        let first = event(&key, STATEMENT, "2026-12-01T00:00:00.000Z");
+        store(&repository, &first);
+        let fresh = event(&key, STATEMENT, "2026-12-02T00:00:00.000Z");
+        let (_, held) = held_in_repository(&repository, &fresh)
+            .expect("lookup")
+            .expect("held");
+        assert_eq!(held["event_id"], first["event_id"]);
+    }
+
+    #[test]
+    fn another_signer_or_another_kind_is_not_held() {
+        let (_temp, repository) = repository();
+        let key = crate::crypto::PrivateKey::generate();
+        store(
+            &repository,
+            &event(&key, STATEMENT, "2026-12-01T00:00:00.000Z"),
+        );
+        let other = crate::crypto::PrivateKey::generate();
+        let fresh = event(&other, STATEMENT, "2026-12-02T00:00:00.000Z");
+        assert!(
+            held_in_repository(&repository, &fresh)
+                .expect("lookup")
+                .is_none()
+        );
+        let decision = resigned(
+            &key,
+            &event(&key, STATEMENT, "2026-12-02T00:00:00.000Z"),
+            |document| {
+                document.insert("atom_kind".to_owned(), json!("decision"));
+            },
+        );
+        assert!(
+            held_in_repository(&repository, &decision)
+                .expect("lookup")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_withdrawn_fact_is_not_held() {
+        let (_temp, repository) = repository();
+        let key = crate::crypto::PrivateKey::generate();
+        let first = event(&key, STATEMENT, "2026-12-01T00:00:00.000Z");
+        store(&repository, &first);
+        let withdrawn = resigned(
+            &key,
+            &event(&key, STATEMENT, "2026-12-01T01:00:00.000Z"),
+            |document| {
+                document.insert("disposition".to_owned(), json!("withdrawn"));
+            },
+        );
+        store(&repository, &withdrawn);
+        let fresh = event(&key, STATEMENT, "2026-12-02T00:00:00.000Z");
+        assert!(
+            held_in_repository(&repository, &fresh)
+                .expect("lookup")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_superseded_event_is_not_held() {
+        let (_temp, repository) = repository();
+        let key = crate::crypto::PrivateKey::generate();
+        let first = event(&key, STATEMENT, "2026-12-01T00:00:00.000Z");
+        store(&repository, &first);
+        let replacement = resigned(
+            &key,
+            &event(
+                &key,
+                "The retry scheduler caps backoff at 60 seconds.",
+                "2026-12-01T01:00:00.000Z",
+            ),
+            |document| {
+                document.insert("supersedes".to_owned(), json!([first["event_id"]]));
+            },
+        );
+        store(&repository, &replacement);
+        let fresh = event(&key, STATEMENT, "2026-12-02T00:00:00.000Z");
+        assert!(
+            held_in_repository(&repository, &fresh)
+                .expect("lookup")
+                .is_none()
+        );
     }
 }

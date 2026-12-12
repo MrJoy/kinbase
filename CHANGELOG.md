@@ -17,7 +17,12 @@ Notable changes to Kinbase. Dates are UTC.
   a dream compacts them, under the dream lease, and each replaced ledger is kept
   as a dated backup for a week. Each `--repo` is also cleaned of the events
   earlier retractions recorded, so other clones and worktrees can be visited
-  later. Without `--apply` it only reports.
+  later. Without `--apply` it only reports. A deleted Codebase event's local
+  receipt is removed with it, the retraction record lists the atom ids, and the
+  plan lists Company events it leaves in the remote under
+  `company_events_not_deleted`. A repository that had a published manifest
+  reports `manifest_republish_needed`; `kinbase repo publish-manifest` clears
+  the fsck `MANIFEST_INCOMPLETE` that follows.
 
 ### Changed
 

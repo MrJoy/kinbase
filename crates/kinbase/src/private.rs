@@ -1727,6 +1727,43 @@ mod sweep_tests {
     }
 
     #[test]
+    fn retracted_personal_facts_leave_the_current_set_and_stay_out() {
+        let store = PrivateStore::open_memory("core").expect("store");
+        let now = "2026-09-01T00:00:00.000Z";
+        for id in ["fact_a", "fact_b"] {
+            let fact = json!({"fact_id": id, "logical_key": format!("key_{id}")});
+            assert!(store.upsert_personal_fact(&fact, now).expect("upsert"));
+        }
+        let ids = |store: &PrivateStore| -> Vec<String> {
+            store
+                .personal_facts()
+                .expect("facts")
+                .iter()
+                .filter_map(|fact| crate::json::get_str(fact, "fact_id").map(str::to_owned))
+                .collect()
+        };
+        assert_eq!(ids(&store), ["fact_a", "fact_b"]);
+
+        let retracted = store
+            .retract_personal_facts(&["fact_a".to_owned(), "fact_missing".to_owned()])
+            .expect("retract");
+        assert_eq!(retracted, 1);
+        assert_eq!(ids(&store), ["fact_b"]);
+
+        // Ingesting the same fact again does not bring it back, and a second
+        // retraction finds nothing current.
+        let again = json!({"fact_id": "fact_a", "logical_key": "key_fact_a"});
+        assert!(!store.upsert_personal_fact(&again, now).expect("upsert"));
+        assert_eq!(ids(&store), ["fact_b"]);
+        assert_eq!(
+            store
+                .retract_personal_facts(&["fact_a".to_owned()])
+                .expect("retract"),
+            0
+        );
+    }
+
+    #[test]
     fn the_query_log_keeps_thirty_days_and_a_report_reads_a_window() {
         let store = PrivateStore::open_memory("core").expect("store");
         for index in 0..5 {

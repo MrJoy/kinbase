@@ -35,8 +35,9 @@ pub enum Command {
     /// and facts, and their events in the Personal store and in each named
     /// repository's Codebase store. A dry run unless `--apply`.
     Retract {
-        /// Prompts whose first sentence opens with a harness frame (a task
-        /// notification, a subagent's hand-back), which the person never wrote.
+        /// Prompts the host harness wrote: a task notification or a subagent's
+        /// hand-back opens the text, or only system reminders do. Reminders
+        /// ahead of the person's own words do not count.
         #[arg(long)]
         harness_turns: bool,
         /// A prompt by its message id (`prompt_...`). Repeatable.

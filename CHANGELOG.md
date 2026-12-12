@@ -34,12 +34,15 @@ Notable changes to Kinbase. Dates are UTC.
 
 - A user turn the host's harness wrote is no longer recorded as the person's
   prompt. Claude Code delivers background-task notifications, subagent and
-  peer hand-backs, coordinator messages, compaction summaries and bare system
-  reminders through UserPromptSubmit and records them as `user` transcript
-  lines. Each sentence of a subagent's report became a Personal claim in the
-  person's voice, admitted at full confidence. The hook now skips a prompt that
-  opens with one of these frames, and `ingest claude_jsonl` also skips a line
-  marked `isMeta` or with an `origin` whose kind is not `human`.
+  peer hand-backs, coordinator messages, compaction summaries, interruption
+  markers, local command output and bare system reminders through
+  UserPromptSubmit and records them as `user` transcript lines. Each sentence
+  of a subagent's report became a Personal claim in the person's voice,
+  admitted at full confidence. The hook now skips a prompt that opens with one
+  of these frames once leading reminder blocks are set aside. `ingest
+  claude_jsonl` skips a line marked `isMeta` or `isCompactSummary`, decides by
+  `origin` when the line has one (`human` is kept), judges older lines by
+  their frame, and counts what it skipped under `skipped_source_records`.
 
 - `hooks dispatch` no longer exits 4 (`CONFIG_INVARIANT`, "inherited
   descriptor(s) outside the frozen allowlist") when the host leaks an open

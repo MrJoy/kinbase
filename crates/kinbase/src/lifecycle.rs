@@ -412,17 +412,24 @@ pub(crate) fn source_files(source: &Path) -> Result<Vec<PathBuf>, ContractError>
 // --------------------------------------------------------------------------
 
 /// A transcript line the host's harness wrote into the user's turn, not the
-/// person: Claude Code marks it `isMeta` or gives it an `origin` whose kind is
-/// not `human` (a task notification, a peer's hand-back), or it opens with a
-/// harness frame (older transcripts carry no `origin`).
+/// person. Claude Code marks some outright: `isMeta`, `isCompactSummary`.
+/// Current transcripts also name each turn's `origin`, and that answer is
+/// final: `human` is the person's even when a reminder block opens it, and any
+/// other kind (a task notification, a peer's hand-back) is the harness's.
+/// Older transcripts carry no `origin`, so their text is judged by its frame.
 fn harness_line(map: &Map<String, Value>, statement: Option<&str>) -> bool {
-    map.get("isMeta") == Some(&Value::Bool(true))
-        || map
-            .get("origin")
-            .and_then(|origin| origin.get("kind"))
-            .and_then(Value::as_str)
-            .is_some_and(|kind| kind != "human")
-        || statement.is_some_and(crate::classify::is_harness_turn)
+    let flagged = |key| map.get(key) == Some(&Value::Bool(true));
+    if flagged("isMeta") || flagged("isCompactSummary") {
+        return true;
+    }
+    if let Some(kind) = map
+        .get("origin")
+        .and_then(|origin| origin.get("kind"))
+        .and_then(Value::as_str)
+    {
+        return kind != "human";
+    }
+    statement.is_some_and(crate::classify::is_harness_turn)
 }
 
 pub(crate) fn content_text(map: &Map<String, Value>) -> Option<String> {
@@ -562,6 +569,7 @@ pub(crate) fn scan_transcripts(
                 continue;
             }
             if !terminal && harness_line(map, statement.as_deref()) {
+                scan.skip(format!("{source_kind}: harness-written turn"));
                 continue;
             }
             let native_id = format!("{stem}/{record_id}");

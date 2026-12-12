@@ -548,13 +548,43 @@ fn a_claude_turn_the_harness_wrote_is_not_read_as_the_persons() {
     // An older transcript line, with no `origin`, still opens with the frame.
     let framed = json!({"type": "user", "uuid": "u4", "timestamp": "2026-09-08T12:03:00.000Z",
         "message": {"role": "user", "content": "[Subagent hand-back] The report follows."}});
+    // A compaction summary is flagged, whatever its text opens with.
+    let summary = json!({"type": "user", "uuid": "u5", "timestamp": "2026-09-08T12:04:00.000Z",
+        "isCompactSummary": true,
+        "message": {"role": "user", "content": "<artifact-content-authored-by-others/>\nThe summary."}});
+    // A typed prompt whose content opens with a reminder block is the
+    // person's, with an `origin` and without one.
+    let reminded = |uuid: &str, origin: Option<Value>| {
+        let mut line = json!({"type": "user", "uuid": uuid, "timestamp": "2026-09-08T12:05:00.000Z",
+        "message": {"role": "user", "content": [
+            {"type": "text", "text": "<system-reminder>\nToday is Tuesday.\n</system-reminder>"},
+            {"type": "text", "text": format!("Keep the queue depth at ten ({uuid}).")}
+        ]}});
+        if let Some(origin) = origin {
+            line["origin"] = origin;
+        }
+        line
+    };
+    let reminded_human = reminded("u6", Some(json!({"kind": "human"})));
+    let reminded_legacy = reminded("u7", None);
+    // A line of nothing but reminder blocks is the harness's.
+    let bare_reminders = json!({"type": "user", "uuid": "u8", "timestamp": "2026-09-08T12:06:00.000Z",
+    "message": {"role": "user", "content": [
+        {"type": "text", "text": "<system-reminder>\nToday is Tuesday.\n</system-reminder>"}
+    ]}});
     fs::write(
         transcripts.join("session.jsonl"),
-        format!("{typed}\n{notification}\n{meta}\n{framed}\n"),
+        format!(
+            "{typed}\n{notification}\n{meta}\n{framed}\n{summary}\n{reminded_human}\n{reminded_legacy}\n{bare_reminders}\n"
+        ),
     )
     .unwrap();
     let receipt = machine.ingest(&repo, "claude_jsonl", "transcripts");
-    assert_eq!(receipt["observation_count"], 1, "{receipt}");
+    assert_eq!(receipt["observation_count"], 3, "{receipt}");
+    assert_eq!(
+        receipt["skipped_source_records"]["claude_jsonl: harness-written turn"], 5,
+        "{receipt}"
+    );
 }
 
 #[test]

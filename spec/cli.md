@@ -164,7 +164,9 @@ the derived Personal facts `retracted`, deletes the admitted events from the
 Personal store and from the Codebase store of each `--repo`, and removes the
 records from the Personal ledgers, keeping each replaced ledger as a dated backup
 for a week. Without `--apply` it reports and writes nothing; a Codebase store it
-reached but was not given is listed under `codebases_not_visited`. `explain` shows reducer steps, rejected events, current/conflict/Unknown state,
+reached but was not given is listed under `codebases_not_visited`. Each `--repo` is
+also cleaned of the events earlier retractions recorded, so a clone or worktree
+can be visited after the first retraction. `explain` shows reducer steps, rejected events, current/conflict/Unknown state,
 and evidence that would change it. Ceiling breaches return omitted/refused counts.
 
 ## Session, candidates, and approval

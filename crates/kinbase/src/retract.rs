@@ -109,6 +109,7 @@ pub fn retract(
     let mut result = summarize(&plan, repos);
     result["applied"] = json!(apply);
     if apply {
+        result["status"] = json!("applied");
         let now = crate::time::now_rfc3339_millis();
         result["retractions_recorded"] = json!(record(&root, &plan, reason, &now)?);
         let fact_ids = plan
@@ -121,12 +122,18 @@ pub fn retract(
             json!(0)
         };
         let personal_events = event_ids(&plan, |destination| destination == "personal");
-        result["personal_events_deleted"] = json!(delete_events(&root, &personal_events)?);
-        let mut codebases = Vec::new();
-        for repo in repos {
-            codebases.push(retract_codebase(repo, &plan)?);
-        }
-        result["codebases"] = json!(codebases);
+        result["personal_events_deleted"] = json!(delete_events(&root, &personal_events, true)?);
+    }
+    // A repository is cleaned of everything retracted so far, not only of
+    // this run's selection: a clone or worktree visited after the first
+    // retraction still holds events the ledgers no longer name.
+    let recorded = recorded_events(&root)?;
+    let mut codebases = Vec::new();
+    for repo in repos {
+        codebases.push(retract_codebase(repo, &plan, &recorded, apply)?);
+    }
+    result["codebases"] = json!(codebases);
+    if apply {
         result["ledgers"] = prune(&root, &plan)?;
     }
     if json {
@@ -324,9 +331,35 @@ fn record(
     Ok(recorded)
 }
 
-/// Delete the events with these ids from a store's `events/` tree; returns
-/// how many files were removed.
-fn delete_events(store: &Path, ids: &HashSet<String>) -> Result<usize, ContractError> {
+/// The events earlier retractions recorded, by destination.
+fn recorded_events(root: &Path) -> Result<HashMap<String, HashSet<String>>, ContractError> {
+    let mut recorded: HashMap<String, HashSet<String>> = HashMap::new();
+    for_each_record(&root.join(RETRACTIONS), |record| {
+        let Some(events) = record.get("events").and_then(Value::as_object) else {
+            return;
+        };
+        for (destination, ids) in events {
+            let ids = ids
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str);
+            recorded
+                .entry(destination.clone())
+                .or_default()
+                .extend(ids.map(str::to_owned));
+        }
+    })?;
+    Ok(recorded)
+}
+
+/// Find the events with these ids in a store's `events/` tree and, when
+/// `delete`, remove them; returns how many were found.
+fn delete_events(
+    store: &Path,
+    ids: &HashSet<String>,
+    delete: bool,
+) -> Result<usize, ContractError> {
     if ids.is_empty() {
         return Ok(0);
     }
@@ -339,6 +372,10 @@ fn delete_events(store: &Path, ids: &HashSet<String>) -> Result<usize, ContractE
             continue;
         };
         if str_of(&record, "event_id").is_some_and(|id| ids.contains(id)) {
+            if !delete {
+                deleted += 1;
+                continue;
+            }
             match fs::remove_file(&path) {
                 Ok(()) => deleted += 1,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -381,8 +418,14 @@ fn event_files(root: &Path) -> Result<Vec<PathBuf>, ContractError> {
     Ok(files)
 }
 
-/// Delete one repository's Codebase events that the plan retracts.
-fn retract_codebase(repo: &Path, plan: &[Retracted]) -> Result<Value, ContractError> {
+/// Delete one repository's Codebase events that this plan or an earlier
+/// retraction retracts; without `apply`, count them.
+fn retract_codebase(
+    repo: &Path,
+    plan: &[Retracted],
+    recorded: &HashMap<String, HashSet<String>>,
+    apply: bool,
+) -> Result<Value, ContractError> {
     let repository = crate::codebase::Repository::discover(repo)?;
     let Some(uuid) = repository
         .config
@@ -392,25 +435,30 @@ fn retract_codebase(repo: &Path, plan: &[Retracted]) -> Result<Value, ContractEr
         return Ok(json!({
             "repo": repository.root,
             "status": "not_initialized",
+            "events_present": 0,
             "events_deleted": 0
         }));
     };
     let destination = format!("codebase:{uuid}");
-    let ids = event_ids(plan, |name| name == destination);
-    let deleted = {
+    let selected = event_ids(plan, |name| name == destination);
+    let earlier = recorded.get(&destination).cloned().unwrap_or_default();
+    let ids: HashSet<String> = selected.union(&earlier).cloned().collect();
+    let found = {
         let _generation = repository.admission_lock(&uuid)?;
-        let deleted = delete_events(&repository.kin, &ids)?;
-        if deleted > 0 {
+        let found = delete_events(&repository.kin, &ids, apply)?;
+        if apply && found > 0 {
             repository.update_index_cache()?;
         }
-        deleted
+        found
     };
     Ok(json!({
         "repo": repository.root,
         "destination": destination,
-        "status": "retracted",
-        "events_selected": ids.len(),
-        "events_deleted": deleted
+        "status": if apply { "retracted" } else { "planned" },
+        "events_selected": selected.len(),
+        "events_recorded_earlier": earlier.len(),
+        "events_present": found,
+        "events_deleted": if apply { found } else { 0 }
     }))
 }
 
@@ -548,7 +596,7 @@ mod tests {
             events,
             ..Retracted::default()
         }];
-        let report = retract_codebase(repo.path(), &plan).expect("retract");
+        let report = retract_codebase(repo.path(), &plan, &HashMap::new(), true).expect("retract");
         assert_eq!(report["events_deleted"], 1, "{report}");
         assert!(!retracted.exists());
         assert!(
@@ -557,6 +605,40 @@ mod tests {
         );
         assert!(kept.exists());
         assert!(elsewhere.exists());
+    }
+
+    #[test]
+    fn a_clone_visited_later_is_cleaned_of_what_was_retracted_before() {
+        let uuid = "01234567-89ab-cdef-0123-456789abcdef";
+        let personal = tempfile::tempdir().expect("personal");
+        fs::write(
+            personal.path().join(RETRACTIONS),
+            format!(
+                "{}\n",
+                json!({
+                    "retraction_id": "retraction_1",
+                    "events": {format!("codebase:{uuid}"): ["event_retracted"], "personal": ["event_personal"]}
+                })
+            ),
+        )
+        .expect("retractions");
+        let recorded = recorded_events(personal.path()).expect("recorded");
+        let clone = git_repo(uuid);
+        let kin = clone.path().join(".kin");
+        let retracted = event(&kin, "aa", "event_retracted");
+        let kept = event(&kin, "bb", "event_kept");
+
+        // Nothing is selected this time; a dry run counts and keeps.
+        let planned = retract_codebase(clone.path(), &[], &recorded, false).expect("plan");
+        assert_eq!(planned["events_recorded_earlier"], 1, "{planned}");
+        assert_eq!(planned["events_present"], 1);
+        assert_eq!(planned["events_deleted"], 0);
+        assert!(retracted.exists());
+
+        let applied = retract_codebase(clone.path(), &[], &recorded, true).expect("apply");
+        assert_eq!(applied["events_deleted"], 1, "{applied}");
+        assert!(!retracted.exists());
+        assert!(kept.exists());
     }
 
     #[test]

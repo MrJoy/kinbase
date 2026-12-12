@@ -15,7 +15,9 @@ Notable changes to Kinbase. Dates are UTC.
   Personal store and from the Codebase store of each `--repo`, and removes the
   prompt's records from the Personal ledgers. The ledgers are rewritten the way
   a dream compacts them, under the dream lease, and each replaced ledger is kept
-  as a dated backup for a week. Without `--apply` it only reports.
+  as a dated backup for a week. Each `--repo` is also cleaned of the events
+  earlier retractions recorded, so other clones and worktrees can be visited
+  later. Without `--apply` it only reports.
 
 ### Changed
 

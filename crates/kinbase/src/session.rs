@@ -142,6 +142,11 @@ pub fn queue_hook_observation(
         .or_else(|| map.get("text"))
         .and_then(Value::as_str)
         .filter(|text| !text.trim().is_empty());
+    // A turn the host's harness wrote (a task notification, a subagent's
+    // hand-back) is not the person's prompt: nothing is queued or recorded.
+    if prompt.is_some_and(crate::classify::is_harness_turn) {
+        return Ok(None);
+    }
     let (Some(session), Some(prompt)) = (session, prompt) else {
         return record_hook_observation_as(host, map, None, repo);
     };

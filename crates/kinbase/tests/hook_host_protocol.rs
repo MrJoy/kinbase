@@ -298,6 +298,48 @@ fn a_prompt_reaches_the_sessions_checkpoint() {
 }
 
 #[test]
+fn a_turn_the_harness_wrote_is_not_recorded_as_a_prompt() {
+    // Claude Code sends a subagent's hand-back through UserPromptSubmit. Each
+    // sentence of the report used to become a Personal claim.
+    let temp = TempDir::new().expect("tempdir");
+    let world = world(&temp);
+    let prompt = json!({
+        "session_id": "host-session-16",
+        "cwd": world.repo.display().to_string(),
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n\
+                   <result>Nothing is merged. The revoked-identity test then failed.</result>\n\
+                   </task-notification>"
+    });
+    let output = kinbase(
+        &world,
+        &["hooks", "dispatch", "claude", "UserPromptSubmit"],
+        &[],
+        prompt.to_string().as_bytes(),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let queued = fs::read_dir(pending_dir(&world))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(queued, 0, "nothing was queued");
+    for ledger in [
+        "observations.jsonl",
+        "session-events.jsonl",
+        "atoms.jsonl",
+        "candidates.jsonl",
+    ] {
+        let lines = fs::read_to_string(world.personal.join(ledger))
+            .map(|text| text.lines().count())
+            .unwrap_or(0);
+        assert_eq!(lines, 0, "{ledger}");
+    }
+}
+
+#[test]
 fn the_same_prompt_seen_again_adds_no_record() {
     // A record seen again with only a new timestamp is the same record. The
     // whole-line duplicate check missed it (observed_at differs), so every

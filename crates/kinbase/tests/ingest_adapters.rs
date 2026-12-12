@@ -531,6 +531,33 @@ fn a_typed_claude_prompt_is_read_and_a_torn_line_is_skipped() {
 }
 
 #[test]
+fn a_claude_turn_the_harness_wrote_is_not_read_as_the_persons() {
+    let machine = Machine::new();
+    let repo = machine.repository("repo-a", REPO_A);
+    let transcripts = repo.join("transcripts");
+    fs::create_dir_all(&transcripts).unwrap();
+    let typed = json!({"type": "user", "uuid": "u1", "timestamp": "2026-09-08T12:00:00.000Z",
+        "origin": {"kind": "human"},
+        "message": {"role": "user", "content": "Keep the scheduler retries bounded."}});
+    let notification = json!({"type": "user", "uuid": "u2", "timestamp": "2026-09-08T12:01:00.000Z",
+        "origin": {"kind": "task-notification"},
+        "message": {"role": "user", "content": "A background task finished. Nothing is merged."}});
+    let meta = json!({"type": "user", "uuid": "u3", "timestamp": "2026-09-08T12:02:00.000Z",
+        "isMeta": true,
+        "message": {"role": "user", "content": "Base directory for this skill: /tmp/skill"}});
+    // An older transcript line, with no `origin`, still opens with the frame.
+    let framed = json!({"type": "user", "uuid": "u4", "timestamp": "2026-09-08T12:03:00.000Z",
+        "message": {"role": "user", "content": "[Subagent hand-back] The report follows."}});
+    fs::write(
+        transcripts.join("session.jsonl"),
+        format!("{typed}\n{notification}\n{meta}\n{framed}\n"),
+    )
+    .unwrap();
+    let receipt = machine.ingest(&repo, "claude_jsonl", "transcripts");
+    assert_eq!(receipt["observation_count"], 1, "{receipt}");
+}
+
+#[test]
 fn only_standing_shareable_kindex_nodes_reach_the_codebase_ledger() {
     let machine = Machine::new();
     let repo = machine.repository("repo-a", REPO_A);

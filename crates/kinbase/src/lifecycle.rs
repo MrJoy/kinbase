@@ -411,6 +411,20 @@ pub(crate) fn source_files(source: &Path) -> Result<Vec<PathBuf>, ContractError>
 // codex_jsonl / claude_jsonl
 // --------------------------------------------------------------------------
 
+/// A transcript line the host's harness wrote into the user's turn, not the
+/// person: Claude Code marks it `isMeta` or gives it an `origin` whose kind is
+/// not `human` (a task notification, a peer's hand-back), or it opens with a
+/// harness frame (older transcripts carry no `origin`).
+fn harness_line(map: &Map<String, Value>, statement: Option<&str>) -> bool {
+    map.get("isMeta") == Some(&Value::Bool(true))
+        || map
+            .get("origin")
+            .and_then(|origin| origin.get("kind"))
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind != "human")
+        || statement.is_some_and(crate::classify::is_harness_turn)
+}
+
 pub(crate) fn content_text(map: &Map<String, Value>) -> Option<String> {
     if let Some(Value::String(text)) = map.get("text") {
         return Some(text.clone());
@@ -545,6 +559,9 @@ pub(crate) fn scan_transcripts(
                     .unwrap_or_default()
                     .is_empty()
             {
+                continue;
+            }
+            if !terminal && harness_line(map, statement.as_deref()) {
                 continue;
             }
             let native_id = format!("{stem}/{record_id}");

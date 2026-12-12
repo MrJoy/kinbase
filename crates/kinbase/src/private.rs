@@ -202,6 +202,8 @@ impl PrivateStore {
                  CREATE TABLE IF NOT EXISTS personal_facts(
                     fact_id TEXT PRIMARY KEY, logical_key TEXT NOT NULL, record TEXT NOT NULL,
                     created_at TEXT NOT NULL, status TEXT NOT NULL);
+                 CREATE INDEX IF NOT EXISTS personal_facts_statement
+                    ON personal_facts(json_extract(record, '$.statement'));
                  CREATE TABLE IF NOT EXISTS sessions(
                     session_id TEXT PRIMARY KEY, host TEXT NOT NULL, repository_id TEXT,
                     started_at TEXT NOT NULL, ended_at TEXT, status TEXT NOT NULL, record TEXT NOT NULL);
@@ -769,11 +771,19 @@ impl PrivateStore {
         let logical_key = crate::json::get_str(fact, "logical_key")
             .unwrap_or_default()
             .to_owned();
+        // A statement already current is not added again: each atom used to
+        // add its own row, so one statement repeated across prompts stood as
+        // many facts (12,708 current rows held 4,130 statements).
+        let statement = crate::json::get_str(fact, "statement");
         let inserted = self
             .connection
             .execute(
-                "INSERT OR IGNORE INTO personal_facts(fact_id, logical_key, record, created_at, status) VALUES (?1, ?2, ?3, ?4, 'current')",
-                params![fact_id, logical_key, canonical_record(fact)?, now],
+                "INSERT OR IGNORE INTO personal_facts(fact_id, logical_key, record, created_at, status)
+                 SELECT ?1, ?2, ?3, ?4, 'current'
+                 WHERE ?5 IS NULL OR NOT EXISTS (
+                     SELECT 1 FROM personal_facts
+                     WHERE status = 'current' AND json_extract(record, '$.statement') = ?5)",
+                params![fact_id, logical_key, canonical_record(fact)?, now, statement],
             )
             .map_err(sqlite_error("personal fact"))?;
         Ok(inserted == 1)
@@ -1873,5 +1883,67 @@ mod cohort_tests {
             )
             .expect("quarantine");
         assert_eq!(store.quarantine_count("CLOCK_SKEW").expect("count"), 2);
+    }
+}
+
+#[cfg(test)]
+mod personal_fact_tests {
+    use super::*;
+
+    fn fact(atom: &str, statement: &str) -> Value {
+        json!({
+            "schema": "kinbase-personal-fact/1",
+            "fact_id": format!("fact_{atom}"),
+            "logical_key": format!("logical_{atom}"),
+            "atom_id": atom,
+            "statement": statement,
+            "status": "current"
+        })
+    }
+
+    #[test]
+    fn a_statement_already_current_is_not_added_again() {
+        let store = PrivateStore::open_memory("core").expect("store");
+        let now = "2026-12-12T00:00:00.000Z";
+        let statement = "The revoked-identity test then failed.";
+        assert!(
+            store
+                .upsert_personal_fact(&fact("atom_a", statement), now)
+                .expect("a")
+        );
+        assert!(
+            !store
+                .upsert_personal_fact(&fact("atom_b", statement), now)
+                .expect("b")
+        );
+        assert!(
+            store
+                .upsert_personal_fact(&fact("atom_c", "The expired-token test then failed."), now)
+                .expect("c")
+        );
+        assert_eq!(store.personal_facts().expect("facts").len(), 2);
+    }
+
+    #[test]
+    fn a_retracted_statement_can_become_current_again() {
+        let store = PrivateStore::open_memory("core").expect("store");
+        let now = "2026-12-12T00:00:00.000Z";
+        let statement = "The revoked-identity test then failed.";
+        store
+            .upsert_personal_fact(&fact("atom_a", statement), now)
+            .expect("a");
+        store
+            .connection
+            .execute(
+                "UPDATE personal_facts SET status = 'retracted' WHERE fact_id = 'fact_atom_a'",
+                [],
+            )
+            .expect("retract");
+        assert!(
+            store
+                .upsert_personal_fact(&fact("atom_b", statement), now)
+                .expect("b")
+        );
+        assert_eq!(store.personal_facts().expect("facts").len(), 1);
     }
 }

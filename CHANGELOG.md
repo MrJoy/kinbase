@@ -32,6 +32,24 @@ Notable changes to Kinbase. Dates are UTC.
 
 ### Fixed
 
+- A statement the destination already holds is not signed again. Admitting
+  the same statement from another prompt used to add one event per prompt, and
+  a Codebase store commits each one to the repository: one Personal store held
+  61,216 events for 19,260 facts, and one repository 3,655 for 672. Personal
+  and Codebase admission now return the event the store holds when it makes
+  the same assertion from the same signer (everything but when it was signed
+  and which candidate it came from), and the receipt says `"held": true`. A
+  Codebase event is not held once anything in the store withdraws or names it.
+  Personal receipts now carry `event_digest`, which is how a later admission
+  finds the held event; receipts written before this find nothing, so the next
+  admission of such a statement signs it once more.
+- A Personal candidate is admitted once when the observe worker and a Stop
+  admit it at the same moment. Both found no receipt and both signed an event,
+  and only one receipt was kept (6,508 events in one store had no receipt).
+  Personal admissions now run under a lock in the Personal store and read the
+  receipts inside it.
+- Core keeps one current Personal fact per statement. Each atom added its own
+  row, so 12,708 current rows held 4,130 statements.
 - `hooks dispatch` no longer exits 4 (`CONFIG_INVARIANT`, "inherited
   descriptor(s) outside the frozen allowlist") when the host leaks an open
   descriptor into the hook. Startup attestation closes such descriptors for a

@@ -42,6 +42,8 @@ const HARNESS_TURN_PREFIXES: &[&str] = &[
     "This session is being continued from a previous conversation",
     "[Request interrupted by user",
     "<local-command-stdout>",
+    // Chiron's Factory types a seat's queued mail into its terminal.
+    "Factory retained inbox events.",
 ];
 
 const REMINDER_OPEN: &str = "<system-reminder>";
@@ -66,9 +68,35 @@ pub fn is_harness_turn(text: &str) -> bool {
     if rest.is_empty() {
         return reminders;
     }
+    let rest = whole_paste(rest).unwrap_or(rest);
     HARNESS_TURN_PREFIXES
         .iter()
         .any(|prefix| rest.starts_with(prefix))
+}
+
+/// The inside of a turn that is one paste and nothing else. Claude Code wraps
+/// text that reaches its terminal as a paste, and another program's message
+/// arrives that way. Words outside the paste are the person's, so a turn that
+/// has any is not unwrapped.
+fn whole_paste(text: &str) -> Option<&str> {
+    let attributes = text.strip_prefix("<pasted_content")?;
+    if !attributes.starts_with([' ', '>']) {
+        return None;
+    }
+    let inside = &attributes[attributes.find('>')? + 1..];
+    let inside = match inside.rfind("</pasted_content") {
+        Some(close) => {
+            let after = &inside[close..];
+            let end = after.find('>').map_or(after.len(), |at| at + 1);
+            if !after[end..].trim().is_empty() {
+                return None;
+            }
+            &inside[..close]
+        }
+        // An unclosed paste runs to the end of the turn.
+        None => inside,
+    };
+    Some(inside.trim_start())
 }
 
 pub fn atomize(
@@ -213,6 +241,10 @@ mod harness_turn_tests {
             "[Request interrupted by user for tool use]",
             "<local-command-stdout>Set model to opus</local-command-stdout>",
             "  \n<task-notification>\n<task-id>a2</task-id>",
+            "Factory retained inbox events. Handle each once; this receipt is delivery, not task acceptance.\n{\"id\": \"1\"}",
+            "<pasted_content id=\"481d\">\nFactory retained inbox events. Handle each once;\n</pasted_content id=\"481d\">",
+            "\n <pasted_content id=\"481d\">\nFactory retained inbox events. Handle each once;",
+            "<pasted_content>\n<task-notification>\n</pasted_content>\n",
         ] {
             assert!(is_harness_turn(text), "{text}");
         }
@@ -224,6 +256,10 @@ mod harness_turn_tests {
             "Keep the scheduler retries bounded.",
             "Why did this arrive?\n<task-notification>\n<task-id>a1</task-id>",
             "What does [SYSTEM NOTIFICATION - NOT USER INPUT] mean?",
+            "Why does it say Factory retained inbox events. Handle each once?",
+            "<pasted_content id=\"1\">\nKeep the retries bounded.\n</pasted_content id=\"1\">",
+            "<pasted_content id=\"1\">\nFactory retained inbox events. Handle each once;\n</pasted_content id=\"1\"> Why did I get this?",
+            "<pasted_contents>\n<task-notification>",
             "<system-reminder>\nToday is Friday.\n</system-reminder> Keep the retries bounded.",
             "<command-name>/review</command-name>\n<command-args>the retry change</command-args>",
             "",

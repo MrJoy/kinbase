@@ -61,10 +61,15 @@ Notable changes to Kinbase. Dates are UTC.
   UserPromptSubmit and records them as `user` transcript lines. Each sentence
   of a subagent's report became a Personal claim in the person's voice,
   admitted at full confidence. The hook now skips a prompt that opens with one
-  of these frames once leading reminder blocks are set aside. `ingest
+  of these frames once leading reminder blocks are set aside. A frame is its
+  opening and what the harness always writes next, so a sentence that only
+  begins like one ("The coordinator sent a message yesterday, but...") is kept. `ingest
   claude_jsonl` skips a line marked `isMeta` or `isCompactSummary`, decides by
   `origin` when the line has one (`human` is kept), judges older lines by
   their frame, and counts what it skipped under `skipped_source_records`.
+  A message that Chiron's Factory types into a seat's terminal (queued mail, a
+  review, a lane brief) is treated the same way although its `origin` is
+  `human`; it is known by the `[factory-message:…]` marker it ends with.
 
 - `hooks dispatch` no longer exits 4 (`CONFIG_INVARIANT`, "inherited
   descriptor(s) outside the frozen allowlist") when the host leaks an open

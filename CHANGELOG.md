@@ -8,8 +8,8 @@ Notable changes to Kinbase. Dates are UTC.
 
 - `kinbase retract` withdraws what selected source prompts became, in every
   store this machine wrote it to. `--harness-turns` selects prompts whose text
-  opens with a harness frame, which is what earlier versions recorded as the
-  person's words; `--message` and `--session` select by id. With `--apply` it
+  opens with a harness frame or ends with a Factory marker, which is what
+  earlier versions recorded as the person's words; `--message` and `--session` select by id. With `--apply` it
   appends a record per prompt to the Personal store's `retractions.jsonl`, marks
   the derived Personal facts `retracted`, deletes the admitted events from the
   Personal store and from the Codebase store of each `--repo`, and removes the

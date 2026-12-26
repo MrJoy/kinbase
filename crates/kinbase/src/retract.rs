@@ -833,7 +833,7 @@ mod tests {
         write(
             "atoms.jsonl",
             &[
-                json!({"observation_id": "obs_a", "atom_id": "atom_a", "statement": "<task-notification> <status>completed</status>"}),
+                json!({"observation_id": "obs_a", "atom_id": "atom_a", "statement": "<task-notification> <task-id>a1</task-id> <status>completed</status>"}),
                 json!({"observation_id": "obs_b", "atom_id": "atom_b", "statement": "The retry test then failed."}),
             ],
         );

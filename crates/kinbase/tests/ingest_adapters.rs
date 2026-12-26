@@ -585,17 +585,25 @@ fn a_claude_turn_the_harness_wrote_is_not_read_as_the_persons() {
         "origin": {"kind": "human"},
         "message": {"role": "user", "content":
             "Factory retained inbox events. Drop them after a week."}});
+    // A headless `claude -p` run's prompt came from the program that ran it;
+    // a desktop session is an SDK's too, and its `origin` says who typed.
+    let headless = json!({"type": "user", "uuid": "u12", "timestamp": "2026-09-08T12:10:00.000Z",
+        "entrypoint": "sdk-cli", "promptSource": "sdk",
+        "message": {"role": "user", "content": "System instructions: You must never write code."}});
+    let desktop = json!({"type": "user", "uuid": "u13", "timestamp": "2026-09-08T12:11:00.000Z",
+        "entrypoint": "claude-desktop", "promptSource": "sdk", "origin": {"kind": "human"},
+        "message": {"role": "user", "content": "Keep the desktop retries bounded."}});
     fs::write(
         transcripts.join("session.jsonl"),
         format!(
-            "{typed}\n{notification}\n{meta}\n{framed}\n{summary}\n{reminded_human}\n{reminded_legacy}\n{bare_reminders}\n{factory_mail}\n{prose}\n{prose_human}\n"
+            "{typed}\n{notification}\n{meta}\n{framed}\n{summary}\n{reminded_human}\n{reminded_legacy}\n{bare_reminders}\n{factory_mail}\n{prose}\n{prose_human}\n{headless}\n{desktop}\n"
         ),
     )
     .unwrap();
     let receipt = machine.ingest(&repo, "claude_jsonl", "transcripts");
-    assert_eq!(receipt["observation_count"], 5, "{receipt}");
+    assert_eq!(receipt["observation_count"], 6, "{receipt}");
     assert_eq!(
-        receipt["skipped_source_records"]["claude_jsonl: harness-written turn"], 6,
+        receipt["skipped_source_records"]["claude_jsonl: harness-written turn"], 7,
         "{receipt}"
     );
 }

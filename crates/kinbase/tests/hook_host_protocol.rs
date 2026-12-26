@@ -96,6 +96,7 @@ fn kinbase_inheriting(
         .env("XDG_STATE_HOME", world.home.join(".state"))
         .env("PATH", path)
         .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .env_remove("CODEX_HOME")
         .env_remove("KINBASE_COMPANY_URL")
         .stdin(Stdio::piped())
@@ -332,6 +333,41 @@ fn a_turn_the_harness_wrote_is_not_recorded_as_a_prompt() {
         "atoms.jsonl",
         "candidates.jsonl",
     ] {
+        let lines = fs::read_to_string(world.personal.join(ledger))
+            .map(|text| text.lines().count())
+            .unwrap_or(0);
+        assert_eq!(lines, 0, "{ledger}");
+    }
+}
+
+#[test]
+fn a_prompt_given_to_a_headless_claude_is_not_recorded() {
+    // `claude -p` takes its prompt from the program that started it. Another
+    // tool's briefing became the person's constraints this way.
+    let temp = TempDir::new().expect("tempdir");
+    let world = world(&temp);
+    let prompt = json!({
+        "session_id": "host-session-18",
+        "cwd": world.repo.display().to_string(),
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "System instructions: You are an interviewer. You must never write code."
+    });
+    let output = kinbase(
+        &world,
+        &["hooks", "dispatch", "claude", "UserPromptSubmit"],
+        &[("CLAUDE_CODE_ENTRYPOINT", Path::new("sdk-cli"))],
+        prompt.to_string().as_bytes(),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let queued = fs::read_dir(pending_dir(&world))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(queued, 0, "nothing was queued");
+    for ledger in ["observations.jsonl", "session-events.jsonl", "atoms.jsonl"] {
         let lines = fs::read_to_string(world.personal.join(ledger))
             .map(|text| text.lines().count())
             .unwrap_or(0);

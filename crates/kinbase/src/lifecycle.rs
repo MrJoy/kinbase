@@ -411,6 +411,12 @@ pub(crate) fn source_files(source: &Path) -> Result<Vec<PathBuf>, ContractError>
 // codex_jsonl / claude_jsonl
 // --------------------------------------------------------------------------
 
+/// What Claude Code calls a `claude -p` run, in each transcript line's
+/// `entrypoint` and in the `CLAUDE_CODE_ENTRYPOINT` its hooks inherit. The
+/// prompt is an argument of the program that started the run, and nothing in
+/// it says a person wrote it.
+pub(crate) const HEADLESS_ENTRYPOINT: &str = "sdk-cli";
+
 /// A transcript line the host's harness wrote into the user's turn, not the
 /// person. Claude Code marks some outright: `isMeta`, `isCompactSummary`.
 /// Current transcripts also name each turn's `origin`, and that answer is
@@ -418,6 +424,7 @@ pub(crate) fn source_files(source: &Path) -> Result<Vec<PathBuf>, ContractError>
 /// other kind (a task notification, a peer's hand-back) is the harness's. The
 /// exception is a message Chiron's Factory typed into the terminal, which is
 /// stamped `human` too.
+/// A headless run's lines carry no `origin`; their `entrypoint` says so.
 /// Older transcripts carry no `origin`, so their text is judged by its frame.
 pub(crate) fn harness_line(map: &Map<String, Value>, statement: Option<&str>) -> bool {
     let flagged = |key| map.get(key) == Some(&Value::Bool(true));
@@ -433,6 +440,9 @@ pub(crate) fn harness_line(map: &Map<String, Value>, statement: Option<&str>) ->
         .and_then(Value::as_str)
     {
         return kind != "human";
+    }
+    if map.get("entrypoint").and_then(Value::as_str) == Some(HEADLESS_ENTRYPOINT) {
+        return true;
     }
     statement.is_some_and(crate::classify::is_harness_turn)
 }

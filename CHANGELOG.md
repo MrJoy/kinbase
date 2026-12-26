@@ -50,6 +50,14 @@ Notable changes to Kinbase. Dates are UTC.
   review, a lane brief) is treated the same way although its `origin` is
   `human`; it is known by the `[factory-message:…]` marker it ends with.
 
+- A prompt given to a headless `claude -p` run is no longer recorded as the
+  person's. A program that calls Claude Code this way (an interview tool's
+  briefing, a health check) had each sentence of its prompt admitted as the
+  person's claim. The hook knows such a run by `CLAUDE_CODE_ENTRYPOINT`, and
+  `ingest claude_jsonl` by the line's `entrypoint`; both say `sdk-cli`. A
+  prompt the person typed after `claude -p` is skipped too, since nothing
+  tells the two apart. `kinbase session observe` still records one on purpose.
+
 - `hooks dispatch` no longer exits 4 (`CONFIG_INVARIANT`, "inherited
   descriptor(s) outside the frozen allowlist") when the host leaks an open
   descriptor into the hook. Startup attestation closes such descriptors for a

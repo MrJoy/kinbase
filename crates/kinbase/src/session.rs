@@ -148,6 +148,14 @@ pub fn queue_hook_observation(
     if crate::lifecycle::harness_line(map, prompt) {
         return Ok(None);
     }
+    // Nor is the prompt of a headless `claude -p` run. The hook input doesn't
+    // say it is one; the environment Claude Code gives its hooks does.
+    if host == "claude"
+        && std::env::var("CLAUDE_CODE_ENTRYPOINT")
+            .is_ok_and(|value| value == crate::lifecycle::HEADLESS_ENTRYPOINT)
+    {
+        return Ok(None);
+    }
     let (Some(session), Some(prompt)) = (session, prompt) else {
         return record_hook_observation_as(host, map, None, repo);
     };

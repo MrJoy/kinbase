@@ -1024,9 +1024,12 @@ fn host_context_event(event_type: &str) -> Option<&'static str> {
 }
 
 /// The evidence one host call may carry, within the projection ceiling
-/// (32 items / 128 KiB, verification.md): unknowns first, so a caveat is not
-/// dropped while the fact it qualifies is kept, then canonical facts, then
-/// trusted Company facts. `omitted` counts what the ceiling withheld.
+/// (32 items / 128 KiB, verification.md). Every group that has items is
+/// guaranteed an equal share of the ceiling, so no group can crowd out another:
+/// a repository with a few hundred open questions still delivers its trusted
+/// facts. What a group leaves unused goes to the others, unknowns first, then
+/// canonical facts, then trusted Company facts. `omitted` counts what the
+/// ceiling withheld.
 struct BoundedEvidence {
     facts: Vec<Value>,
     unknowns: Vec<Value>,
@@ -1045,37 +1048,67 @@ fn bound_evidence(facts: &[Value], unknowns: &[Value], company_facts: &[Value]) 
     // Sized with the largest count the context could ever report, so a
     // later omission cannot widen it past the ceiling.
     let widest_omission = facts.len() + unknowns.len() + company_facts.len();
-    let groups: [(&[Value], u8); 3] = [(unknowns, 0), (facts, 1), (company_facts, 2)];
-    for (values, group) in groups {
-        for value in values {
-            if items >= crate::projector::PROJECTION_LIMIT {
-                bounded.omitted += 1;
-                continue;
+    let limit = crate::projector::PROJECTION_LIMIT;
+    let groups = [unknowns, facts, company_facts];
+    let occupied = groups.iter().filter(|values| !values.is_empty()).count();
+    let share = limit / occupied.max(1);
+    // How far into each group the first pass got; the second continues there.
+    let mut next = [0usize; 3];
+    for guaranteed in [true, false] {
+        for (group, values) in groups.iter().enumerate() {
+            let end = if guaranteed { share.min(values.len()) } else { values.len() };
+            for value in &values[next[group]..end] {
+                if items >= limit {
+                    bounded.omitted += 1;
+                    continue;
+                }
+                bounded.group_mut(group).push(value.clone());
+                // The ceiling is on what the host receives: the whole framed
+                // context, counted with the omission it may have to report.
+                if host_context_size(&bounded, widest_omission)
+                    <= crate::projector::PROJECTION_BYTE_LIMIT
+                {
+                    items += 1;
+                } else {
+                    bounded.group_mut(group).pop();
+                    bounded.omitted += 1;
+                }
             }
-            let list = match group {
-                0 => &mut bounded.unknowns,
-                1 => &mut bounded.facts,
-                _ => &mut bounded.company_facts,
-            };
-            list.push(value.clone());
-            // The ceiling is on what the host receives: the whole framed
-            // context, counted with the omission it may have to report.
-            let fits = host_context_size(&bounded, widest_omission)
-                <= crate::projector::PROJECTION_BYTE_LIMIT;
-            let list = match group {
-                0 => &mut bounded.unknowns,
-                1 => &mut bounded.facts,
-                _ => &mut bounded.company_facts,
-            };
-            if fits {
-                items += 1;
-            } else {
-                list.pop();
-                bounded.omitted += 1;
-            }
+            next[group] = end;
         }
     }
     bounded
+}
+
+impl BoundedEvidence {
+    /// The list a group index of `bound_evidence` fills.
+    fn group_mut(&mut self, group: usize) -> &mut Vec<Value> {
+        match group {
+            0 => &mut self.unknowns,
+            1 => &mut self.facts,
+            _ => &mut self.company_facts,
+        }
+    }
+}
+
+/// The order a session start offers facts in, since the ceiling cuts the tail:
+/// rules, then decisions, then their reasons, then everything else, each newest
+/// first. A view lists facts by logical key, which is a digest, so without this
+/// the ones that fit are an arbitrary sample.
+fn session_start_order(
+    left: &crate::model::CurrentFact,
+    right: &crate::model::CurrentFact,
+) -> std::cmp::Ordering {
+    let rank = |fact: &crate::model::CurrentFact| match fact.atom_kind.as_str() {
+        "constraint" => 0u8,
+        "decision" => 1,
+        "rationale" => 2,
+        _ => 3,
+    };
+    rank(left)
+        .cmp(&rank(right))
+        .then_with(|| right.effective_from.cmp(&left.effective_from))
+        .then_with(|| left.fact_id.cmp(&right.fact_id))
 }
 
 fn evidence_document(evidence: &BoundedEvidence, omitted: usize) -> String {
@@ -1263,12 +1296,10 @@ fn session_start(
     if let Ok((view, counts, _)) = context.current_view(&clock, None) {
         state.event_count = counts.total_files;
         if state.certified {
-            canonical_facts.extend(
-                view.facts
-                    .iter()
-                    .filter(|fact| fact.trust == "trusted")
-                    .map(crate::model::value_of),
-            );
+            let mut trusted: Vec<_> =
+                view.facts.iter().filter(|fact| fact.trust == "trusted").collect();
+            trusted.sort_by(|left, right| session_start_order(left, right));
+            canonical_facts.extend(trusted.into_iter().map(crate::model::value_of));
         }
         unknowns.extend(view.open_unknown_ids.iter().cloned().map(Value::String));
     }
@@ -1276,10 +1307,14 @@ fn session_start(
     if state.certified && state.cache_state == "warm" && revocation_fresh && fact_fresh {
         let as_of = resolved_as_of.clone();
         if let Ok(view) = crate::projector::company_view(&launcher, cwd, &as_of) {
-            state.trusted_company_facts = view
+            let mut trusted: Vec<_> = view
                 .facts
                 .iter()
                 .filter(|fact| fact.trust == "trusted" && fact.status == "current")
+                .collect();
+            trusted.sort_by(|left, right| session_start_order(left, right));
+            state.trusted_company_facts = trusted
+                .into_iter()
                 .map(|fact| {
                     json!({
                         "fact_id": fact.fact_id,
@@ -1650,6 +1685,59 @@ mod tests {
             crate::json::jcs_text(&Value::String(context.to_owned())).len()
                 <= crate::projector::PROJECTION_BYTE_LIMIT
         );
+    }
+
+    #[test]
+    fn open_questions_cannot_crowd_every_fact_out_of_the_context() {
+        let many = |prefix: &str, count: usize| -> Vec<Value> {
+            (0..count)
+                .map(|n| json!({"statement": format!("{prefix} {n}")}))
+                .collect()
+        };
+        // More questions than the ceiling holds used to leave no fact at all.
+        let bounded = bound_evidence(&many("fact", 40), &many("open", 210), &many("company", 40));
+        assert!(bounded.unknowns.len() >= 10, "caveats keep a share");
+        assert!(bounded.facts.len() >= 10, "Codebase facts keep a share");
+        assert!(bounded.company_facts.len() >= 10, "Company facts keep a share");
+        let kept = bounded.unknowns.len() + bounded.facts.len() + bounded.company_facts.len();
+        assert_eq!(kept, 32);
+        assert_eq!(bounded.omitted, 40 + 210 + 40 - 32);
+        // Each group keeps its own order, so the first question stays first.
+        assert_eq!(bounded.unknowns[0]["statement"], "open 0");
+        assert_eq!(bounded.facts[0]["statement"], "fact 0");
+        // A share nobody needs goes to the groups that do.
+        let bounded = bound_evidence(&many("fact", 2), &many("open", 210), &[]);
+        assert_eq!((bounded.facts.len(), bounded.unknowns.len()), (2, 30));
+        let bounded = bound_evidence(&[], &many("open", 210), &[]);
+        assert_eq!(bounded.unknowns.len(), 32);
+    }
+
+    #[test]
+    fn a_session_start_offers_rules_before_claims_and_newer_before_older() {
+        let fact = |id: &str, kind: &str, day: u8| -> crate::model::CurrentFact {
+            serde_json::from_value(json!({
+                "fact_id": id, "event_id": id, "logical_key": id, "atom_kind": kind,
+                "scope": "repository", "statement": id, "status": "current",
+                "disposition": "current", "authority_id": "a", "authority_scope": "repository",
+                "store_kind": "codebase", "effective_from": format!("2026-09-{day:02}T00:00:00.000Z"),
+                "distortion": {"trigger": "t", "loss_if_absent": 8000, "rationale": "r"},
+                "company_refs": [], "evidence_refs": [], "support_event_ids": [],
+                "independent_support_count": 0, "redundancy_with": [], "complements": [],
+                "confidence": 8000, "criticality": "", "trust": "trusted", "stale_reasons": [],
+                "authority_snapshot_cursor": "0"
+            }))
+            .expect("fact")
+        };
+        let mut facts = [
+            fact("a-claim", "claim", 9),
+            fact("b-rationale", "rationale", 1),
+            fact("c-old-rule", "constraint", 2),
+            fact("d-decision", "decision", 3),
+            fact("e-new-rule", "constraint", 8),
+        ];
+        facts.sort_by(session_start_order);
+        let order: Vec<&str> = facts.iter().map(|fact| fact.fact_id.as_str()).collect();
+        assert_eq!(order, ["e-new-rule", "c-old-rule", "d-decision", "b-rationale", "a-claim"]);
     }
 
     #[test]

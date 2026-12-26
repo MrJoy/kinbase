@@ -32,6 +32,12 @@ Notable changes to Kinbase. Dates are UTC.
 
 ### Fixed
 
+- A session start delivers trusted facts again when a repository has many open
+  questions. Questions were placed first and could take all 32 slots, so a
+  repository with 32 or more of them delivered no fact at all. Questions,
+  Codebase facts and Company facts each keep an equal share now, and a share
+  that isn't used goes to the others. Facts are offered rules first, then
+  decisions, then the rest, newest first, instead of in key-digest order.
 - `hooks dispatch` no longer exits 4 (`CONFIG_INVARIANT`, "inherited
   descriptor(s) outside the frozen allowlist") when the host leaks an open
   descriptor into the hook. Startup attestation closes such descriptors for a

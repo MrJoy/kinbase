@@ -572,17 +572,22 @@ fn a_claude_turn_the_harness_wrote_is_not_read_as_the_persons() {
     "message": {"role": "user", "content": [
         {"type": "text", "text": "<system-reminder>\nToday is Tuesday.\n</system-reminder>"}
     ]}});
+    // Factory mail is typed into the terminal, so Claude Code stamps it `human`.
+    let factory_mail = json!({"type": "user", "uuid": "u9", "timestamp": "2026-09-08T12:07:00.000Z",
+        "origin": {"kind": "human"},
+        "message": {"role": "user", "content":
+            "<pasted_content id=\"481d\">\nFactory retained inbox events. Handle each once;\n{}\n</pasted_content id=\"481d\"> [factory-message:c8e9ec95cd4147bf]"}});
     fs::write(
         transcripts.join("session.jsonl"),
         format!(
-            "{typed}\n{notification}\n{meta}\n{framed}\n{summary}\n{reminded_human}\n{reminded_legacy}\n{bare_reminders}\n"
+            "{typed}\n{notification}\n{meta}\n{framed}\n{summary}\n{reminded_human}\n{reminded_legacy}\n{bare_reminders}\n{factory_mail}\n"
         ),
     )
     .unwrap();
     let receipt = machine.ingest(&repo, "claude_jsonl", "transcripts");
     assert_eq!(receipt["observation_count"], 3, "{receipt}");
     assert_eq!(
-        receipt["skipped_source_records"]["claude_jsonl: harness-written turn"], 5,
+        receipt["skipped_source_records"]["claude_jsonl: harness-written turn"], 6,
         "{receipt}"
     );
 }

@@ -415,11 +415,16 @@ pub(crate) fn source_files(source: &Path) -> Result<Vec<PathBuf>, ContractError>
 /// person. Claude Code marks some outright: `isMeta`, `isCompactSummary`.
 /// Current transcripts also name each turn's `origin`, and that answer is
 /// final: `human` is the person's even when a reminder block opens it, and any
-/// other kind (a task notification, a peer's hand-back) is the harness's.
+/// other kind (a task notification, a peer's hand-back) is the harness's. The
+/// exception is a message Chiron's Factory typed into the terminal, which is
+/// stamped `human` too.
 /// Older transcripts carry no `origin`, so their text is judged by its frame.
 fn harness_line(map: &Map<String, Value>, statement: Option<&str>) -> bool {
     let flagged = |key| map.get(key) == Some(&Value::Bool(true));
     if flagged("isMeta") || flagged("isCompactSummary") {
+        return true;
+    }
+    if statement.is_some_and(crate::classify::is_factory_message) {
         return true;
     }
     if let Some(kind) = map

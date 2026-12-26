@@ -42,9 +42,20 @@ const HARNESS_TURN_PREFIXES: &[&str] = &[
     "This session is being continued from a previous conversation",
     "[Request interrupted by user",
     "<local-command-stdout>",
-    // Chiron's Factory types a seat's queued mail into its terminal.
-    "Factory retained inbox events.",
 ];
+
+/// How Chiron's Factory opens the messages it types into a seat's terminal:
+/// queued mail, a review verdict, an answer, a lane brief. Only for text cut
+/// short of `FACTORY_MARKER`, which every such message ends with.
+const FACTORY_MESSAGE_PREFIXES: &[&str] = &[
+    "Factory retained inbox events.",
+    "FACTORY_REVIEW verdict=",
+    "FACTORY_ANSWER question_id=",
+    "FACTORY TMUX LANE PROTOCOL (role=",
+];
+
+/// The delivery marker the Factory appends: this, 16 hex digits and a `]`.
+const FACTORY_MARKER: &str = "[factory-message:";
 
 const REMINDER_OPEN: &str = "<system-reminder>";
 const REMINDER_CLOSE: &str = "</system-reminder>";
@@ -68,10 +79,31 @@ pub fn is_harness_turn(text: &str) -> bool {
     if rest.is_empty() {
         return reminders;
     }
+    if is_factory_message(rest) {
+        return true;
+    }
     let rest = whole_paste(rest).unwrap_or(rest);
     HARNESS_TURN_PREFIXES
         .iter()
         .any(|prefix| rest.starts_with(prefix))
+}
+
+/// Whether Chiron's Factory typed this turn into the terminal. The host can't
+/// tell that from the person's typing and stamps the turn's `origin` `human`,
+/// so this holds whatever `origin` says.
+pub fn is_factory_message(text: &str) -> bool {
+    let text = text.trim();
+    let marked = text
+        .rsplit_once(FACTORY_MARKER)
+        .and_then(|(_, tail)| tail.strip_suffix(']'))
+        .is_some_and(|token| token.len() == 16 && token.bytes().all(|b| b.is_ascii_hexdigit()));
+    if marked {
+        return true;
+    }
+    let opening = whole_paste(text).unwrap_or(text);
+    FACTORY_MESSAGE_PREFIXES
+        .iter()
+        .any(|prefix| opening.starts_with(prefix))
 }
 
 /// The inside of a turn that is one paste and nothing else. Claude Code wraps
@@ -245,6 +277,10 @@ mod harness_turn_tests {
             "<pasted_content id=\"481d\">\nFactory retained inbox events. Handle each once;\n</pasted_content id=\"481d\">",
             "\n <pasted_content id=\"481d\">\nFactory retained inbox events. Handle each once;",
             "<pasted_content>\n<task-notification>\n</pasted_content>\n",
+            "<pasted_content id=\"481d\">\nFactory retained inbox events. Handle each once;\n</pasted_content id=\"481d\"> [factory-message:c8e9ec95cd4147bf]",
+            "FACTORY_REVIEW verdict=REPAIR\nThe Validator reviewed the slice. [factory-message:be4d7832823c028a]",
+            "Act as Factory orchestrator. Read the brief. [factory-message:721ac87e1f196ef1]\n",
+            "<pasted_content id=\"2\"> FACTORY TMUX LANE PROTOCOL (role=tester, slot=tester)",
         ] {
             assert!(is_harness_turn(text), "{text}");
         }
@@ -260,6 +296,9 @@ mod harness_turn_tests {
             "<pasted_content id=\"1\">\nKeep the retries bounded.\n</pasted_content id=\"1\">",
             "<pasted_content id=\"1\">\nFactory retained inbox events. Handle each once;\n</pasted_content id=\"1\"> Why did I get this?",
             "<pasted_contents>\n<task-notification>",
+            "What wrote [factory-message:c8e9ec95cd4147bf] into my terminal?",
+            "It ends with [factory-message:nothexnothexnoth]",
+            "Act as Factory orchestrator and read the brief.",
             "<system-reminder>\nToday is Friday.\n</system-reminder> Keep the retries bounded.",
             "<command-name>/review</command-name>\n<command-args>the retry change</command-args>",
             "",

@@ -44,8 +44,9 @@ Notable changes to Kinbase. Dates are UTC.
   claude_jsonl` skips a line marked `isMeta` or `isCompactSummary`, decides by
   `origin` when the line has one (`human` is kept), judges older lines by
   their frame, and counts what it skipped under `skipped_source_records`.
-  Queued mail that Chiron's Factory types into a seat's terminal is treated
-  the same way, including when Claude Code wraps the whole turn as a paste.
+  A message that Chiron's Factory types into a seat's terminal (queued mail, a
+  review, a lane brief) is treated the same way although its `origin` is
+  `human`; it is known by the `[factory-message:…]` marker it ends with.
 
 - `hooks dispatch` no longer exits 4 (`CONFIG_INVARIANT`, "inherited
   descriptor(s) outside the frozen allowlist") when the host leaks an open

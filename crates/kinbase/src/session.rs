@@ -144,7 +144,8 @@ pub fn queue_hook_observation(
         .filter(|text| !text.trim().is_empty());
     // A turn the host's harness wrote (a task notification, a subagent's
     // hand-back) is not the person's prompt: nothing is queued or recorded.
-    if prompt.is_some_and(crate::classify::is_harness_turn) {
+    // An `origin` the host names decides, as it does for a transcript line.
+    if crate::lifecycle::harness_line(map, prompt) {
         return Ok(None);
     }
     let (Some(session), Some(prompt)) = (session, prompt) else {

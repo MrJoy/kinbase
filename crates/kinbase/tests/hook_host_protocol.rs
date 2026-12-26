@@ -340,6 +340,39 @@ fn a_turn_the_harness_wrote_is_not_recorded_as_a_prompt() {
 }
 
 #[test]
+fn a_prompt_that_only_begins_like_a_harness_frame_is_recorded() {
+    let temp = TempDir::new().expect("tempdir");
+    let world = world(&temp);
+    let prompt = json!({
+        "session_id": "host-session-17",
+        "cwd": world.repo.display().to_string(),
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "The coordinator sent a message yesterday, but I decided to keep the retries bounded."
+    });
+    let output = kinbase(
+        &world,
+        &["hooks", "dispatch", "claude", "UserPromptSubmit"],
+        &[],
+        prompt.to_string().as_bytes(),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !fs::read_to_string(world.personal.join("observations.jsonl"))
+        .is_ok_and(|text| text.contains("\"source_identity\":\"session:host-session-17\""))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the person's prompt was never recorded"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[test]
 fn the_same_prompt_seen_again_adds_no_record() {
     // A record seen again with only a new timestamp is the same record. The
     // whole-line duplicate check missed it (observed_at differs), so every

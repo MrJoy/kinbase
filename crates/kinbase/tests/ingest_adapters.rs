@@ -547,7 +547,7 @@ fn a_claude_turn_the_harness_wrote_is_not_read_as_the_persons() {
         "message": {"role": "user", "content": "Base directory for this skill: /tmp/skill"}});
     // An older transcript line, with no `origin`, still opens with the frame.
     let framed = json!({"type": "user", "uuid": "u4", "timestamp": "2026-09-08T12:03:00.000Z",
-        "message": {"role": "user", "content": "[Subagent hand-back] The report follows."}});
+        "message": {"role": "user", "content": "[Subagent hand-back] The text below is the final report."}});
     // A compaction summary is flagged, whatever its text opens with.
     let summary = json!({"type": "user", "uuid": "u5", "timestamp": "2026-09-08T12:04:00.000Z",
         "isCompactSummary": true,
@@ -577,15 +577,23 @@ fn a_claude_turn_the_harness_wrote_is_not_read_as_the_persons() {
         "origin": {"kind": "human"},
         "message": {"role": "user", "content":
             "<pasted_content id=\"481d\">\nFactory retained inbox events. Handle each once;\n{}\n</pasted_content id=\"481d\"> [factory-message:c8e9ec95cd4147bf]"}});
+    // Words that only begin like a frame are the person's, origin or not.
+    let prose = json!({"type": "user", "uuid": "u10", "timestamp": "2026-09-08T12:08:00.000Z",
+        "message": {"role": "user", "content":
+            "The coordinator sent a message yesterday, but I decided to keep the retries bounded."}});
+    let prose_human = json!({"type": "user", "uuid": "u11", "timestamp": "2026-09-08T12:09:00.000Z",
+        "origin": {"kind": "human"},
+        "message": {"role": "user", "content":
+            "Factory retained inbox events. Drop them after a week."}});
     fs::write(
         transcripts.join("session.jsonl"),
         format!(
-            "{typed}\n{notification}\n{meta}\n{framed}\n{summary}\n{reminded_human}\n{reminded_legacy}\n{bare_reminders}\n{factory_mail}\n"
+            "{typed}\n{notification}\n{meta}\n{framed}\n{summary}\n{reminded_human}\n{reminded_legacy}\n{bare_reminders}\n{factory_mail}\n{prose}\n{prose_human}\n"
         ),
     )
     .unwrap();
     let receipt = machine.ingest(&repo, "claude_jsonl", "transcripts");
-    assert_eq!(receipt["observation_count"], 3, "{receipt}");
+    assert_eq!(receipt["observation_count"], 5, "{receipt}");
     assert_eq!(
         receipt["skipped_source_records"]["claude_jsonl: harness-written turn"], 6,
         "{receipt}"

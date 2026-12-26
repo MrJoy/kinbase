@@ -419,7 +419,7 @@ pub(crate) fn source_files(source: &Path) -> Result<Vec<PathBuf>, ContractError>
 /// exception is a message Chiron's Factory typed into the terminal, which is
 /// stamped `human` too.
 /// Older transcripts carry no `origin`, so their text is judged by its frame.
-fn harness_line(map: &Map<String, Value>, statement: Option<&str>) -> bool {
+pub(crate) fn harness_line(map: &Map<String, Value>, statement: Option<&str>) -> bool {
     let flagged = |key| map.get(key) == Some(&Value::Bool(true));
     if flagged("isMeta") || flagged("isCompactSummary") {
         return true;

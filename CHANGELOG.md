@@ -55,6 +55,24 @@ Notable changes to Kinbase. Dates are UTC.
 - Core keeps one current Personal fact per statement. Each atom added its own
   current row, so 12,708 current rows held 4,130 statements. A fact whose
   statement is already current is recorded as `duplicate`, which readers skip.
+- A user turn the host's harness wrote is no longer recorded as the person's
+  prompt. Claude Code delivers background-task notifications, subagent and
+  peer hand-backs (with or without their `<agent-message>` envelope),
+  coordinator messages, compaction summaries, interruption
+  markers, local command output and bare system reminders through
+  UserPromptSubmit and records them as `user` transcript lines. Each sentence
+  of a subagent's report became a Personal claim in the person's voice,
+  admitted at full confidence. The hook now skips a prompt that opens with one
+  of these frames once leading reminder blocks are set aside. A frame is its
+  opening and what the harness always writes next, so a sentence that only
+  begins like one ("The coordinator sent a message yesterday, but...") is kept. `ingest
+  claude_jsonl` skips a line marked `isMeta` or `isCompactSummary`, decides by
+  `origin` when the line has one (`human` is kept), judges older lines by
+  their frame, and counts what it skipped under `skipped_source_records`.
+  A message that Chiron's Factory types into a seat's terminal (queued mail, a
+  review, a lane brief) is treated the same way although its `origin` is
+  `human`; it is known by how it opens together with the `[factory-message:…]`
+  marker it ends with, so a person who quotes a marker is still heard.
 - `hooks dispatch` no longer exits 4 (`CONFIG_INVARIANT`, "inherited
   descriptor(s) outside the frozen allowlist") when the host leaks an open
   descriptor into the hook. Startup attestation closes such descriptors for a
@@ -75,6 +93,14 @@ Notable changes to Kinbase. Dates are UTC.
   the same message are one message: the transcript copy takes the hook's id,
   so it mints no second set of candidates and receipts, and a Stop returns
   each receipt once.
+
+### Fixed
+
+- `status` no longer slows down as saga abandonments accumulate. It read the
+  whole `orphan-abandonments.jsonl` ledger once per event it reported; it now
+  reads it once per report, and not at all when the repository has no Fact
+  events. On a repository with about 6,400 events and 2,300 abandonments, one
+  report took over 30 seconds.
 
 ## 0.1.2 - 2026-10-30
 
@@ -177,6 +203,13 @@ Notable changes to Kinbase. Dates are UTC.
 
 ### Fixed
 
+- Directories Kinbase creates now take the mode of the directory they are created
+  in, and a file keeps group or other access only for a class that can traverse its
+  directory. A new Personal store's event shard directories were created 0755 and
+  its events 0644 under a 0700 root; they are now 0700 and 0600. An existing store
+  keeps the modes it has, and new shards inherit them: its `events/` directories are
+  likely 0755 already. Tighten them once by hand, for example
+  `find <store> -type d -exec chmod 700 {} + && find <store> -type f -exec chmod 600 {} +`.
 - Stop, SessionEnd and PreCompact no longer slow down as the Personal store grows.
   A checkpoint appends without hashing the whole checkpoint ledger first, looks up
   its candidates' receipts in one read of the decision ledger, and counts candidates

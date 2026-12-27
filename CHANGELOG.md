@@ -94,6 +94,14 @@ Notable changes to Kinbase. Dates are UTC.
   so it mints no second set of candidates and receipts, and a Stop returns
   each receipt once.
 
+### Fixed
+
+- `status` no longer slows down as saga abandonments accumulate. It read the
+  whole `orphan-abandonments.jsonl` ledger once per event it reported; it now
+  reads it once per report, and not at all when the repository has no Fact
+  events. On a repository with about 6,400 events and 2,300 abandonments, one
+  report took over 30 seconds.
+
 ## 0.1.2 - 2026-10-30
 
 ### Fixed
@@ -195,6 +203,13 @@ Notable changes to Kinbase. Dates are UTC.
 
 ### Fixed
 
+- Directories Kinbase creates now take the mode of the directory they are created
+  in, and a file keeps group or other access only for a class that can traverse its
+  directory. A new Personal store's event shard directories were created 0755 and
+  its events 0644 under a 0700 root; they are now 0700 and 0600. An existing store
+  keeps the modes it has, and new shards inherit them: its `events/` directories are
+  likely 0755 already. Tighten them once by hand, for example
+  `find <store> -type d -exec chmod 700 {} + && find <store> -type f -exec chmod 600 {} +`.
 - Stop, SessionEnd and PreCompact no longer slow down as the Personal store grows.
   A checkpoint appends without hashing the whole checkpoint ledger first, looks up
   its candidates' receipts in one read of the decision ledger, and counts candidates

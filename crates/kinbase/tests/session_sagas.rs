@@ -6,6 +6,8 @@
 //!   terminal event at the repository root, and the orphaned claim is
 //!   withdrawn by the reducer.
 //! - A statement the repository already holds is not committed again.
+//! - `session abandon-fanout` settles only the named Company destination's
+//!   unfinished fan-outs as refused, and only with `--apply`.
 
 mod support;
 
@@ -800,4 +802,634 @@ fn compaction_of_a_repository_keeps_one_event_and_repoints_its_receipts() {
     let again = compacted(&compact(&world, &[]));
     assert_eq!(again["codebases"][0]["events_to_delete"], 0, "{again}");
     assert_eq!(again["receipts_to_amend"], 0, "{again}");
+}
+
+fn abandon_fanout_command(
+    world: &Certified,
+    destination: &str,
+    apply: bool,
+    candidates: &[&str],
+) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kinbase"));
+    command
+        .current_dir(&world.repo)
+        .args(["session", "abandon-fanout", "--json", "--repo"])
+        .arg(&world.repo)
+        .args(["--destination", destination])
+        .env("HOME", &world.home)
+        .env("XDG_CONFIG_HOME", &world.config_home)
+        .env_remove("KINBASE_COMPANY_URL");
+    for candidate in candidates {
+        command.args(["--candidate", candidate]);
+    }
+    if apply {
+        command.arg("--apply");
+    }
+    command
+}
+
+fn abandon_fanout(world: &Certified, destination: &str, apply: bool) -> Output {
+    abandon_fanout_command(world, destination, apply, &[])
+        .output_alone()
+        .expect("run kinbase session abandon-fanout")
+}
+
+/// The JSON report of a run that must succeed.
+fn abandon_report(output: &Output) -> Value {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("abandon-fanout JSON")
+}
+
+fn read_marker(path: PathBuf) -> Value {
+    serde_json::from_slice(&fs::read(path).expect("marker")).expect("marker JSON")
+}
+
+/// One journal marker, as `FanoutJournal::write` leaves it.
+fn plant_marker(
+    world: &Certified,
+    candidate: &str,
+    destination: &str,
+    transition: &str,
+    state: &str,
+    extra: Value,
+) {
+    let dir = world.repo.join(".kin/local/journal/fanout").join(candidate);
+    let mut marker = json!({
+        "schema": "kinbase-fanout-journal/1",
+        "candidate_id": candidate,
+        "destination": destination,
+        "transition": transition,
+        "journal_state": state,
+        "updated_at": "2026-10-17T03:52:55.000Z"
+    });
+    if let (Value::Object(target), Value::Object(source)) = (&mut marker, extra) {
+        target.extend(source);
+    }
+    private_write(
+        &dir.join(format!("{transition}.json")),
+        kinbase::json::canonical_text(&marker).as_bytes(),
+    );
+}
+
+/// The nonce reservation an admission binds before it sends to Company.
+fn plant_reservation(world: &Certified, candidate: &str, destination: &str) {
+    plant_marker(
+        world,
+        candidate,
+        destination,
+        "nonce_reservation",
+        "nonce_reserved",
+        json!({
+            "receipt_id": format!("receipt_{candidate}"),
+            "payload_digest": format!("digest_{candidate}"),
+            "event_canonical": "{}"
+        }),
+    );
+}
+
+/// A fan-out journal as a Company retry that came back pending leaves it.
+fn plant_fanout(world: &Certified, candidate: &str, destination: &str, done: bool) {
+    plant_reservation(world, candidate, destination);
+    plant_marker(
+        world,
+        candidate,
+        destination,
+        "receipt",
+        "receipt_written",
+        json!({"state": "pending", "receipt_id": format!("receipt_{candidate}"), "apology_ids": ["apology_kept"]}),
+    );
+    if done {
+        plant_marker(world, candidate, destination, "done", "done", json!({}));
+    }
+}
+
+/// Register candidates in the personal candidate journal.
+fn plant_candidates(world: &Certified, candidates: &[(&str, &str)]) {
+    let records: Vec<Value> = candidates
+        .iter()
+        .map(|(id, destination)| json!({"candidate_id": id, "destination": destination}))
+        .collect();
+    private_write(&world.personal.join("candidates.jsonl"), &jsonl(&records));
+}
+
+fn decisions(world: &Certified) -> Vec<Value> {
+    fs::read_to_string(world.personal.join("proposal-decisions.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("decision"))
+        .collect()
+}
+
+#[test]
+fn abandon_fanout_settles_only_the_named_company_destination() {
+    let world = certified();
+    let stuck = "company:company-test";
+    private_write(
+        &world.personal.join("candidates.jsonl"),
+        &jsonl(&[
+            json!({"candidate_id": "cand_stuck", "destination": stuck}),
+            json!({"candidate_id": "cand_other", "destination": "company:elsewhere"}),
+            json!({"candidate_id": "cand_finished", "destination": stuck}),
+        ]),
+    );
+    plant_fanout(&world, "cand_stuck", stuck, false);
+    plant_fanout(&world, "cand_other", "company:elsewhere", false);
+    plant_fanout(&world, "cand_finished", stuck, true);
+    let journal = world.repo.join(".kin/local/journal/fanout");
+
+    // A dry run reports and writes nothing.
+    let dry = abandon_fanout(&world, stuck, false);
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let report: Value = serde_json::from_slice(&dry.stdout).expect("dry-run JSON");
+    assert_eq!(report["status"], "dry-run");
+    assert_eq!(
+        report["fanouts"],
+        json!([{"candidate_id": "cand_stuck", "receipt_id": "receipt_cand_stuck", "prior_state": "pending"}])
+    );
+    assert!(!journal.join("cand_stuck/done.json").exists());
+    assert!(decisions(&world).is_empty());
+
+    let applied = abandon_fanout(&world, stuck, true);
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    let report: Value = serde_json::from_slice(&applied.stdout).expect("apply JSON");
+    assert_eq!(report["status"], "abandoned");
+    assert_eq!(report["fanouts"].as_array().map(Vec::len), Some(1));
+
+    let read = |path: PathBuf| -> Value {
+        serde_json::from_slice(&fs::read(path).expect("marker")).expect("marker JSON")
+    };
+    assert_eq!(
+        read(journal.join("cand_stuck/done.json"))["journal_state"],
+        "done"
+    );
+    let receipt = read(journal.join("cand_stuck/receipt.json"));
+    assert_eq!(receipt["state"], "refused");
+    assert_eq!(receipt["attempt"]["error_code"], "FANOUT_ABANDONED");
+    assert_eq!(receipt["attempt"]["company_outcome"], "unknown");
+    assert_eq!(receipt["apology_ids"], json!(["apology_kept"]));
+    // The other destination's fan-out is untouched.
+    assert!(!journal.join("cand_other/done.json").exists());
+    assert_eq!(
+        read(journal.join("cand_other/receipt.json"))["state"],
+        "pending"
+    );
+
+    let settled = decisions(&world);
+    assert_eq!(settled.len(), 1, "{settled:?}");
+    assert_eq!(settled[0]["candidate_id"], "cand_stuck");
+    assert_eq!(settled[0]["receipt_id"], "receipt_cand_stuck");
+    assert_eq!(settled[0]["digest"], "digest_cand_stuck");
+    assert_eq!(settled[0]["state"], "refused");
+    assert_eq!(settled[0]["error_code"], "FANOUT_ABANDONED");
+    assert_eq!(settled[0]["company_outcome"], "unknown");
+    // Nothing was recovered: the ledger says it was abandoned.
+    assert_eq!(settled[0]["abandoned"], true);
+    assert!(settled[0].get("recovered").is_none(), "{:?}", settled[0]);
+
+    // A second run finds nothing left to settle.
+    let again = abandon_fanout(&world, stuck, true);
+    assert!(
+        again.status.success(),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    let report: Value = serde_json::from_slice(&again.stdout).expect("rerun JSON");
+    assert_eq!(report["fanouts"], json!([]));
+    assert_eq!(decisions(&world).len(), 1);
+}
+
+#[test]
+fn abandon_fanout_refuses_a_non_company_destination() {
+    let world = certified();
+    // `companyfoo` shares the prefix but names no Company scope.
+    for destination in [format!("codebase:{REPOSITORY}"), "companyfoo".to_owned()] {
+        let output = abandon_fanout(&world, &destination, true);
+        assert!(!output.status.success(), "{destination} was accepted");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("only a Company fan-out"),
+            "{destination}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    // The bare label is still the Company store (`destination_store`).
+    let report = abandon_report(&abandon_fanout(&world, "company", false));
+    assert_eq!(report["fanouts"], json!([]));
+}
+
+#[test]
+fn abandon_fanout_settles_only_the_named_candidates_and_reports_the_rest() {
+    let world = certified();
+    let stuck = "company:company-test";
+    plant_candidates(
+        &world,
+        &[
+            ("cand_named", stuck),
+            ("cand_unnamed", stuck),
+            ("cand_finished", stuck),
+        ],
+    );
+    plant_fanout(&world, "cand_named", stuck, false);
+    plant_fanout(&world, "cand_unnamed", stuck, false);
+    plant_fanout(&world, "cand_finished", stuck, true);
+    let journal = world.repo.join(".kin/local/journal/fanout");
+
+    // A finished fan-out and an id with no journal match nothing unfinished.
+    let report = abandon_report(
+        &abandon_fanout_command(
+            &world,
+            stuck,
+            true,
+            &["cand_named", "cand_finished", "cand_typo"],
+        )
+        .output_alone()
+        .expect("run kinbase session abandon-fanout"),
+    );
+    assert_eq!(
+        report["fanouts"],
+        json!([{"candidate_id": "cand_named", "receipt_id": "receipt_cand_named", "prior_state": "pending"}])
+    );
+    assert_eq!(report["unmatched"], json!(["cand_finished", "cand_typo"]));
+    assert_eq!(
+        read_marker(journal.join("cand_named/receipt.json"))["state"],
+        "refused"
+    );
+    assert!(!journal.join("cand_unnamed/done.json").exists());
+    assert_eq!(
+        read_marker(journal.join("cand_unnamed/receipt.json"))["state"],
+        "pending"
+    );
+    let settled = decisions(&world);
+    assert_eq!(settled.len(), 1, "{settled:?}");
+    assert_eq!(settled[0]["candidate_id"], "cand_named");
+
+    // Text output names them too.
+    let text = Command::new(env!("CARGO_BIN_EXE_kinbase"))
+        .current_dir(&world.repo)
+        .args(["session", "abandon-fanout", "--repo"])
+        .arg(&world.repo)
+        .args(["--destination", stuck, "--candidate", "cand_typo"])
+        .env("HOME", &world.home)
+        .env("XDG_CONFIG_HOME", &world.config_home)
+        .env_remove("KINBASE_COMPANY_URL")
+        .output_alone()
+        .expect("run kinbase session abandon-fanout");
+    assert!(text.status.success());
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        stdout.contains("no unfinished fan-out") && stdout.contains("cand_typo"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn abandon_fanout_skips_a_fanout_with_no_bound_event() {
+    let world = certified();
+    let stuck = "company:company-test";
+    plant_candidates(
+        &world,
+        &[
+            ("cand_stuck", stuck),
+            ("cand_unreserved", stuck),
+            ("cand_unbound", stuck),
+        ],
+    );
+    plant_fanout(&world, "cand_stuck", stuck, false);
+    // No reservation: the journal was opened and nothing was sent.
+    plant_marker(
+        &world,
+        "cand_unreserved",
+        stuck,
+        "receipt",
+        "receipt",
+        json!({}),
+    );
+    // A reservation with no event bytes bound, which recovery never sends.
+    plant_marker(
+        &world,
+        "cand_unbound",
+        stuck,
+        "nonce_reservation",
+        "nonce_reservation",
+        json!({"receipt_id": "receipt_cand_unbound"}),
+    );
+    let journal = world.repo.join(".kin/local/journal/fanout");
+
+    let report = abandon_report(&abandon_fanout(&world, stuck, true));
+    assert_eq!(
+        report["fanouts"],
+        json!([{"candidate_id": "cand_stuck", "receipt_id": "receipt_cand_stuck", "prior_state": "pending"}])
+    );
+    let skipped: Vec<&str> = report["skipped"]
+        .as_array()
+        .expect("skipped")
+        .iter()
+        .filter_map(|row| row["candidate_id"].as_str())
+        .collect();
+    assert_eq!(skipped, ["cand_unbound", "cand_unreserved"], "{report}");
+    for candidate in ["cand_unreserved", "cand_unbound"] {
+        assert!(!journal.join(candidate).join("done.json").exists());
+    }
+    let settled = decisions(&world);
+    assert_eq!(settled.len(), 1, "{settled:?}");
+    assert_eq!(settled[0]["candidate_id"], "cand_stuck");
+
+    // Named, a skipped fan-out is reported as skipped, not unmatched.
+    let report = abandon_report(
+        &abandon_fanout_command(&world, stuck, false, &["cand_unreserved"])
+            .output_alone()
+            .expect("run kinbase session abandon-fanout"),
+    );
+    assert_eq!(report["unmatched"], json!([]));
+    assert_eq!(report["skipped"][0]["candidate_id"], "cand_unreserved");
+}
+
+/// The receipt marker a Company commit leaves before the saga's `done`.
+fn plant_committed_receipt(world: &Certified, candidate: &str, destination: &str) {
+    plant_marker(
+        world,
+        candidate,
+        destination,
+        "receipt",
+        "receipt_written",
+        json!({"state": "committed", "receipt_id": format!("receipt_{candidate}"), "apology_ids": []}),
+    );
+}
+
+#[test]
+fn abandon_fanout_keeps_a_receipt_company_already_settled() {
+    let world = certified();
+    let stuck = "company:company-test";
+    plant_candidates(&world, &[("cand_committed", stuck)]);
+    // Company committed it; the process stopped before writing `done`.
+    plant_reservation(&world, "cand_committed", stuck);
+    plant_committed_receipt(&world, "cand_committed", stuck);
+    let journal = world.repo.join(".kin/local/journal/fanout");
+
+    let report = abandon_report(&abandon_fanout(&world, stuck, true));
+    assert_eq!(report["fanouts"], json!([]), "{report}");
+    assert_eq!(report["skipped"][0]["candidate_id"], "cand_committed");
+    assert_eq!(
+        read_marker(journal.join("cand_committed/receipt.json"))["state"],
+        "committed"
+    );
+    assert!(decisions(&world).is_empty());
+}
+
+/// Wait until `child` queues on the admission lock the test holds. A waiter
+/// holds the lock's turnstile until it gets the lock, so a turnstile this
+/// test cannot take means the child is waiting. False if the child exited
+/// first.
+fn queued_on_admission_lock(world: &Certified, child: &mut std::process::Child) -> bool {
+    use std::os::fd::AsRawFd as _;
+    let turnstile = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(
+            world
+                .repo
+                .join(format!(".git/kinbase-{REPOSITORY}.turnstile.lock")),
+        )
+        .expect("open admission lock turnstile");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        // SAFETY: flock on a descriptor this test owns.
+        if unsafe { libc::flock(turnstile.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return true;
+        }
+        unsafe {
+            libc::flock(turnstile.as_raw_fd(), libc::LOCK_UN);
+        }
+        if child.try_wait().expect("poll abandon-fanout").is_some() {
+            return false;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "abandon-fanout neither queued on the admission lock nor exited"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn abandon_fanout_rechecks_the_journal_under_the_admission_lock() {
+    use std::os::fd::AsRawFd as _;
+    let world = certified();
+    let stuck = "company:company-test";
+    plant_candidates(&world, &[("cand_racing", stuck)]);
+    plant_fanout(&world, "cand_racing", stuck, false);
+    let journal = world.repo.join(".kin/local/journal/fanout");
+
+    // Hold the admission lock, as a recovery committing this saga does.
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(world.repo.join(format!(".git/kinbase-{REPOSITORY}.lock")))
+        .expect("open admission lock");
+    // SAFETY: flock on a descriptor this test owns.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let mut child = abandon_fanout_command(&world, stuck, true, &[])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn_alone()
+        .expect("spawn kinbase session abandon-fanout");
+    // It has read the pending journal and queued on the lock.
+    assert!(
+        queued_on_admission_lock(&world, &mut child),
+        "abandon --apply settled the saga without waiting for the admission lock"
+    );
+    // The recovery commits and finishes, then releases the lock.
+    plant_committed_receipt(&world, "cand_racing", stuck);
+    plant_marker(&world, "cand_racing", stuck, "done", "done", json!({}));
+    drop(lock);
+    let output = child.wait_with_output().expect("wait for abandon-fanout");
+
+    let report = abandon_report(&output);
+    assert_eq!(report["fanouts"], json!([]), "{report}");
+    assert_eq!(
+        read_marker(journal.join("cand_racing/receipt.json"))["state"],
+        "committed"
+    );
+    assert!(decisions(&world).is_empty());
+}
+
+/// `session checkpoint` of `session` as the host's Stop runs it.
+fn checkpoint_command(world: &Certified, session: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kinbase"));
+    command
+        .current_dir(&world.repo)
+        .args(["session", "checkpoint", "--json", session])
+        .env("HOME", &world.home)
+        .env("XDG_CONFIG_HOME", &world.config_home)
+        .env_remove("KINBASE_COMPANY_URL");
+    command
+}
+
+/// A Company `/facts` endpoint that reports each POST on `posted` and
+/// answers it with `status` and `body` only once `release` says so. Any other
+/// route is a 404.
+fn held_company(
+    status: u16,
+    body: Value,
+    posted: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+) -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake Company");
+    let port = listener.local_addr().expect("fake Company address").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let Ok(request) = kinbase::http::read_request(&stream, 1 << 20) else {
+                continue;
+            };
+            if request.method == "POST" && request.route == "/facts" {
+                let _ = posted.send(());
+                let _ = release.recv();
+                let _ = kinbase::http::respond(&mut stream, status, &body);
+            } else {
+                let _ = kinbase::http::respond(&mut stream, 404, &json!({}));
+            }
+        }
+    });
+    port
+}
+
+/// Abandon a fan-out while its POST to Company is in flight, then let Company
+/// answer with `status` and `body`. Checks that the fan-out stays abandoned,
+/// and returns its receipt marker and its rows in the decision ledger.
+fn abandon_mid_post(status: u16, body: Value) -> (Value, Vec<Value>) {
+    let world = certified();
+    let destination = "company:root";
+    let canonical = kinbase::json::canonical_text(
+        &json!({"scope": "company", "statement": "Releases are signed."}),
+    );
+    private_write(
+        &world.personal.join("candidates.jsonl"),
+        &jsonl(&[json!({
+            "candidate_id": "cand_live",
+            "session_id": "sess_live",
+            "admission_mode": "automatic",
+            "destination": destination,
+            "canonical": canonical,
+            "payload_digest": kinbase::hash::sha256_text(&canonical)
+        })]),
+    );
+    // Company is unreachable, so the fan-out is left pending: stuck.
+    let first = checkpoint_command(&world, "sess_live")
+        .output_alone()
+        .expect("run kinbase session checkpoint");
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let journal = world.repo.join(".kin/local/journal/fanout/cand_live");
+    assert_eq!(
+        read_marker(journal.join("receipt.json"))["state"],
+        "pending"
+    );
+
+    // The next checkpoint reaches a Company that holds its answer.
+    let (posted_tx, posted) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let port = held_company(status, body, posted_tx, release_rx);
+    let config = world.config_home.join("kinbase/config.toml");
+    let text = fs::read_to_string(&config).expect("read config");
+    private_write(
+        &config,
+        text.replace(
+            "http://127.0.0.1:1\"",
+            &format!("http://127.0.0.1:{port}\""),
+        )
+        .as_bytes(),
+    );
+    let retry = checkpoint_command(&world, "sess_live")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn_alone()
+        .expect("spawn kinbase session checkpoint");
+    posted
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the retry posts the event to Company");
+
+    // Mid-POST, the principal abandons the fan-out.
+    let report = abandon_report(&abandon_fanout(&world, destination, true));
+    assert_eq!(
+        report["fanouts"][0]["candidate_id"], "cand_live",
+        "{report}"
+    );
+    assert_eq!(
+        read_marker(journal.join("receipt.json"))["attempt"]["company_outcome"],
+        "unknown"
+    );
+
+    // Company's answer lands after the saga was settled.
+    release.send(()).expect("release the Company answer");
+    let retried = retry.wait_with_output().expect("wait for checkpoint");
+    assert!(
+        retried.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retried.stderr)
+    );
+    let receipt = read_marker(journal.join("receipt.json"));
+    assert_eq!(receipt["state"], "refused", "{receipt}");
+    assert_eq!(receipt["attempt"]["error_code"], "FANOUT_ABANDONED");
+    assert_eq!(
+        read_marker(journal.join("done.json"))["journal_state"],
+        "done"
+    );
+    let rows: Vec<Value> = decisions(&world)
+        .into_iter()
+        .filter(|row| row["candidate_id"] == "cand_live")
+        .collect();
+    let last = rows.last().expect("a decision for cand_live");
+    assert_eq!(last["state"], "refused", "{last}");
+    assert_eq!(last["abandoned"], true, "{last}");
+    (receipt, rows)
+}
+
+#[test]
+fn a_company_answer_that_lands_after_abandon_leaves_the_fanout_refused() {
+    let (receipt, rows) = abandon_mid_post(202, json!({"status": "pending-steward-review"}));
+    // Company has not decided, so nothing more is known of it.
+    assert_eq!(
+        receipt["attempt"]["company_outcome"], "unknown",
+        "{receipt}"
+    );
+    assert_eq!(rows.last().expect("row")["company_outcome"], "unknown");
+}
+
+#[test]
+fn a_company_commit_that_lands_after_abandon_is_recorded_on_the_refused_receipt() {
+    let answer = json!({"status": "committed", "receipt_id": "company_receipt_1"});
+    let (receipt, rows) = abandon_mid_post(201, answer.clone());
+    // The fan-out is settled here, but Company holds the event.
+    assert_eq!(
+        receipt["attempt"]["company_outcome"], "committed",
+        "{receipt}"
+    );
+    assert_eq!(receipt["attempt"]["company_receipt"], answer);
+    let outcomes: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row["abandoned"] == true)
+        .map(|row| &row["company_outcome"])
+        .collect();
+    assert_eq!(outcomes, ["unknown", "committed"], "{rows:?}");
 }

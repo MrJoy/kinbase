@@ -32,10 +32,21 @@ Notable changes to Kinbase. Dates are UTC.
   Without `--apply` it only reports. A deleted Codebase event's local receipt
   is removed with it, the retraction record lists the atom ids, and the plan
   lists Company events it leaves in the remote under
-  `company_events_not_deleted`. Each `--repo` report names the published
-  manifests that still list a deleted event under
-  `manifests_listing_retracted_events`. fsck classifies the store INCOMPLETE
-  against them, and publishing a new manifest does not change that.
+  `company_events_not_deleted`. An apply that would delete an event a published
+  manifest lists is refused with `MANIFEST_HEAD_REGRESSION` before anything
+  changes in any store, because fsck would hold the store INCOMPLETE against
+  that manifest for good. A dry run marks such a repository `apply_refused` and
+  names the manifests under `manifests_listing_retracted_events`.
+- `kinbase session abandon-fanout --destination company:<id>`: settles this
+  repository's fan-outs to a Company destination not expected to commit them (an
+  event parked in the steward queue) as refused, so recovery stops posting them on
+  every admission. A dry run by default; `--apply` writes the refused receipt and
+  finishes the saga, and `--candidate` narrows it to named ids. A fan-out with no
+  bound event, or with Company's answer already recorded, is skipped and listed, and
+  ids that match nothing are listed as `unmatched`. A Company answer that arrives
+  after the refusal no longer reopens the fan-out as pending. The refusal is local:
+  its receipt carries `company_outcome`, which is `unknown` until a late answer shows
+  Company committed the event, and then `committed` with Company's receipt.
 
 ### Changed
 

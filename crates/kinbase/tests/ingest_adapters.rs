@@ -585,15 +585,20 @@ fn a_claude_turn_the_harness_wrote_is_not_read_as_the_persons() {
         "origin": {"kind": "human"},
         "message": {"role": "user", "content":
             "Factory retained inbox events. Drop them after a week."}});
+    // So are words that end by quoting a delivery marker.
+    let quoted = json!({"type": "user", "uuid": "u15", "timestamp": "2026-09-08T12:13:00.000Z",
+        "origin": {"kind": "human"},
+        "message": {"role": "user", "content":
+            "Please diagnose the duplicate delivery on run 17 [factory-message:c8e9ec95cd4147bf]"}});
     fs::write(
         transcripts.join("session.jsonl"),
         format!(
-            "{typed}\n{notification}\n{meta}\n{framed}\n{summary}\n{reminded_human}\n{reminded_legacy}\n{bare_reminders}\n{factory_mail}\n{prose}\n{prose_human}\n"
+            "{typed}\n{notification}\n{meta}\n{framed}\n{summary}\n{reminded_human}\n{reminded_legacy}\n{bare_reminders}\n{factory_mail}\n{prose}\n{prose_human}\n{quoted}\n"
         ),
     )
     .unwrap();
     let receipt = machine.ingest(&repo, "claude_jsonl", "transcripts");
-    assert_eq!(receipt["observation_count"], 5, "{receipt}");
+    assert_eq!(receipt["observation_count"], 6, "{receipt}");
     assert_eq!(
         receipt["skipped_source_records"]["claude_jsonl: harness-written turn"], 6,
         "{receipt}"

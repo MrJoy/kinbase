@@ -3296,18 +3296,8 @@ fn commit_company(
         receipt_id,
     )?;
     // A terminal receipt is replayed as-is; a pending one is re-attempted.
-    if journal.is_complete("receipt") {
-        if let Some(marker) = journal.read("receipt") {
-            if matches!(
-                crate::json::get_str(&marker, "state"),
-                Some("committed") | Some("refused")
-            ) {
-                let summary = receipt_from_marker(&marker, receipt_id);
-                finalize_principal_receipt(base_receipt, &summary)?;
-                journal.finish()?;
-                return Ok(summary);
-            }
-        }
+    if let Some(summary) = replay_terminal_receipt(journal, receipt_id, base_receipt)? {
+        return Ok(summary);
     }
     // The Company destination runs its own transaction; the client sends
     // the event once per attempt and records the outcome it was given.
@@ -3394,6 +3384,17 @@ fn commit_company(
         }
     }
     let _generation = repository.admission_lock(repository_uuid)?;
+    // Company was asked without the lock, so the saga may have been settled
+    // meanwhile: `session abandon-fanout` refused it, or another admission
+    // wrote Company's answer. That receipt stands; writing this attempt's
+    // over it reopened an abandoned fan-out as pending. A commit is still
+    // recorded on it, because it is the only proof of what Company holds.
+    if state == "committed" {
+        confirm_abandoned_commit(journal, receipt_id, base_receipt, &attempt)?;
+    }
+    if let Some(summary) = replay_terminal_receipt(journal, receipt_id, base_receipt)? {
+        return Ok(summary);
+    }
     journal.begin("receipt", json!({}))?;
     let marker = journal.complete(
         "receipt",
@@ -3410,6 +3411,73 @@ fn commit_company(
         journal.finish()?;
     }
     Ok(summary)
+}
+
+/// Record on an abandoned fan-out that Company committed its event after all,
+/// from the answer `attempt` holds. The fan-out stays refused and finished;
+/// only what is known of Company changes. Does nothing to any other receipt.
+fn confirm_abandoned_commit(
+    journal: &FanoutJournal,
+    receipt_id: &str,
+    base_receipt: &Value,
+    attempt: &Value,
+) -> Result<(), ContractError> {
+    if !journal.is_complete("receipt") {
+        return Ok(());
+    }
+    let Some(mut settled) = journal
+        .read("receipt")
+        .and_then(|marker| marker.get("attempt").cloned())
+        .filter(|settled| {
+            crate::json::get_str(settled, "error_code") == Some(FANOUT_ABANDONED)
+                && crate::json::get_str(settled, "company_outcome") != Some("committed")
+        })
+    else {
+        return Ok(());
+    };
+    settled["company_outcome"] = Value::String("committed".to_owned());
+    settled["company_receipt"] = attempt
+        .get("company_receipt")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let marker = journal.complete("receipt", json!({"attempt": settled}))?;
+    // `finalize_principal_receipt` keeps one row per receipt state, and this
+    // one is already refused there, so the confirmation is its own row.
+    let mut receipt = base_receipt.clone();
+    merge_receipt(&mut receipt, &receipt_from_marker(&marker, receipt_id));
+    receipt["abandoned"] = Value::Bool(true);
+    crate::store::append_record_durable(
+        crate::StoreKind::Personal,
+        &repo()?,
+        "proposal-decisions.jsonl",
+        &receipt,
+    )?;
+    Ok(())
+}
+
+/// Finish a Company saga whose receipt marker is already terminal (committed
+/// or refused) with that receipt, and return it; `None` when it is not.
+fn replay_terminal_receipt(
+    journal: &FanoutJournal,
+    receipt_id: &str,
+    base_receipt: &Value,
+) -> Result<Option<Value>, ContractError> {
+    if !journal.is_complete("receipt") {
+        return Ok(None);
+    }
+    let Some(marker) = journal.read("receipt") else {
+        return Ok(None);
+    };
+    if !matches!(
+        crate::json::get_str(&marker, "state"),
+        Some("committed") | Some("refused")
+    ) {
+        return Ok(None);
+    }
+    let summary = receipt_from_marker(&marker, receipt_id);
+    finalize_principal_receipt(base_receipt, &summary)?;
+    journal.finish()?;
+    Ok(Some(summary))
 }
 
 /// The event with the admitting principal's approval of its exact bytes.
@@ -4065,6 +4133,235 @@ pub fn inflight_journal_state(repo_root: &Path) -> Value {
         }
     }
     json!(markers)
+}
+
+/// The receipt error an abandoned fan-out settles with.
+const FANOUT_ABANDONED: &str = "FANOUT_ABANDONED";
+
+/// Settle this repository's unfinished fan-outs to one Company destination as
+/// refused, so `recover_fanout_journal` stops retrying them on every
+/// admission. This is for an event the principal does not expect Company to
+/// commit -- one parked in its steward queue that no steward is going to
+/// admit -- and is the admitting principal's call, not Company's: the queued
+/// event stays where it is, and a later steward admission does not reopen the
+/// fan-out. The refusal says nothing about Company, which may have committed
+/// an earlier attempt or be answering one now, so the receipt records
+/// `company_outcome` as `unknown`; `confirm_abandoned_commit` changes that
+/// when a commit is seen.
+///
+/// Without `apply` it only reports what it would settle. `candidates` narrows
+/// it to those ids, and the report lists any that matched no unfinished
+/// fan-out; empty means every unfinished fan-out to `destination`.
+pub fn abandon_fanouts(
+    repo_root: &Path,
+    destination: &str,
+    candidates: &[String],
+    apply: bool,
+    json: bool,
+) -> Result<(), ContractError> {
+    // The bare label is the Company store too (`destination_store`); any
+    // other name only shares the prefix.
+    let company = destination == "company"
+        || destination
+            .strip_prefix("company:")
+            .is_some_and(|scope| !scope.is_empty());
+    if !company {
+        return Err(ContractError::refused(
+            "AUTHORITY_SCOPE_DENIED",
+            "only a Company fan-out can be abandoned",
+            "Name a company destination, e.g. company:<id>.",
+        ));
+    }
+    let repository = crate::codebase::Repository::discover(repo_root)?;
+    let repository_uuid = crate::repository::repository_id(repo_root)?;
+    let root = repository.local_dir().join("journal").join("fanout");
+    let mut entries: Vec<std::path::PathBuf> = match std::fs::read_dir(&root) {
+        Ok(entries) => entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.is_dir())
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(ContractError::io("read fan-out journal", error)),
+    };
+    entries.sort();
+    // Read once, as recovery does, and only if some fan-out is unfinished.
+    let mut records: Option<std::collections::HashMap<String, Value>> = None;
+    let mut settled = Vec::new();
+    let mut skipped = Vec::new();
+    for dir in entries {
+        let candidate_id = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        if !candidates.is_empty() && !candidates.contains(&candidate_id) {
+            continue;
+        }
+        let journal = FanoutJournal {
+            dir: dir.clone(),
+            candidate_id: candidate_id.clone(),
+            destination: destination.to_owned(),
+        };
+        if journal.is_done() {
+            continue;
+        }
+        let records = records.get_or_insert_with(|| {
+            let mut by_id = std::collections::HashMap::new();
+            for record in personal_records("candidates.jsonl") {
+                if let Some(id) = crate::json::get_str(&record, "candidate_id") {
+                    by_id.entry(id.to_owned()).or_insert(record);
+                }
+            }
+            by_id
+        });
+        let Some(record) = records.get(&candidate_id) else {
+            continue;
+        };
+        if crate::json::get_str(record, "destination") != Some(destination) {
+            continue;
+        }
+        // With `apply`, everything below is read under the admission lock a
+        // recovery commits under: a saga it committed or finished since the
+        // check above must not be overwritten to refused.
+        let _generation = if apply {
+            Some(repository.admission_lock(&repository_uuid)?)
+        } else {
+            None
+        };
+        if journal.is_done() {
+            continue;
+        }
+        // Recovery retries only a fan-out whose event bytes are bound in its
+        // nonce reservation, and leaves any other alone: nothing was sent to
+        // Company, there is no receipt id or digest to settle it under, and
+        // the journal may be an admission still on its way to the
+        // reservation. Abandon skips the same journals.
+        let Some(reservation) = journal
+            .read("nonce_reservation")
+            .filter(|marker| crate::json::get_str(marker, "event_canonical").is_some())
+        else {
+            skipped.push(json!({
+                "candidate_id": candidate_id,
+                "reason": "no event bytes are bound; Company was never sent it"
+            }));
+            continue;
+        };
+        let prior = journal.read("receipt");
+        // A terminal receipt is Company's answer; recovery replays it as-is.
+        let terminal = prior
+            .as_ref()
+            .and_then(|marker| crate::json::get_str(marker, "state"))
+            .filter(|state| matches!(*state, "committed" | "refused"));
+        if let (Some(state), true) = (terminal, journal.is_complete("receipt")) {
+            skipped.push(json!({
+                "candidate_id": candidate_id,
+                "reason": format!("its receipt is already {state}; recovery finishes it")
+            }));
+            continue;
+        }
+        let receipt_id = prior
+            .as_ref()
+            .and_then(|marker| crate::json::get_str(marker, "receipt_id"))
+            .or_else(|| crate::json::get_str(&reservation, "receipt_id"))
+            .unwrap_or_default()
+            .to_owned();
+        let payload_digest = crate::json::get_str(&reservation, "payload_digest")
+            .unwrap_or_default()
+            .to_owned();
+        let prior_state = prior
+            .as_ref()
+            .and_then(|marker| crate::json::get_str(marker, "state"))
+            .unwrap_or("none")
+            .to_owned();
+        if apply {
+            let attempt = json!({
+                "error_code": FANOUT_ABANDONED,
+                "error_message": "abandoned by the admitting principal; this does not show whether Company committed it",
+                "company_outcome": "unknown",
+                "retryable": false,
+                "abandoned_from": prior_state
+            });
+            let apology_ids = prior
+                .as_ref()
+                .and_then(|marker| marker.get("apology_ids").cloned())
+                .unwrap_or_else(|| json!([]));
+            let base_receipt = json!({
+                "candidate_id": candidate_id,
+                "destination": destination,
+                "decision": "admit",
+                "digest": payload_digest,
+                "decided_at": now_rfc3339_millis(),
+                "receipt_id": receipt_id,
+                "state": "pending",
+                "abandoned": true
+            });
+            journal.begin("receipt", json!({}))?;
+            let marker = journal.complete(
+                "receipt",
+                json!({
+                    "state": "refused",
+                    "attempt": attempt,
+                    "apology_ids": apology_ids,
+                    "receipt_id": receipt_id
+                }),
+            )?;
+            let summary = receipt_from_marker(&marker, &receipt_id);
+            finalize_principal_receipt(&base_receipt, &summary)?;
+            journal.finish()?;
+        }
+        settled.push(json!({
+            "candidate_id": candidate_id,
+            "receipt_id": receipt_id,
+            "prior_state": prior_state
+        }));
+    }
+    // A named id with no unfinished fan-out here (a typo, a finished saga,
+    // another destination's) is reported, never silently dropped.
+    let mut unmatched: Vec<&String> = Vec::new();
+    for candidate in candidates {
+        let settled_here = settled
+            .iter()
+            .chain(&skipped)
+            .any(|row| crate::json::get_str(row, "candidate_id") == Some(candidate.as_str()));
+        if !settled_here && !unmatched.contains(&candidate) {
+            unmatched.push(candidate);
+        }
+    }
+    let report = json!({
+        "status": if apply { "abandoned" } else { "dry-run" },
+        "destination": destination,
+        "fanouts": settled,
+        "skipped": skipped,
+        "unmatched": unmatched
+    });
+    if json {
+        println!("{}", serde_json::to_string(&report).unwrap_or_default());
+    } else {
+        let verb = if apply { "abandoned" } else { "would abandon" };
+        println!("{verb} {} fan-out(s) to {destination}", settled.len());
+        for row in &settled {
+            println!(
+                "  {} ({})",
+                crate::json::get_str(row, "candidate_id").unwrap_or_default(),
+                crate::json::get_str(row, "prior_state").unwrap_or_default()
+            );
+        }
+        for row in &skipped {
+            println!(
+                "skipped {}: {}",
+                crate::json::get_str(row, "candidate_id").unwrap_or_default(),
+                crate::json::get_str(row, "reason").unwrap_or_default()
+            );
+        }
+        if !unmatched.is_empty() {
+            let names: Vec<&str> = unmatched.iter().map(|id| id.as_str()).collect();
+            println!(
+                "no unfinished fan-out to {destination} for: {}",
+                names.join(", ")
+            );
+        }
+    }
+    Ok(())
 }
 
 /// This repository's apologies still awaiting reconcile/abandon (the orphans

@@ -123,6 +123,8 @@ discovery_hints = ["github.com/acme-corp/*", "gitlab.acme.example/platform/**"]
   of apology Unknowns. Earlier named journal records without a repository binding
   stay pending. A checkpoint holds unqualified candidates under the named form.
   The single form's records are unchanged.
+  `session abandon-fanout` (candidate amendment 008) takes the
+  `company-issuer:<binding>` form too.
 - `H-05` `project --evidence-repo` refuses an evidence repository that resolves to a
   different Company (`company-mismatch`): a projection holds one Company view
   (amendment-001).

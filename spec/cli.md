@@ -152,47 +152,11 @@ kinbase corpus rebuild --store personal|company|codebase --repo PATH
 kinbase fsck --repo PATH [--full]
 kinbase explain LOGICAL_KEY --repo PATH --decision TEXT
 kinbase project --repo PATH --task TEXT --decision TEXT --working-set ID...
-kinbase retract --harness-turns|--message ID...|--session ID... [--repo PATH...] \
-  [--reason TEXT] [--apply]
-kinbase compact-facts [--repo PATH...] [--apply]
 ```
 
 `ingest` returns adapter receipt and observation/fact counts, never success by count
 alone. `explain` shows reducer steps, rejected events, current/conflict/Unknown state,
 and evidence that would change it. Ceiling breaches return omitted/refused counts.
-
-`retract` withdraws what selected source prompts became: a prompt whose text
-opens with a harness frame (`--harness-turns`), one message, or a whole session.
-It records each in the Personal store's `retractions.jsonl` (with the atom ids,
-candidate ids and event ids involved), marks the derived Personal facts
-`retracted`, deletes the admitted events and their local receipts from the
-Personal store and from the Codebase store of each `--repo`, and removes the
-records from the Personal ledgers, keeping each replaced ledger as a dated backup
-for a week. Without `--apply` it reports and writes nothing. A Codebase store it
-reached but was not given is listed under `codebases_not_visited`, and events
-admitted to a Company store, which it never deletes, under
-`company_events_not_deleted`. Each `--repo` is also cleaned of the events earlier
-retractions recorded, so a clone or worktree can be visited after the first
-retraction. A published manifest that lists a deleted event stays in
-`.kin/manifests`, and `fsck` compares every manifest there, so it classifies the
-store `INCOMPLETE` (`MANIFEST_INCOMPLETE`) against it. Publishing a newer
-manifest does not retire the old one, and once the deletion is committed
-`repo publish-manifest` is refused with `MANIFEST_HEAD_REGRESSION` unless a
-maintainer-signed rollback exception explains it. Each `--repo` report names
-the affected manifests under `manifests_listing_retracted_events`; `retract`
-does not repair them.
-
-`compact-facts` collapses the events that repeat an assertion (the same signed
-document but for when it was signed and which candidate it came from) to the
-earliest, in the Personal store and in the Codebase store of each `--repo`. A group
-is left whole when its fact has an event of another disposition, when another event
-names one of its events, or when an unfinished fan-out bound one. An event a
-published manifest lists is never deleted, and the earliest of those is the one kept;
-an event an earlier retraction recorded is never the one kept. Receipts that named a
-deleted event name the kept one, with `"reused": true`; Personal receipts gain
-`event_digest`; Core marks a Personal fact that repeats a current statement
-`duplicate`. Two `--repo` paths to one repository are refused. Without `--apply` it
-reports and writes nothing.
 
 ## Session, candidates, and approval
 

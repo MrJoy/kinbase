@@ -586,6 +586,11 @@ fn a_claude_turn_the_harness_wrote_is_not_read_as_the_persons() {
         "origin": {"kind": "human"},
         "message": {"role": "user", "content":
             "Factory retained inbox events. Drop them after a week."}});
+    // So are words that end by quoting a delivery marker.
+    let quoted = json!({"type": "user", "uuid": "u15", "timestamp": "2026-09-08T12:13:00.000Z",
+        "origin": {"kind": "human"},
+        "message": {"role": "user", "content":
+            "Please diagnose the duplicate delivery on run 17 [factory-message:c8e9ec95cd4147bf]"}});
     // A headless `claude -p` run's prompt came from the program that ran it;
     // a desktop session is an SDK's too, and its `origin` says who typed.
     let headless = json!({"type": "user", "uuid": "u12", "timestamp": "2026-09-08T12:10:00.000Z",
@@ -601,7 +606,7 @@ fn a_claude_turn_the_harness_wrote_is_not_read_as_the_persons() {
     fs::write(
         transcripts.join("session.jsonl"),
         format!(
-            "{typed}\n{notification}\n{meta}\n{framed}\n{summary}\n{reminded_human}\n{reminded_legacy}\n{bare_reminders}\n{factory_mail}\n{prose}\n{prose_human}\n{headless}\n{desktop}\n{headless_human}\n"
+            "{typed}\n{notification}\n{meta}\n{framed}\n{summary}\n{reminded_human}\n{reminded_legacy}\n{bare_reminders}\n{factory_mail}\n{prose}\n{prose_human}\n{headless}\n{desktop}\n{headless_human}\n{quoted}\n"
         ),
     )
     .unwrap();
@@ -622,6 +627,7 @@ fn a_claude_turn_the_harness_wrote_is_not_read_as_the_persons() {
             "session/u11",
             "session/u13",
             "session/u14",
+            "session/u15",
         ]),
         "{receipt}"
     );

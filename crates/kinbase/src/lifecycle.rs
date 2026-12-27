@@ -431,7 +431,7 @@ pub(crate) fn harness_line(map: &Map<String, Value>, statement: Option<&str>) ->
     if flagged("isMeta") || flagged("isCompactSummary") {
         return true;
     }
-    if statement.is_some_and(crate::classify::is_factory_message) {
+    if statement.is_some_and(|text| crate::classify::is_factory_message(text, text)) {
         return true;
     }
     if let Some(kind) = map

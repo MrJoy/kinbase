@@ -26,6 +26,53 @@ Notable changes to Kinbase. Dates are UTC.
   organization word ("company policy", "the organization's roadmap").
   "The governance guard blocks the edit" and "incorporate" no longer route to
   the Company. (#43)
+- Omitting `--as-of` on `status`, `fsck`, `explain`, `corpus rebuild` and
+  `recall` uses the repository's recorded proof clock again
+  (`as_of_source=recorded-proof-clock`), not the cached authority snapshot's
+  `issued_at`. `project` and SessionStart still advance to the snapshot.
+- A git commit carrying an agent `Co-authored-by:` trailer is recorded as
+  `ai_generated` whoever its author is, so its standing stays capped; existing
+  repositories re-record such commits on their next ingest. Ingest output now
+  reports each observation's `provenance` and `standing`.
+- A contested key with no answering authority opens a question, and a later
+  shrug on that key closes it.
+- `session observe` admits a message's Personal and Codebase candidates
+  before its Company candidate, so a Company failure leaves an apology in every
+  destination that already committed.
+- Once a Company endpoint has used up its read budget, the rest of that
+  command fails further requests to it at once with `COMPANY_UNREACHABLE`;
+  they stay pending and a later run retries them.
+
+### Fixed
+
+- `hooks dispatch` no longer exits 4 (`CONFIG_INVARIANT`, "inherited
+  descriptor(s) outside the frozen allowlist") when the host leaks an open
+  descriptor into the hook. Startup attestation closes such descriptors for a
+  hook and names them on stderr; one under the Personal root still fails it.
+  Candidate spec amendment 004 records the change.
+- `hooks dispatch` no longer exits 4 (`CONFIG_INVARIANT`, "directory mode
+  cannot be set to 0700") inside a sandbox that mounts `~/.config` read-only,
+  such as Codex's. A private directory already at 0700 and owned by the
+  current user is no longer chmodded; any other mode is still tightened or
+  refused. (#70)
+- A malformed kinbase config at `.kin/config` (one naming `kinbase-repo/`)
+  refuses with exit 5 instead of being skipped as Kindex's file.
+- GitHub exports are ordered by one clock: when any export has no date of its
+  own, all are ordered by file modification time.
+- Two concurrent checkpoints no longer fail on adding the quarantine identity
+  column, and concurrent retries of one admission commit one event.
+- A prompt the `UserPromptSubmit` hook captured and the transcript's copy of
+  the same message are one message: the transcript copy takes the hook's id,
+  so it mints no second set of candidates and receipts, and a Stop returns
+  each receipt once.
+
+### Fixed
+
+- `status` no longer slows down as saga abandonments accumulate. It read the
+  whole `orphan-abandonments.jsonl` ledger once per event it reported; it now
+  reads it once per report, and not at all when the repository has no Fact
+  events. On a repository with about 6,400 events and 2,300 abandonments, one
+  report took over 30 seconds.
 
 ## 0.1.2 - 2026-10-30
 
@@ -128,6 +175,13 @@ Notable changes to Kinbase. Dates are UTC.
 
 ### Fixed
 
+- Directories Kinbase creates now take the mode of the directory they are created
+  in, and a file keeps group or other access only for a class that can traverse its
+  directory. A new Personal store's event shard directories were created 0755 and
+  its events 0644 under a 0700 root; they are now 0700 and 0600. An existing store
+  keeps the modes it has, and new shards inherit them: its `events/` directories are
+  likely 0755 already. Tighten them once by hand, for example
+  `find <store> -type d -exec chmod 700 {} + && find <store> -type f -exec chmod 600 {} +`.
 - Stop, SessionEnd and PreCompact no longer slow down as the Personal store grows.
   A checkpoint appends without hashing the whole checkpoint ledger first, looks up
   its candidates' receipts in one read of the decision ledger, and counts candidates

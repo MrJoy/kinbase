@@ -28,7 +28,8 @@ way to collapse them. The command is additive. The ratified file is unchanged.
    > each `--repo`. A group is left whole when its fact has an event of another
    > disposition, when another event names one of its events, or when an
    > unfinished fan-out bound one. An event a published manifest lists is never
-   > deleted, and the earliest of those is the one kept; an event an earlier
+   > deleted, and the earliest of those is the one kept; when a manifest can't
+   > be read, every group in that repository is left whole; an event an earlier
    > retraction recorded is never the one kept. Receipts that named a deleted
    > event name the kept one, with `"reused": true`; Personal receipts gain
    > `event_digest`; Core marks a Personal fact that repeats a current statement

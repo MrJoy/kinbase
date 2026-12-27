@@ -90,7 +90,7 @@ pub fn compact_facts(repos: &[PathBuf], apply: bool, json: bool) -> Result<(), C
         &root.join("events"),
         &Protected {
             bound: &none,
-            listed: &none,
+            listed: Some(&none),
             recorded: recorded.get("personal").unwrap_or(&none),
         },
     )?;
@@ -137,7 +137,7 @@ pub fn compact_facts(repos: &[PathBuf], apply: bool, json: bool) -> Result<(), C
             &repository.kin.join("events"),
             &Protected {
                 bound: &bound_digests(&repository),
-                listed: &published_digests(&repository)?,
+                listed: published_digests(&repository)?.as_ref(),
                 recorded: recorded.get(&format!("codebase:{uuid}")).unwrap_or(&none),
             },
         )?;
@@ -210,8 +210,9 @@ pub fn compact_facts(repos: &[PathBuf], apply: bool, json: bool) -> Result<(), C
 struct Protected<'a> {
     /// Digests an unfinished fan-out has bound.
     bound: &'a HashSet<String>,
-    /// Digests a published manifest lists.
-    listed: &'a HashSet<String>,
+    /// Digests a published manifest lists; `None` when a manifest can't be
+    /// read, so any event may be listed.
+    listed: Option<&'a HashSet<String>>,
     /// Event ids an earlier retraction recorded.
     recorded: &'a HashSet<String>,
 }
@@ -283,6 +284,8 @@ fn plan(events_root: &Path, protected: &Protected<'_>) -> Result<Collapse, Contr
             .any(|&index| protected.bound.contains(&stored[index].kept.digest))
         {
             Some("bound_by_unfinished_fanout")
+        } else if protected.listed.is_none() {
+            Some("published_manifest_unreadable")
         } else {
             None
         };
@@ -296,7 +299,11 @@ fn plan(events_root: &Path, protected: &Protected<'_>) -> Result<Collapse, Contr
                 stored[index].event.event_id.as_str(),
             )
         };
-        let listed = |index: usize| protected.listed.contains(&stored[index].kept.digest);
+        let listed = |index: usize| {
+            protected
+                .listed
+                .is_some_and(|digests| digests.contains(&stored[index].kept.digest))
+        };
         let keepable = || {
             members
                 .iter()
@@ -380,23 +387,24 @@ fn bound_digests(repository: &crate::codebase::Repository) -> HashSet<String> {
     bound
 }
 
-/// The event digests this repository's published manifests list.
+/// The event digests this repository's published manifests list, or `None`
+/// when one of them can't be read: it may list any event, and deleting one it
+/// lists would leave fsck reporting the store incomplete for good.
 fn published_digests(
     repository: &crate::codebase::Repository,
-) -> Result<HashSet<String>, ContractError> {
+) -> Result<Option<HashSet<String>>, ContractError> {
     let mut listed = HashSet::new();
     for file in repository.stored_manifests()? {
-        if let Ok(document) = serde_json::from_slice::<Value>(&file.bytes) {
-            listed.extend(
-                crate::json::get_array(&document, "event_digests")
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned),
-            );
-        }
+        let document = crate::json::parse_strict_value(&file.bytes).ok();
+        let Some(digests) = document
+            .as_ref()
+            .and_then(|document| crate::json::get_array(document, "event_digests"))
+        else {
+            return Ok(None);
+        };
+        listed.extend(digests.iter().filter_map(Value::as_str).map(str::to_owned));
     }
-    Ok(listed)
+    Ok(Some(listed))
 }
 
 /// Point a principal receipt at the event that stands for the one it named,
@@ -463,7 +471,7 @@ mod tests {
         static NONE: std::sync::LazyLock<HashSet<String>> = std::sync::LazyLock::new(HashSet::new);
         Protected {
             bound: &NONE,
-            listed: &NONE,
+            listed: Some(&NONE),
             recorded: &NONE,
         }
     }
@@ -628,13 +636,70 @@ mod tests {
             &bound.path().join("events"),
             &Protected {
                 bound: &digests,
-                listed: &none,
+                listed: Some(&none),
                 recorded: &none,
             },
         )
         .expect("plan");
         assert!(collapse.replaced.is_empty());
         assert_eq!(collapse.left.get("bound_by_unfinished_fanout"), Some(&1));
+    }
+
+    #[test]
+    fn nothing_goes_when_a_published_manifest_cannot_be_read() {
+        let temp = tempfile::tempdir().expect("repository");
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(temp.path())
+                .status()
+                .expect("git")
+                .success()
+        );
+        let kin = temp.path().join(".kin");
+        let shard = kin.join("manifests").join("11").join("22");
+        fs::create_dir_all(&shard).expect("manifests");
+        fs::write(
+            kin.join(crate::codebase::CONFIG_FILE),
+            format!(
+                "schema_version = \"kinbase-repo/1\"\nrepository_uuid_hint = \"{UUID}\"\nsafe_name = \"probe\"\ndomains = []\n"
+            ),
+        )
+        .expect("config");
+        let key = crate::crypto::PrivateKey::generate();
+        let first = store(&kin, &event(&key, STATEMENT, "2026-12-01T00:00:00.000Z"));
+        store(&kin, &event(&key, STATEMENT, "2026-12-02T00:00:00.000Z"));
+        let repository = crate::codebase::Repository::discover(temp.path()).expect("discover");
+        let name = |fill: char| format!("{}.json", fill.to_string().repeat(60));
+        let none = HashSet::new();
+        let collapse = || {
+            let listed = published_digests(&repository).expect("manifests");
+            plan(
+                &kin.join("events"),
+                &Protected {
+                    bound: &none,
+                    listed: listed.as_ref(),
+                    recorded: &none,
+                },
+            )
+            .expect("plan")
+        };
+
+        // A readable manifest protects what it lists; the repeat still goes.
+        fs::write(
+            shard.join(name('3')),
+            json!({"event_digests": [first]}).to_string(),
+        )
+        .expect("manifest");
+        assert_eq!(collapse().replaced.len(), 1);
+
+        // One that is torn, or has no list, could list either event.
+        for text in ["{\"event_digests\": [", "{}"] {
+            fs::write(shard.join(name('4')), text).expect("manifest");
+            let collapse = collapse();
+            assert!(collapse.replaced.is_empty(), "{text}");
+            assert_eq!(collapse.left.get("published_manifest_unreadable"), Some(&1));
+        }
     }
 
     #[test]
@@ -654,7 +719,7 @@ mod tests {
             &manifest.path().join("events"),
             &Protected {
                 bound: &none,
-                listed: &listed,
+                listed: Some(&listed),
                 recorded: &none,
             },
         )
@@ -673,7 +738,7 @@ mod tests {
             &manifest.path().join("events"),
             &Protected {
                 bound: &none,
-                listed: &listed,
+                listed: Some(&listed),
                 recorded: &none,
             },
         )
@@ -692,7 +757,7 @@ mod tests {
             &manifest.path().join("events"),
             &Protected {
                 bound: &none,
-                listed: &all,
+                listed: Some(&all),
                 recorded: &none,
             },
         )
@@ -710,7 +775,7 @@ mod tests {
             &retracted.path().join("events"),
             &Protected {
                 bound: &none,
-                listed: &none,
+                listed: Some(&none),
                 recorded: &recorded,
             },
         )
@@ -726,7 +791,7 @@ mod tests {
             &retracted.path().join("events"),
             &Protected {
                 bound: &none,
-                listed: &none,
+                listed: Some(&none),
                 recorded: &recorded,
             },
         )

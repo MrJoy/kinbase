@@ -12,7 +12,8 @@ Notable changes to Kinbase. Dates are UTC.
   points the receipts that named a deleted event at the kept one, gives every
   Personal receipt the `event_digest` a later admission holds its event by,
   and marks Core facts that repeat a current statement `duplicate`. An event
-  a published manifest lists is never deleted, an event an earlier
+  a published manifest lists is never deleted, a repository with a manifest
+  that can't be read keeps all of its events, an event an earlier
   retraction recorded is never the one kept, and two `--repo` paths to one
   repository are refused. Without `--apply` it only reports.
 - Retracting the Core fact that made a statement current makes the earliest

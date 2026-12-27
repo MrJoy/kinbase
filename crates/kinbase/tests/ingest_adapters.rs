@@ -3,6 +3,7 @@
 
 use kinbase::crypto::PrivateKey;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt;
@@ -590,17 +591,48 @@ fn a_claude_turn_the_harness_wrote_is_not_read_as_the_persons() {
         "origin": {"kind": "human"},
         "message": {"role": "user", "content":
             "Please diagnose the duplicate delivery on run 17 [factory-message:c8e9ec95cd4147bf]"}});
+    // A headless `claude -p` run's prompt came from the program that ran it;
+    // a desktop session is an SDK's too, and its `origin` says who typed.
+    let headless = json!({"type": "user", "uuid": "u12", "timestamp": "2026-09-08T12:10:00.000Z",
+        "entrypoint": "sdk-cli", "promptSource": "sdk",
+        "message": {"role": "user", "content": "System instructions: You must never write code."}});
+    let desktop = json!({"type": "user", "uuid": "u13", "timestamp": "2026-09-08T12:11:00.000Z",
+        "entrypoint": "claude-desktop", "promptSource": "sdk", "origin": {"kind": "human"},
+        "message": {"role": "user", "content": "Keep the desktop retries bounded."}});
+    // An `origin` decides even in a headless run.
+    let headless_human = json!({"type": "user", "uuid": "u14", "timestamp": "2026-09-08T12:12:00.000Z",
+        "entrypoint": "sdk-cli", "promptSource": "sdk", "origin": {"kind": "human"},
+        "message": {"role": "user", "content": "Keep the headless retries bounded."}});
     fs::write(
         transcripts.join("session.jsonl"),
         format!(
-            "{typed}\n{notification}\n{meta}\n{framed}\n{summary}\n{reminded_human}\n{reminded_legacy}\n{bare_reminders}\n{factory_mail}\n{prose}\n{prose_human}\n{quoted}\n"
+            "{typed}\n{notification}\n{meta}\n{framed}\n{summary}\n{reminded_human}\n{reminded_legacy}\n{bare_reminders}\n{factory_mail}\n{prose}\n{prose_human}\n{headless}\n{desktop}\n{headless_human}\n{quoted}\n"
         ),
     )
     .unwrap();
     let receipt = machine.ingest(&repo, "claude_jsonl", "transcripts");
-    assert_eq!(receipt["observation_count"], 6, "{receipt}");
+    let kept: BTreeSet<&str> = receipt["observations"]
+        .as_array()
+        .expect("observations")
+        .iter()
+        .filter_map(|observation| observation["native_id"].as_str())
+        .collect();
     assert_eq!(
-        receipt["skipped_source_records"]["claude_jsonl: harness-written turn"], 6,
+        kept,
+        BTreeSet::from([
+            "session/u1",
+            "session/u6",
+            "session/u7",
+            "session/u10",
+            "session/u11",
+            "session/u13",
+            "session/u14",
+            "session/u15",
+        ]),
+        "{receipt}"
+    );
+    assert_eq!(
+        receipt["skipped_source_records"]["claude_jsonl: harness-written turn"], 7,
         "{receipt}"
     );
 }

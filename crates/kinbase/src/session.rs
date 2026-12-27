@@ -3288,7 +3288,11 @@ fn commit_company(
     // Company was asked without the lock, so the saga may have been settled
     // meanwhile: `session abandon-fanout` refused it, or another admission
     // wrote Company's answer. That receipt stands; writing this attempt's
-    // over it reopened an abandoned fan-out as pending.
+    // over it reopened an abandoned fan-out as pending. A commit is still
+    // recorded on it, because it is the only proof of what Company holds.
+    if state == "committed" {
+        confirm_abandoned_commit(journal, receipt_id, base_receipt, &attempt)?;
+    }
     if let Some(summary) = replay_terminal_receipt(journal, receipt_id, base_receipt)? {
         return Ok(summary);
     }
@@ -3308,6 +3312,48 @@ fn commit_company(
         journal.finish()?;
     }
     Ok(summary)
+}
+
+/// Record on an abandoned fan-out that Company committed its event after all,
+/// from the answer `attempt` holds. The fan-out stays refused and finished;
+/// only what is known of Company changes. Does nothing to any other receipt.
+fn confirm_abandoned_commit(
+    journal: &FanoutJournal,
+    receipt_id: &str,
+    base_receipt: &Value,
+    attempt: &Value,
+) -> Result<(), ContractError> {
+    if !journal.is_complete("receipt") {
+        return Ok(());
+    }
+    let Some(mut settled) = journal
+        .read("receipt")
+        .and_then(|marker| marker.get("attempt").cloned())
+        .filter(|settled| {
+            crate::json::get_str(settled, "error_code") == Some(FANOUT_ABANDONED)
+                && crate::json::get_str(settled, "company_outcome") != Some("committed")
+        })
+    else {
+        return Ok(());
+    };
+    settled["company_outcome"] = Value::String("committed".to_owned());
+    settled["company_receipt"] = attempt
+        .get("company_receipt")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let marker = journal.complete("receipt", json!({"attempt": settled}))?;
+    // `finalize_principal_receipt` keeps one row per receipt state, and this
+    // one is already refused there, so the confirmation is its own row.
+    let mut receipt = base_receipt.clone();
+    merge_receipt(&mut receipt, &receipt_from_marker(&marker, receipt_id));
+    receipt["abandoned"] = Value::Bool(true);
+    crate::store::append_record_durable(
+        crate::StoreKind::Personal,
+        &repo()?,
+        "proposal-decisions.jsonl",
+        &receipt,
+    )?;
+    Ok(())
 }
 
 /// Finish a Company saga whose receipt marker is already terminal (committed
@@ -3995,10 +4041,14 @@ const FANOUT_ABANDONED: &str = "FANOUT_ABANDONED";
 
 /// Settle this repository's unfinished fan-outs to one Company destination as
 /// refused, so `recover_fanout_journal` stops retrying them on every
-/// admission. This is for an event Company will never commit -- one parked in
-/// its steward queue that no steward is going to admit -- and is the admitting
-/// principal's call, not Company's: the queued event stays where it is, and a
-/// later steward admission does not reopen the fan-out.
+/// admission. This is for an event the principal does not expect Company to
+/// commit -- one parked in its steward queue that no steward is going to
+/// admit -- and is the admitting principal's call, not Company's: the queued
+/// event stays where it is, and a later steward admission does not reopen the
+/// fan-out. The refusal says nothing about Company, which may have committed
+/// an earlier attempt or be answering one now, so the receipt records
+/// `company_outcome` as `unknown`; `confirm_abandoned_commit` changes that
+/// when a commit is seen.
 ///
 /// Without `apply` it only reports what it would settle. `candidates` narrows
 /// it to those ids, and the report lists any that matched no unfinished
@@ -4127,7 +4177,8 @@ pub fn abandon_fanouts(
         if apply {
             let attempt = json!({
                 "error_code": FANOUT_ABANDONED,
-                "error_message": "abandoned by the admitting principal; Company never committed it",
+                "error_message": "abandoned by the admitting principal; this does not show whether Company committed it",
+                "company_outcome": "unknown",
                 "retryable": false,
                 "abandoned_from": prior_state
             });

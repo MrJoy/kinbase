@@ -599,6 +599,7 @@ fn abandon_fanout_settles_only_the_named_company_destination() {
     let receipt = read(journal.join("cand_stuck/receipt.json"));
     assert_eq!(receipt["state"], "refused");
     assert_eq!(receipt["attempt"]["error_code"], "FANOUT_ABANDONED");
+    assert_eq!(receipt["attempt"]["company_outcome"], "unknown");
     assert_eq!(receipt["apology_ids"], json!(["apology_kept"]));
     // The other destination's fan-out is untouched.
     assert!(!journal.join("cand_other/done.json").exists());
@@ -614,6 +615,7 @@ fn abandon_fanout_settles_only_the_named_company_destination() {
     assert_eq!(settled[0]["digest"], "digest_cand_stuck");
     assert_eq!(settled[0]["state"], "refused");
     assert_eq!(settled[0]["error_code"], "FANOUT_ABANDONED");
+    assert_eq!(settled[0]["company_outcome"], "unknown");
     // Nothing was recovered: the ledger says it was abandoned.
     assert_eq!(settled[0]["abandoned"], true);
     assert!(settled[0].get("recovered").is_none(), "{:?}", settled[0]);
@@ -900,9 +902,11 @@ fn checkpoint_command(world: &Certified, session: &str) -> Command {
 }
 
 /// A Company `/facts` endpoint that reports each POST on `posted` and
-/// answers it pending steward review only once `release` says so. Any other
+/// answers it with `status` and `body` only once `release` says so. Any other
 /// route is a 404.
 fn held_company(
+    status: u16,
+    body: Value,
     posted: std::sync::mpsc::Sender<()>,
     release: std::sync::mpsc::Receiver<()>,
 ) -> u16 {
@@ -919,11 +923,7 @@ fn held_company(
             if request.method == "POST" && request.route == "/facts" {
                 let _ = posted.send(());
                 let _ = release.recv();
-                let _ = kinbase::http::respond(
-                    &mut stream,
-                    202,
-                    &json!({"status": "pending-steward-review"}),
-                );
+                let _ = kinbase::http::respond(&mut stream, status, &body);
             } else {
                 let _ = kinbase::http::respond(&mut stream, 404, &json!({}));
             }
@@ -932,8 +932,10 @@ fn held_company(
     port
 }
 
-#[test]
-fn a_company_answer_that_lands_after_abandon_leaves_the_fanout_refused() {
+/// Abandon a fan-out while its POST to Company is in flight, then let Company
+/// answer with `status` and `body`. Checks that the fan-out stays abandoned,
+/// and returns its receipt marker and its rows in the decision ledger.
+fn abandon_mid_post(status: u16, body: Value) -> (Value, Vec<Value>) {
     let world = certified();
     let destination = "company:root";
     let canonical = kinbase::json::canonical_text(
@@ -968,7 +970,7 @@ fn a_company_answer_that_lands_after_abandon_leaves_the_fanout_refused() {
     // The next checkpoint reaches a Company that holds its answer.
     let (posted_tx, posted) = std::sync::mpsc::channel();
     let (release, release_rx) = std::sync::mpsc::channel();
-    let port = held_company(posted_tx, release_rx);
+    let port = held_company(status, body, posted_tx, release_rx);
     let config = world.config_home.join("kinbase/config.toml");
     let text = fs::read_to_string(&config).expect("read config");
     private_write(
@@ -995,6 +997,10 @@ fn a_company_answer_that_lands_after_abandon_leaves_the_fanout_refused() {
         report["fanouts"][0]["candidate_id"], "cand_live",
         "{report}"
     );
+    assert_eq!(
+        read_marker(journal.join("receipt.json"))["attempt"]["company_outcome"],
+        "unknown"
+    );
 
     // Company's answer lands after the saga was settled.
     release.send(()).expect("release the Company answer");
@@ -1011,10 +1017,41 @@ fn a_company_answer_that_lands_after_abandon_leaves_the_fanout_refused() {
         read_marker(journal.join("done.json"))["journal_state"],
         "done"
     );
-    let last = decisions(&world)
+    let rows: Vec<Value> = decisions(&world)
         .into_iter()
-        .rev()
-        .find(|row| row["candidate_id"] == "cand_live")
-        .expect("a decision for cand_live");
+        .filter(|row| row["candidate_id"] == "cand_live")
+        .collect();
+    let last = rows.last().expect("a decision for cand_live");
     assert_eq!(last["state"], "refused", "{last}");
+    assert_eq!(last["abandoned"], true, "{last}");
+    (receipt, rows)
+}
+
+#[test]
+fn a_company_answer_that_lands_after_abandon_leaves_the_fanout_refused() {
+    let (receipt, rows) = abandon_mid_post(202, json!({"status": "pending-steward-review"}));
+    // Company has not decided, so nothing more is known of it.
+    assert_eq!(
+        receipt["attempt"]["company_outcome"], "unknown",
+        "{receipt}"
+    );
+    assert_eq!(rows.last().expect("row")["company_outcome"], "unknown");
+}
+
+#[test]
+fn a_company_commit_that_lands_after_abandon_is_recorded_on_the_refused_receipt() {
+    let answer = json!({"status": "committed", "receipt_id": "company_receipt_1"});
+    let (receipt, rows) = abandon_mid_post(201, answer.clone());
+    // The fan-out is settled here, but Company holds the event.
+    assert_eq!(
+        receipt["attempt"]["company_outcome"], "committed",
+        "{receipt}"
+    );
+    assert_eq!(receipt["attempt"]["company_receipt"], answer);
+    let outcomes: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row["abandoned"] == true)
+        .map(|row| &row["company_outcome"])
+        .collect();
+    assert_eq!(outcomes, ["unknown", "committed"], "{rows:?}");
 }

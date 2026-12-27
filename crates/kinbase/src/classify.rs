@@ -41,9 +41,18 @@ const HARNESS_FRAMES: &[(&str, &str)] = &[
         "This is an automated background-task event",
     ),
     ("[Subagent hand-back]", "The text below is"),
-    ("Another Claude session sent a message:", "<agent-message from=\""),
-    ("Another Claude session sent a message:", "<teammate-message teammate_id=\""),
-    ("Another Claude session sent a message:", "<cross-session-message from=\""),
+    (
+        "Another Claude session sent a message:",
+        "<agent-message from=\"",
+    ),
+    (
+        "Another Claude session sent a message:",
+        "<teammate-message teammate_id=\"",
+    ),
+    (
+        "Another Claude session sent a message:",
+        "<cross-session-message from=\"",
+    ),
     (
         "Another Claude session sent a message while you were working:",
         "<agent-message from=\"",
@@ -67,9 +76,18 @@ const HARNESS_FRAMES: &[(&str, &str)] = &[
         "Factory retained inbox events. Handle each once;",
         "this receipt is delivery, not task acceptance.",
     ),
-    ("FACTORY_REVIEW verdict=REPAIR", "The Validator reviewed your"),
-    ("FACTORY_REVIEW verdict=REDIRECT", "The Validator reviewed your"),
-    ("FACTORY_REVIEW verdict=ON_TRACK", "The Validator reviewed your"),
+    (
+        "FACTORY_REVIEW verdict=REPAIR",
+        "The Validator reviewed your",
+    ),
+    (
+        "FACTORY_REVIEW verdict=REDIRECT",
+        "The Validator reviewed your",
+    ),
+    (
+        "FACTORY_REVIEW verdict=ON_TRACK",
+        "The Validator reviewed your",
+    ),
     ("FACTORY TMUX LANE PROTOCOL", "(role="),
 ];
 
@@ -85,6 +103,16 @@ const INTERRUPTIONS: &[&str] = &[
 
 /// The delivery marker the Factory appends: this, 16 hex digits and a `]`.
 const FACTORY_MARKER: &str = "[factory-message:";
+
+/// How each kind of Factory message opens, as `HARNESS_FRAMES`. A message that
+/// opens `FACTORY_<KIND> key=value` is known by that shape instead.
+const FACTORY_OPENINGS: &[(&str, &str)] = &[
+    ("Factory retained inbox events.", "Handle each once;"),
+    ("FACTORY TMUX LANE PROTOCOL", "(role="),
+    ("Act as Factory orchestrator.", "Read "),
+    ("Act as Factory validator.", "Read "),
+    ("This message is the file", "/"),
+];
 
 const REMINDER_OPEN: &str = "<system-reminder>";
 const REMINDER_CLOSE: &str = "</system-reminder>";
@@ -110,7 +138,7 @@ pub fn is_harness_turn(text: &str) -> bool {
     if rest.is_empty() {
         return reminders;
     }
-    if is_factory_message(rest) {
+    if is_factory_message(rest, rest) {
         return true;
     }
     let rest = whole_paste(rest).unwrap_or(rest).trim_end();
@@ -125,10 +153,51 @@ pub fn is_harness_turn(text: &str) -> bool {
         })
 }
 
-/// Whether Chiron's Factory typed this turn into the terminal: it ends with the
-/// delivery marker. The host can't tell that from the person's typing and
-/// stamps the turn's `origin` `human`, so this holds whatever `origin` says.
-pub fn is_factory_message(text: &str) -> bool {
+/// Whether Chiron's Factory typed this turn into the terminal: it opens as a
+/// Factory message does and ends with the delivery marker. Either alone is
+/// something a person can write, a marker being what they would quote to ask
+/// about a delivery. The host can't tell the Factory's typing from the person's
+/// and stamps the turn's `origin` `human`, so this holds whatever `origin`
+/// says. `opening` and `closing` are the turn's text, or its first and last
+/// parts when it is long.
+pub fn is_factory_message(opening: &str, closing: &str) -> bool {
+    has_factory_opening(opening) && has_factory_marker(closing)
+}
+
+fn has_factory_opening(text: &str) -> bool {
+    let mut rest = text.trim_start();
+    while let Some((_, after)) = rest
+        .strip_prefix(REMINDER_OPEN)
+        .and_then(|after| after.split_once(REMINDER_CLOSE))
+    {
+        rest = after.trim_start();
+    }
+    // The host can close the paste before the message ends, so only its
+    // opening tag is set aside here.
+    if let Some((_, inside)) = rest
+        .strip_prefix("<pasted_content")
+        .and_then(|after| after.split_once('>'))
+    {
+        rest = inside.trim_start();
+    }
+    let opens = |(opening, next): &(&str, &str)| {
+        rest.strip_prefix(opening)
+            .is_some_and(|after| after.trim_start().starts_with(next))
+    };
+    let mut words = rest.split_whitespace();
+    FACTORY_OPENINGS.iter().any(opens)
+        || (words.next().is_some_and(|kind| {
+            kind.strip_prefix("FACTORY_").is_some_and(|kind| {
+                !kind.is_empty() && kind.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+            })
+        }) && words.next().is_some_and(|field| {
+            field
+                .split_once('=')
+                .is_some_and(|(key, _)| !key.is_empty())
+        }))
+}
+
+fn has_factory_marker(text: &str) -> bool {
     text.trim_end()
         .rsplit_once(FACTORY_MARKER)
         .and_then(|(_, tail)| tail.strip_suffix(']'))
@@ -311,6 +380,9 @@ mod harness_turn_tests {
             "<pasted_content id=\"481d\">\nFactory retained inbox events. Handle each once;\n</pasted_content id=\"481d\"> [factory-message:c8e9ec95cd4147bf]",
             "FACTORY_REVIEW verdict=REPAIR\nThe Validator reviewed your work. [factory-message:be4d7832823c028a]",
             "Act as Factory orchestrator. Read the brief. [factory-message:721ac87e1f196ef1]\n",
+            "FACTORY_ANSWER question_id=Q-0235-d79aab2de713 authority=task-specification\nUse the plan. [factory-message:721ac87e1f196ef1]",
+            "This message is the file /tmp/m.txt (300000 bytes). Read the whole file. [factory-message:721ac87e1f196ef1]",
+            "<system-reminder>a</system-reminder>\n<pasted_content id=\"4\">\nFACTORY_REVIEW verdict=REPAIR\nFix the r</pasted_content id=\"4\">etry. [factory-message:be4d7832823c028a]",
             "<pasted_content id=\"2\"> FACTORY TMUX LANE PROTOCOL (role=tester, slot=tester)",
         ] {
             assert!(is_harness_turn(text), "{text}");
@@ -343,6 +415,11 @@ mod harness_turn_tests {
             "<pasted_contents>\n<task-notification>",
             "What wrote [factory-message:c8e9ec95cd4147bf] into my terminal?",
             "It ends with [factory-message:nothexnothexnoth]",
+            // A real marker quoted at the end of the person's own words.
+            "Please diagnose the duplicate delivery on run 17 [factory-message:c8e9ec95cd4147bf]",
+            "FACTORY_REVIEW came twice, once as [factory-message:be4d7832823c028a]",
+            "Act as Factory support and trace [factory-message:721ac87e1f196ef1]",
+            "<pasted_content id=\"1\">\nTwo deliveries.\n</pasted_content id=\"1\"> Why? [factory-message:c8e9ec95cd4147bf]",
             "Act as Factory orchestrator and read the brief.",
             "<system-reminder>\nToday is Friday.\n</system-reminder> Keep the retries bounded.",
             "<command-name>/review</command-name>\n<command-args>the retry change</command-args>",

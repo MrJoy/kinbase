@@ -69,7 +69,8 @@ Notable changes to Kinbase. Dates are UTC.
   their frame, and counts what it skipped under `skipped_source_records`.
   A message that Chiron's Factory types into a seat's terminal (queued mail, a
   review, a lane brief) is treated the same way although its `origin` is
-  `human`; it is known by the `[factory-message:…]` marker it ends with.
+  `human`; it is known by how it opens together with the `[factory-message:…]`
+  marker it ends with, so a person who quotes a marker is still heard.
 
 - `hooks dispatch` no longer exits 4 (`CONFIG_INVARIANT`, "inherited
   descriptor(s) outside the frozen allowlist") when the host leaks an open

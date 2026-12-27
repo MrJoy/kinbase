@@ -65,25 +65,6 @@ Notable changes to Kinbase. Dates are UTC.
 
 ### Fixed
 
-- A user turn the host's harness wrote is no longer recorded as the person's
-  prompt. Claude Code delivers background-task notifications, subagent and
-  peer hand-backs (with or without their `<agent-message>` envelope),
-  coordinator messages, compaction summaries, interruption
-  markers, local command output and bare system reminders through
-  UserPromptSubmit and records them as `user` transcript lines. Each sentence
-  of a subagent's report became a Personal claim in the person's voice,
-  admitted at full confidence. The hook now skips a prompt that opens with one
-  of these frames once leading reminder blocks are set aside. A frame is its
-  opening and what the harness always writes next, so a sentence that only
-  begins like one ("The coordinator sent a message yesterday, but...") is kept. `ingest
-  claude_jsonl` skips a line marked `isMeta` or `isCompactSummary`, decides by
-  `origin` when the line has one (`human` is kept), judges older lines by
-  their frame, and counts what it skipped under `skipped_source_records`.
-  A message that Chiron's Factory types into a seat's terminal (queued mail, a
-  review, a lane brief) is treated the same way although its `origin` is
-  `human`; it is known by how it opens together with the `[factory-message:…]`
-  marker it ends with, so a person who quotes a marker is still heard.
-
 - A statement the destination already holds is not signed again. Admitting
   the same statement from another prompt used to add one event per prompt, and
   a Codebase store commits each one to the repository: one Personal store held
@@ -107,6 +88,24 @@ Notable changes to Kinbase. Dates are UTC.
 - Core keeps one current Personal fact per statement. Each atom added its own
   current row, so 12,708 current rows held 4,130 statements. A fact whose
   statement is already current is recorded as `duplicate`, which readers skip.
+- A user turn the host's harness wrote is no longer recorded as the person's
+  prompt. Claude Code delivers background-task notifications, subagent and
+  peer hand-backs (with or without their `<agent-message>` envelope),
+  coordinator messages, compaction summaries, interruption
+  markers, local command output and bare system reminders through
+  UserPromptSubmit and records them as `user` transcript lines. Each sentence
+  of a subagent's report became a Personal claim in the person's voice,
+  admitted at full confidence. The hook now skips a prompt that opens with one
+  of these frames once leading reminder blocks are set aside. A frame is its
+  opening and what the harness always writes next, so a sentence that only
+  begins like one ("The coordinator sent a message yesterday, but...") is kept. `ingest
+  claude_jsonl` skips a line marked `isMeta` or `isCompactSummary`, decides by
+  `origin` when the line has one (`human` is kept), judges older lines by
+  their frame, and counts what it skipped under `skipped_source_records`.
+  A message that Chiron's Factory types into a seat's terminal (queued mail, a
+  review, a lane brief) is treated the same way although its `origin` is
+  `human`; it is known by how it opens together with the `[factory-message:…]`
+  marker it ends with, so a person who quotes a marker is still heard.
 - `hooks dispatch` no longer exits 4 (`CONFIG_INVARIANT`, "inherited
   descriptor(s) outside the frozen allowlist") when the host leaks an open
   descriptor into the hook. Startup attestation closes such descriptors for a

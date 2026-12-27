@@ -77,7 +77,7 @@ impl Selection {
             Some("session")
         } else if self.harness_turns
             && (crate::classify::is_harness_turn(opening)
-                || crate::classify::is_factory_message(closing))
+                || crate::classify::is_factory_message(opening, closing))
         {
             Some("harness-turn")
         } else {
@@ -840,12 +840,17 @@ mod tests {
         let long = "The gate passed. ".repeat(OPENING_BYTES / 8);
         write(
             "observations.jsonl",
-            &[observation("mail"), observation("typed")],
+            &[
+                observation("mail"),
+                observation("typed"),
+                observation("quoted"),
+            ],
         );
         // The host closed the paste early, so the opening shows words after it
         // and only the marker, past the opening, tells who wrote them.
-        let opening =
-            format!("<pasted_content id=\"1\">\nRead the b</pasted_content id=\"1\">rief. {long}");
+        let opening = format!(
+            "<pasted_content id=\"1\">\nFACTORY_REVIEW verdict=REPAIR\nFix the r</pasted_content id=\"1\">etry. {long}"
+        );
         write(
             "atoms.jsonl",
             &[
@@ -853,6 +858,8 @@ mod tests {
                 atom("mail", 2, "Then report. [factory-message:c8e9ec95cd4147bf]"),
                 atom("typed", 1, &opening),
                 atom("typed", 2, "Then report."),
+                atom("quoted", 1, &long),
+                atom("quoted", 2, "Why? [factory-message:c8e9ec95cd4147bf]"),
             ],
         );
         let selection = Selection {

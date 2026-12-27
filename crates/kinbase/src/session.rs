@@ -5042,11 +5042,14 @@ fn assertion_of(document: Value) -> Value {
 }
 
 /// The event this repository already holds for the assertion `fresh` makes,
-/// as its stored text and value. The newest matching event is held unless
-/// another event names it (it was superseded or answered) or an event of the
-/// same fact with another disposition postdates it (the fact was withdrawn
-/// or closed since). A non-current event that predates the held one, or
-/// closes an older assertion, does not stop a later one from being held.
+/// as its stored text and value. Only the newest matching event can be held,
+/// and not when another event names it (it was superseded or answered) or an
+/// event of the same fact with another disposition postdates it (the fact was
+/// withdrawn or closed since). An older match is never held in its place: the
+/// fact has moved past that statement, and holding the copy no event names
+/// would leave the new assertion unsigned. A non-current event that predates
+/// the held one, or closes an older assertion, does not stop a later one from
+/// being held.
 fn held_in_repository(
     repository: &crate::codebase::Repository,
     fresh: &Value,
@@ -5083,31 +5086,30 @@ fn held_in_repository(
         }
         matching.push((file, event));
     }
-    matching.sort_by(|(_, left), (_, right)| {
-        (right.asserted_at.as_str(), right.event_id.as_str())
-            .cmp(&(left.asserted_at.as_str(), left.event_id.as_str()))
+    let newest = matching.into_iter().max_by(|(_, left), (_, right)| {
+        (left.asserted_at.as_str(), left.event_id.as_str())
+            .cmp(&(right.asserted_at.as_str(), right.event_id.as_str()))
     });
-    for (file, event) in matching {
-        if closed_at
-            .as_deref()
-            .is_some_and(|closed| closed >= event.asserted_at.as_str())
-        {
-            // Everything older than this one is closed too.
-            return Ok(None);
-        }
-        let id_marker = value_marker(&event.event_id);
-        if files.iter().any(|other| {
-            other.relative != file.relative
-                && crate::store::bytes_contain(&other.bytes, id_marker.as_bytes())
-        }) {
-            continue;
-        }
-        let Ok(text) = String::from_utf8(file.bytes.clone()) else {
-            return Ok(None);
-        };
-        return Ok(Some((text, event.document())));
+    let Some((file, event)) = newest else {
+        return Ok(None);
+    };
+    if closed_at
+        .as_deref()
+        .is_some_and(|closed| closed >= event.asserted_at.as_str())
+    {
+        return Ok(None);
     }
-    Ok(None)
+    let id_marker = value_marker(&event.event_id);
+    if files.iter().any(|other| {
+        other.relative != file.relative
+            && crate::store::bytes_contain(&other.bytes, id_marker.as_bytes())
+    }) {
+        return Ok(None);
+    }
+    let Ok(text) = String::from_utf8(file.bytes.clone()) else {
+        return Ok(None);
+    };
+    Ok(Some((text, event.document())))
 }
 
 /// Route unresolved evidence to one durable question per scope and decision.
@@ -5551,6 +5553,45 @@ mod held_fact_tests {
                 .expect("lookup")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn an_older_copy_of_a_superseded_event_is_not_held_in_its_place() {
+        let (_temp, repository) = repository();
+        let key = crate::crypto::PrivateKey::generate();
+        // Two events of one assertion, as a store built before holding has.
+        store(
+            &repository,
+            &event(&key, STATEMENT, "2026-12-01T00:00:00.000Z"),
+        );
+        let newest = event(&key, STATEMENT, "2026-12-01T01:00:00.000Z");
+        store(&repository, &newest);
+        // Only the newest is named by the event that replaced the statement.
+        let replacement = resigned(
+            &key,
+            &event(
+                &key,
+                "The retry scheduler caps backoff at 60 seconds.",
+                "2026-12-01T02:00:00.000Z",
+            ),
+            |document| {
+                document.insert("supersedes".to_owned(), json!([newest["event_id"]]));
+            },
+        );
+        store(&repository, &replacement);
+        let fresh = event(&key, STATEMENT, "2026-12-02T00:00:00.000Z");
+        assert!(
+            held_in_repository(&repository, &fresh)
+                .expect("lookup")
+                .is_none()
+        );
+        // Asserting it again signs a new event, which later repeats hold.
+        store(&repository, &fresh);
+        let repeat = event(&key, STATEMENT, "2026-12-03T00:00:00.000Z");
+        let (_, held) = held_in_repository(&repository, &repeat)
+            .expect("lookup")
+            .expect("held");
+        assert_eq!(held["event_id"], fresh["event_id"]);
     }
 
     fn closed(key: &crate::crypto::PrivateKey, base: &Value, at: &str, disposition: &str) -> Value {

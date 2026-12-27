@@ -62,12 +62,23 @@ impl Selection {
     }
 
     /// The selector that chose an observation, for its retraction record.
-    fn chose(&self, message: &str, session: &str, opening: &str) -> Option<&'static str> {
+    /// `closing` is the prompt's last sentence, where a Factory message carries
+    /// its marker, however far past the opening that is.
+    fn chose(
+        &self,
+        message: &str,
+        session: &str,
+        opening: &str,
+        closing: &str,
+    ) -> Option<&'static str> {
         if self.messages.iter().any(|id| id == message) {
             Some("message")
         } else if self.sessions.iter().any(|id| id == session) {
             Some("session")
-        } else if self.harness_turns && crate::classify::is_harness_turn(opening) {
+        } else if self.harness_turns
+            && (crate::classify::is_harness_turn(opening)
+                || crate::classify::is_factory_message(opening, closing))
+        {
             Some("harness-turn")
         } else {
             None
@@ -184,36 +195,37 @@ fn plan(
             (message.to_owned(), session.to_owned()),
         );
     })?;
-    // observation id -> (opening text, atom ids), in ledger order. The
+    // observation id -> (opening text, last statement, atom ids), in ledger order. The
     // opening is the observation's first sentences, rejoined: enough to see a
     // frame, and to see past a reminder block to the words after it.
-    let mut atoms: HashMap<String, (String, Vec<String>)> = HashMap::new();
+    let mut atoms: HashMap<String, (String, String, Vec<String>)> = HashMap::new();
     for_each_record(&root.join("atoms.jsonl"), |record| {
         let (Some(observation), Some(atom)) =
             (str_of(record, "observation_id"), str_of(record, "atom_id"))
         else {
             return;
         };
-        let entry = atoms.entry(observation.to_owned()).or_default();
-        if entry.0.len() < OPENING_BYTES {
-            if !entry.0.is_empty() {
-                entry.0.push('\n');
+        let statement = str_of(record, "statement").unwrap_or_default();
+        let (opening, closing, atom_ids) = atoms.entry(observation.to_owned()).or_default();
+        if opening.len() < OPENING_BYTES {
+            if !opening.is_empty() {
+                opening.push('\n');
             }
-            entry
-                .0
-                .push_str(str_of(record, "statement").unwrap_or_default());
+            opening.push_str(statement);
         }
-        entry.1.push(atom.to_owned());
+        closing.clear();
+        closing.push_str(statement);
+        atom_ids.push(atom.to_owned());
     })?;
     // Keyed by observation: two observations can share a (session, message)
     // pair, as ingest sources, which have no session, often do.
     let mut selected: BTreeMap<String, Retracted> = BTreeMap::new();
     for (observation, (message, session)) in &observations {
-        let (opening, atom_ids) = atoms
+        let (opening, closing, atom_ids) = atoms
             .get(observation)
-            .map(|(opening, ids)| (opening.as_str(), ids.clone()))
+            .map(|(opening, closing, ids)| (opening.as_str(), closing.as_str(), ids.clone()))
             .unwrap_or_default();
-        let Some(selector) = selection.chose(message, session, opening) else {
+        let Some(selector) = selection.chose(message, session, opening, closing) else {
             continue;
         };
         selected.insert(
@@ -819,6 +831,52 @@ mod tests {
     }
 
     #[test]
+    fn a_factory_message_longer_than_the_opening_is_selected_by_its_marker() {
+        let root = tempfile::tempdir().expect("personal");
+        let observation = |id: &str| json!({"observation_id": id, "native_id": id, "source_identity": "session:s"});
+        let atom = |id: &str, n: usize, text: &str| json!({"observation_id": id, "atom_id": format!("{id}_{n}"), "statement": text});
+        let write = |name: &str, records: &[Value]| {
+            let text: String = records.iter().map(|record| format!("{record}\n")).collect();
+            fs::write(root.path().join(name), text).expect(name);
+        };
+        let long = "The gate passed. ".repeat(OPENING_BYTES / 8);
+        write(
+            "observations.jsonl",
+            &[
+                observation("mail"),
+                observation("typed"),
+                observation("quoted"),
+            ],
+        );
+        // The host closed the paste early, so the opening shows words after it
+        // and only the marker, past the opening, tells who wrote them.
+        let opening = format!(
+            "<pasted_content id=\"1\">\nFACTORY_REVIEW verdict=REPAIR\nFix the r</pasted_content id=\"1\">etry. {long}"
+        );
+        write(
+            "atoms.jsonl",
+            &[
+                atom("mail", 1, &opening),
+                atom("mail", 2, "Then report. [factory-message:c8e9ec95cd4147bf]"),
+                atom("typed", 1, &opening),
+                atom("typed", 2, "Then report."),
+                atom("quoted", 1, &long),
+                atom("quoted", 2, "Why? [factory-message:c8e9ec95cd4147bf]"),
+            ],
+        );
+        let selection = Selection {
+            harness_turns: true,
+            ..Selection::default()
+        };
+        let (plan, _) = plan(root.path(), &selection).expect("plan");
+        let selected: Vec<&str> = plan
+            .iter()
+            .map(|item| item.observation_id.as_str())
+            .collect();
+        assert_eq!(selected, ["mail"]);
+    }
+
+    #[test]
     fn an_event_a_surviving_receipt_names_is_kept() {
         let root = tempfile::tempdir().expect("personal");
         let write = |name: &str, records: &[Value]| {
@@ -835,7 +893,7 @@ mod tests {
         write(
             "atoms.jsonl",
             &[
-                json!({"observation_id": "obs_a", "atom_id": "atom_a", "statement": "<task-notification> <status>completed</status>"}),
+                json!({"observation_id": "obs_a", "atom_id": "atom_a", "statement": "<task-notification> <task-id>a1</task-id> <status>completed</status>"}),
                 json!({"observation_id": "obs_b", "atom_id": "atom_b", "statement": "The retry test then failed."}),
             ],
         );
@@ -879,17 +937,21 @@ mod tests {
             ..Selection::default()
         };
         assert_eq!(
-            selection.chose("m", "s", "<task-notification> <task-id>a1</task-id>"),
+            selection.chose("m", "s", "<task-notification> <task-id>a1</task-id>", ""),
             Some("harness-turn")
         );
         assert_eq!(
             selection.chose(
                 "m",
                 "s",
-                "<system-reminder> Today is Tuesday.\n</system-reminder> Keep the retries bounded."
+                "<system-reminder> Today is Tuesday.\n</system-reminder> Keep the retries bounded.",
+                ""
             ),
             None
         );
-        assert_eq!(selection.chose("m", "s", "Keep the retries bounded."), None);
+        assert_eq!(
+            selection.chose("m", "s", "Keep the retries bounded.", ""),
+            None
+        );
     }
 }

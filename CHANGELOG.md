@@ -19,18 +19,19 @@ Notable changes to Kinbase. Dates are UTC.
   remaining duplicate of it current.
 - `kinbase retract` withdraws what selected source prompts became, in every
   store this machine wrote it to. `--harness-turns` selects prompts whose text
-  opens with a harness frame, which is what earlier versions recorded as the
-  person's words; `--message` and `--session` select by id. With `--apply` it
-  appends a record per prompt to the Personal store's `retractions.jsonl`, marks
-  the derived Personal facts `retracted`, deletes the admitted events from the
-  Personal store and from the Codebase store of each `--repo`, and removes the
-  prompt's records from the Personal ledgers. The ledgers are rewritten the way
-  a dream compacts them, under the dream lease, and each replaced ledger is kept
-  as a dated backup for a week. Each `--repo` is also cleaned of the events
-  earlier retractions recorded, so other clones and worktrees can be visited
-  later. Without `--apply` it only reports. A deleted Codebase event's local
-  receipt is removed with it, the retraction record lists the atom ids, and the
-  plan lists Company events it leaves in the remote under
+  opens with a harness frame, or as a Factory message with its marker at the
+  end, which is what earlier versions recorded as the person's words;
+  `--message` and `--session` select by id. With `--apply` it appends a record
+  per prompt to the Personal store's `retractions.jsonl`, marks the derived
+  Personal facts `retracted`, deletes the admitted events from the Personal
+  store and from the Codebase store of each `--repo`, and removes the prompt's
+  records from the Personal ledgers. The ledgers are rewritten the way a dream
+  compacts them, under the dream lease, and each replaced ledger is kept as a
+  dated backup for a week. Each `--repo` is also cleaned of the events earlier
+  retractions recorded, so other clones and worktrees can be visited later.
+  Without `--apply` it only reports. A deleted Codebase event's local receipt
+  is removed with it, the retraction record lists the atom ids, and the plan
+  lists Company events it leaves in the remote under
   `company_events_not_deleted`. Each `--repo` report names the published
   manifests that still list a deleted event under
   `manifests_listing_retracted_events`. fsck classifies the store INCOMPLETE
@@ -72,10 +73,16 @@ Notable changes to Kinbase. Dates are UTC.
   UserPromptSubmit and records them as `user` transcript lines. Each sentence
   of a subagent's report became a Personal claim in the person's voice,
   admitted at full confidence. The hook now skips a prompt that opens with one
-  of these frames once leading reminder blocks are set aside. `ingest
+  of these frames once leading reminder blocks are set aside. A frame is its
+  opening and what the harness always writes next, so a sentence that only
+  begins like one ("The coordinator sent a message yesterday, but...") is kept. `ingest
   claude_jsonl` skips a line marked `isMeta` or `isCompactSummary`, decides by
   `origin` when the line has one (`human` is kept), judges older lines by
   their frame, and counts what it skipped under `skipped_source_records`.
+  A message that Chiron's Factory types into a seat's terminal (queued mail, a
+  review, a lane brief) is treated the same way although its `origin` is
+  `human`; it is known by how it opens together with the `[factory-message:…]`
+  marker it ends with, so a person who quotes a marker is still heard.
 
 - A statement the destination already holds is not signed again. Admitting
   the same statement from another prompt used to add one event per prompt, and

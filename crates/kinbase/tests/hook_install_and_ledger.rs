@@ -36,6 +36,7 @@ fn plan(home: &Path, bin: &Path, host: &str, cwd: &Path) -> Value {
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_STATE_HOME", home.join(".state"))
         .env("PATH", path)
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .env_remove("KINBASE_COMPANY_URL")
         .output_alone()
         .expect("run hooks plan");
@@ -351,6 +352,7 @@ fn status_survives_a_poisoned_query_log_and_signals_the_skip() {
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &config_home)
         .env("XDG_STATE_HOME", home.join(".state"))
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .env_remove("KINBASE_COMPANY_URL")
         .output_alone()
         .expect("run status");
@@ -452,6 +454,7 @@ fn dispatch_host(
         .env("HOME", &world.home)
         .env("XDG_CONFIG_HOME", &world.config_home)
         .env("XDG_STATE_HOME", world.home.join(".state"))
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .env_remove("KINBASE_COMPANY_URL")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -908,6 +911,7 @@ fn plan_refuses_a_host_outside_the_configured_range() {
                     std::env::var("PATH").unwrap_or_default()
                 ),
             )
+            .env_remove("CLAUDE_CODE_ENTRYPOINT")
             .env_remove("KINBASE_COMPANY_URL")
             .output_alone()
             .expect("run hooks plan")
@@ -1025,6 +1029,7 @@ fn session_end_does_not_read_the_checkpoint_ledger() {
         .env("HOME", &world.home)
         .env("XDG_CONFIG_HOME", &world.config_home)
         .env("XDG_STATE_HOME", world.home.join(".state"))
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .env_remove("KINBASE_COMPANY_URL")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())

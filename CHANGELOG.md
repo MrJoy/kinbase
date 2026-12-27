@@ -36,8 +36,11 @@ Notable changes to Kinbase. Dates are UTC.
   questions. Questions were placed first and could take all 32 slots, so a
   repository with 32 or more of them delivered no fact at all. Questions,
   Codebase facts and Company facts each keep an equal share now, and a share
-  that isn't used goes to the others. Facts are offered rules first, then
-  decisions, then the rest, newest first, instead of in key-digest order.
+  that isn't used goes to the others. A fact brings the open Unknowns on its
+  key with it, or is withheld when they don't fit. Facts are offered
+  constraints first, then decisions, then rationale, then the rest, newest
+  first, instead of in fact id order. A `question` atom is offered as an
+  Unknown with its text, as in a projection, and no longer as a fact.
 - `hooks dispatch` no longer exits 4 (`CONFIG_INVARIANT`, "inherited
   descriptor(s) outside the frozen allowlist") when the host leaks an open
   descriptor into the hook. Startup attestation closes such descriptors for a

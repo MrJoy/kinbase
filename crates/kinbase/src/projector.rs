@@ -408,28 +408,7 @@ pub fn project_with(
             );
         }
     }
-    // A closure record is authoritative across stores: the original Unknown
-    // remains in append-only history, but no later projection may treat it as
-    // still blocking after the signed answer.
-    let closed_unknown_ids: BTreeSet<String> =
-        [crate::StoreKind::Company, crate::StoreKind::Codebase]
-            .into_iter()
-            .filter_map(|store| crate::store::read_records(store, repo, "unknowns.jsonl").ok())
-            .flatten()
-            .filter(|record| {
-                matches!(
-                    record.get("status").and_then(Value::as_str),
-                    Some("closed") | Some("superseded")
-                )
-            })
-            .filter_map(|record| {
-                record
-                    .get("fact_id")
-                    .or_else(|| record.get("unknown_id"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .collect();
+    let closed_unknown_ids = closed_unknown_ids(repo);
     view_unknowns.retain(|unknown| !closed_unknown_ids.contains(&unknown.unknown_id));
     facts.sort_by(|left, right| left.fact_id.cmp(&right.fact_id));
 
@@ -985,7 +964,31 @@ pub fn project_with(
     Ok(Projection { result, selected })
 }
 
-fn question_unknown_id(fact: &CurrentFact) -> String {
+/// The Unknowns a signed answer closed. A closure record is authoritative
+/// across stores: the original Unknown remains in append-only history, but no
+/// later reader may treat it as still blocking after the signed answer.
+pub(crate) fn closed_unknown_ids(repo: &Path) -> BTreeSet<String> {
+    [crate::StoreKind::Company, crate::StoreKind::Codebase]
+        .into_iter()
+        .filter_map(|store| crate::store::read_records(store, repo, "unknowns.jsonl").ok())
+        .flatten()
+        .filter(|record| {
+            matches!(
+                record.get("status").and_then(Value::as_str),
+                Some("closed") | Some("superseded")
+            )
+        })
+        .filter_map(|record| {
+            record
+                .get("fact_id")
+                .or_else(|| record.get("unknown_id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+pub(crate) fn question_unknown_id(fact: &CurrentFact) -> String {
     format!("unknown_{}", &fact.fact_id[5.min(fact.fact_id.len())..])
 }
 

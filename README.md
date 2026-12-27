@@ -257,6 +257,45 @@ The length-prefixed evidence envelope described in
 [architecture §9](spec/architecture.md#9-host-lifecycle-and-permission-contract)
 is available in the explicit `--json` checkpoint receipt.
 
+## Released binary quickstart
+
+For a supported platform, a source build is not required. The
+[v0.1.2 release](https://github.com/wandercom/kinbase/releases/tag/v0.1.2)
+publishes a tar archive and a matching SHA-256 checksum for macOS ARM64
+(Apple silicon) and Linux x86-64. Other architectures can use the source
+build below; do not substitute a binary built for a different architecture.
+
+Download the matching archive and its `.sha256` file from that release into
+an empty scratch directory. For macOS ARM64, verify the checksum before
+extracting and inspect the binary without installing it globally:
+
+```sh
+shasum -a 256 -c kinbase-aarch64-apple-darwin.tar.gz.sha256 &&
+  tar -xzf kinbase-aarch64-apple-darwin.tar.gz &&
+  ./kinbase --version &&
+  ./kinbase --help
+```
+
+The v0.1.2 Linux x86-64 binary is dynamically linked and requires glibc 2.39
+(or newer), as recorded in the published ELF version requirements. Systems
+with older glibc should use the source build below if their local build
+prerequisites are met. The corresponding filenames and checksum command are:
+
+```sh
+sha256sum -c kinbase-x86_64-unknown-linux-gnu.tar.gz.sha256 &&
+  tar -xzf kinbase-x86_64-unknown-linux-gnu.tar.gz &&
+  ./kinbase --version &&
+  ./kinbase --help
+```
+
+Stop if checksum verification fails. The v0.1.2 binary should report
+`kinbase 0.1.2`. These two inspection commands only display version and help;
+they do not configure a store, ingest data or establish access. The Apple
+silicon artifact and these inspection commands have been verified directly
+against the published release; the Linux requirement was inspected statically,
+not by running the Linux binary. Use the existing source build instructions
+for a development checkout.
+
 ## Building and running
 
 With Nix flakes enabled:

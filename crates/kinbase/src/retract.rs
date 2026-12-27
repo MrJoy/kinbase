@@ -21,14 +21,15 @@
 //!   them, keeping each replaced ledger as a dated backup for a week.
 //!
 //! Without `--apply` it changes nothing and reports what it would do. The
-//! Codebase deletions are working-tree changes the person commits. A manifest
-//! already published stays in `.kin/manifests` and still lists the deleted
-//! events; fsck compares every manifest there, so it classifies the store
-//! INCOMPLETE against each, and publishing a newer manifest does not change
-//! that. Once the deletion is committed, `repo publish-manifest` is refused
-//! with `MANIFEST_HEAD_REGRESSION` unless a maintainer-signed rollback
-//! exception explains it. The report names the affected manifests under
-//! `manifests_listing_retracted_events`; retract does not fix them. Events admitted to a
+//! Codebase deletions are working-tree changes the person commits.
+//!
+//! An event a published manifest lists is not deleted. The manifest is signed
+//! and stays in `.kin/manifests`, and fsck compares every manifest there, so
+//! the store would be INCOMPLETE against it for good. An apply that would
+//! delete one is refused with `MANIFEST_HEAD_REGRESSION` before anything
+//! changes, in any store; a dry run marks the repository `apply_refused` and
+//! names the manifests under `manifests_listing_retracted_events`. Withdrawing
+//! such a fact takes a signed supersession or rollback. Events admitted to a
 //! Company store are not deleted; the plan lists them under
 //! `company_events_not_deleted`.
 
@@ -126,12 +127,39 @@ pub fn retract(
         ));
     };
     let (plan, kept) = plan(&root, selection)?;
+    // A repository is cleaned of everything retracted so far, not only of
+    // this run's selection: a clone or worktree visited after the first
+    // retraction still holds events the ledgers no longer name.
+    let mut recorded = recorded_events(&root)?;
+    for ids in recorded.values_mut() {
+        ids.retain(|id| !kept.contains(id));
+    }
+    // Publishing a manifest takes the same locks, so none can come to list an
+    // event between this survey and the deletions below.
+    let (codebases, locks) = survey_codebases(repos, &plan, &recorded)?;
     let mut result = summarize(&plan, repos);
     result["applied"] = json!(apply);
-    if apply {
+    if !apply {
+        result["codebases"] = json!(
+            codebases
+                .iter()
+                .map(|codebase| codebase.report(None))
+                .collect::<Vec<_>>()
+        );
+    } else {
+        refuse_listed(&codebases)?;
         result["status"] = json!("applied");
         let now = crate::time::now_rfc3339_millis();
+        // The record goes first: a run that stops after it can be repeated,
+        // since the ledgers it reads are pruned last.
         result["retractions_recorded"] = json!(record(&root, &plan, reason, &now)?);
+        let mut reports = Vec::new();
+        for codebase in &codebases {
+            reports.push(codebase.report(Some(codebase.delete()?)));
+        }
+        result["codebases"] = json!(reports);
+        // Admissions wait on these; the Personal side below can take a while.
+        drop(locks);
         let fact_ids = plan
             .iter()
             .flat_map(|item| item.atom_ids.iter().map(|atom| format!("fact_{atom}")))
@@ -144,20 +172,6 @@ pub fn retract(
         let personal_events = event_ids(&plan, |destination| destination == "personal");
         result["personal_events_deleted"] =
             json!(delete_events(&root, &personal_events, true, None)?.0);
-    }
-    // A repository is cleaned of everything retracted so far, not only of
-    // this run's selection: a clone or worktree visited after the first
-    // retraction still holds events the ledgers no longer name.
-    let mut recorded = recorded_events(&root)?;
-    for ids in recorded.values_mut() {
-        ids.retain(|id| !kept.contains(id));
-    }
-    let mut codebases = Vec::new();
-    for repo in repos {
-        codebases.push(retract_codebase(repo, &plan, &recorded, apply)?);
-    }
-    result["codebases"] = json!(codebases);
-    if apply {
         result["ledgers"] = prune(&root, &plan)?;
     }
     if json {
@@ -500,58 +514,126 @@ fn event_files(root: &Path) -> Result<Vec<PathBuf>, ContractError> {
     Ok(files)
 }
 
-/// Delete one repository's Codebase events that this plan or an earlier
-/// retraction retracts; without `apply`, count them.
-fn retract_codebase(
-    repo: &Path,
-    plan: &[Retracted],
-    recorded: &HashMap<String, HashSet<String>>,
-    apply: bool,
-) -> Result<Value, ContractError> {
-    let repository = crate::codebase::Repository::discover(repo)?;
-    let Some(uuid) = repository
-        .config
-        .as_ref()
-        .map(|config| config.repository_uuid_hint.clone())
-    else {
-        return Ok(json!({
-            "repo": repository.root,
-            "status": "not_initialized",
-            "events_present": 0,
-            "events_deleted": 0
-        }));
-    };
-    let destination = format!("codebase:{uuid}");
-    let selected = event_ids(plan, |name| name == destination);
-    let earlier = recorded.get(&destination).cloned().unwrap_or_default();
-    let ids: HashSet<String> = selected.union(&earlier).cloned().collect();
-    let (found, listing) = {
-        let _generation = repository.admission_lock(&uuid)?;
-        let receipts = repository.local_dir().join("receipts").join(&uuid);
-        let (found, digests) = delete_events(&repository.kin, &ids, apply, Some(&receipts))?;
-        if apply && found > 0 {
-            repository.update_index_cache()?;
-        }
-        (found, manifests_listing(&repository, &digests)?)
-    };
-    Ok(json!({
-        "repo": repository.root,
-        "destination": destination,
-        "status": if apply { "retracted" } else { "planned" },
-        "events_selected": selected.len(),
-        "events_recorded_earlier": earlier.len(),
-        "events_present": found,
-        "events_deleted": if apply { found } else { 0 },
-        // Published manifests are signed and stay in `.kin/manifests`. Each
-        // one that lists a retracted event makes fsck classify the store
-        // INCOMPLETE. Publishing again does not retire it, and once the
-        // deletion is committed `repo publish-manifest` is refused with
-        // MANIFEST_HEAD_REGRESSION unless a signed rollback exception exists.
-        "manifests_listing_retracted_events": listing
-    }))
+/// One `--repo`, and what this run would delete from its Codebase store.
+struct Codebase {
+    repository: crate::codebase::Repository,
+    /// `None` when the repository has no Codebase store.
+    uuid: Option<String>,
+    /// The events to delete, by id.
+    ids: HashSet<String>,
+    selected: usize,
+    earlier: usize,
+    present: usize,
+    /// Published manifests that list one of them.
+    listing: Vec<String>,
 }
 
-/// The published manifests (paths relative to the repository) that list any
+/// Find what each repository holds of the plan and of earlier retractions,
+/// under its admission lock. The locks are returned held.
+fn survey_codebases(
+    repos: &[PathBuf],
+    plan: &[Retracted],
+    recorded: &HashMap<String, HashSet<String>>,
+) -> Result<(Vec<Codebase>, Vec<crate::codebase::AdmissionLock>), ContractError> {
+    let mut codebases = Vec::new();
+    let mut locks = Vec::new();
+    let mut locked = HashSet::new();
+    for repo in repos {
+        let repository = crate::codebase::Repository::discover(repo)?;
+        let mut codebase = Codebase {
+            uuid: repository
+                .config
+                .as_ref()
+                .map(|config| config.repository_uuid_hint.clone()),
+            repository,
+            ids: HashSet::new(),
+            selected: 0,
+            earlier: 0,
+            present: 0,
+            listing: Vec::new(),
+        };
+        if let Some(uuid) = &codebase.uuid {
+            // Linked worktrees share one lock; a second would wait on the first.
+            if locked.insert((codebase.repository.common_dir.clone(), uuid.clone())) {
+                locks.push(codebase.repository.admission_lock(uuid)?);
+            }
+            let destination = format!("codebase:{uuid}");
+            codebase.ids = event_ids(plan, |name| name == destination);
+            codebase.selected = codebase.ids.len();
+            if let Some(earlier) = recorded.get(&destination) {
+                codebase.earlier = earlier.len();
+                codebase.ids.extend(earlier.iter().cloned());
+            }
+            let (present, digests) =
+                delete_events(&codebase.repository.kin, &codebase.ids, false, None)?;
+            codebase.present = present;
+            codebase.listing = manifests_listing(&codebase.repository, &digests)?;
+        }
+        codebases.push(codebase);
+    }
+    Ok((codebases, locks))
+}
+
+/// Refuse an apply that would delete an event a published manifest lists.
+/// A manifest is signed and permanent, so fsck would hold the store INCOMPLETE
+/// against it from then on, and no later manifest could change that.
+fn refuse_listed(codebases: &[Codebase]) -> Result<(), ContractError> {
+    let listed: Vec<Value> = codebases
+        .iter()
+        .filter(|codebase| !codebase.listing.is_empty())
+        .map(|codebase| json!({"repo": codebase.repository.root, "manifests": codebase.listing}))
+        .collect();
+    if listed.is_empty() {
+        return Ok(());
+    }
+    Err(ContractError::refused(
+        "MANIFEST_HEAD_REGRESSION",
+        "a published manifest lists an event this retraction would delete; nothing was changed",
+        "Withdraw those facts with a maintainer-signed supersession or rollback. To retract the rest, leave this repository out of --repo; its events stay.",
+    )
+    .with_detail(json!({"codebases": listed, "shared_work_performed": false})))
+}
+
+impl Codebase {
+    /// Delete the events, returning how many went. The caller holds the lock.
+    fn delete(&self) -> Result<usize, ContractError> {
+        let Some(uuid) = &self.uuid else {
+            return Ok(0);
+        };
+        let receipts = self.repository.local_dir().join("receipts").join(uuid);
+        let (deleted, _) = delete_events(&self.repository.kin, &self.ids, true, Some(&receipts))?;
+        if deleted > 0 {
+            self.repository.update_index_cache()?;
+        }
+        Ok(deleted)
+    }
+
+    /// The report of a dry run, or of an apply that deleted `deleted` events.
+    fn report(&self, deleted: Option<usize>) -> Value {
+        let Some(uuid) = &self.uuid else {
+            return json!({
+                "repo": self.repository.root,
+                "status": "not_initialized",
+                "events_present": 0,
+                "events_deleted": 0
+            });
+        };
+        json!({
+            "repo": self.repository.root,
+            "destination": format!("codebase:{uuid}"),
+            "status": if deleted.is_some() { "retracted" } else { "planned" },
+            "events_selected": self.selected,
+            "events_recorded_earlier": self.earlier,
+            "events_present": self.present,
+            "events_deleted": deleted.unwrap_or(0),
+            "manifests_listing_retracted_events": self.listing,
+            "apply_refused": !self.listing.is_empty()
+        })
+    }
+}
+
+/// The published manifests (paths relative to the repository) that list, or
+/// can't be read to rule out that they list, any
 /// of these event digests.
 fn manifests_listing(
     repository: &crate::codebase::Repository,
@@ -562,15 +644,16 @@ fn manifests_listing(
         return Ok(listing);
     }
     for file in repository.stored_manifests()? {
-        let Ok(document) = crate::json::parse_strict_value(&file.bytes) else {
-            continue;
-        };
-        let lists = crate::json::get_array(&document, "event_digests").is_some_and(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|digest| digests.contains(digest))
-        });
+        let document = crate::json::parse_strict_value(&file.bytes).ok();
+        let lists = document
+            .as_ref()
+            .and_then(|document| crate::json::get_array(document, "event_digests"))
+            .is_none_or(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|digest| digests.contains(digest))
+            });
         if lists {
             listing.push(format!(".kin/manifests/{}", file.relative.display()));
         }
@@ -724,6 +807,87 @@ mod tests {
         assert!(elsewhere.exists());
     }
 
+    /// Store a published manifest and return its path in the repository.
+    fn manifest(kin: &Path, fill: char, text: &str) -> String {
+        let shard = kin.join("manifests").join("11").join("22");
+        fs::create_dir_all(&shard).expect("manifests");
+        let name = format!("{}.json", fill.to_string().repeat(60));
+        fs::write(shard.join(&name), text).expect("manifest");
+        format!(".kin/manifests/11/22/{name}")
+    }
+
+    /// Survey one repository and, with `apply`, delete, as `retract` does.
+    fn retract_codebase(
+        repo: &Path,
+        plan: &[Retracted],
+        recorded: &HashMap<String, HashSet<String>>,
+        apply: bool,
+    ) -> Result<Value, ContractError> {
+        let (codebases, _locks) = survey_codebases(&[repo.to_path_buf()], plan, recorded)?;
+        if !apply {
+            return Ok(codebases[0].report(None));
+        }
+        refuse_listed(&codebases)?;
+        Ok(codebases[0].report(Some(codebases[0].delete()?)))
+    }
+
+    #[test]
+    fn an_event_a_manifest_lists_or_may_list_is_not_deleted() {
+        let uuid = "01234567-89ab-cdef-0123-456789abcdef";
+        let digest = format!("aa{}", "0".repeat(62));
+        for text in [
+            json!({"event_digests": [digest]}).to_string(),
+            "{\"event_digests\": [".to_owned(),
+        ] {
+            let repo = git_repo(uuid);
+            let kin = repo.path().join(".kin");
+            let shard = kin.join("events").join("aa").join("00");
+            fs::create_dir_all(&shard).expect("shard");
+            let path = shard.join(format!("{}.json", "0".repeat(60)));
+            fs::write(&path, json!({"event_id": "event_listed"}).to_string()).expect("event");
+            let named = manifest(&kin, '3', &text);
+            let plan = vec![Retracted {
+                events: BTreeMap::from([(
+                    format!("codebase:{uuid}"),
+                    BTreeSet::from(["event_listed".to_owned()]),
+                )]),
+                ..Retracted::default()
+            }];
+            let planned =
+                retract_codebase(repo.path(), &plan, &HashMap::new(), false).expect("plan");
+            assert_eq!(planned["apply_refused"], true, "{planned}");
+            assert_eq!(
+                planned["manifests_listing_retracted_events"],
+                json!([named])
+            );
+            let error = retract_codebase(repo.path(), &plan, &HashMap::new(), true)
+                .expect_err("the apply is refused");
+            assert_eq!(error.code, "MANIFEST_HEAD_REGRESSION");
+            assert!(path.exists());
+        }
+    }
+
+    #[test]
+    fn linked_worktrees_of_one_repository_are_visited_in_one_run() {
+        let uuid = "01234567-89ab-cdef-0123-456789abcdef";
+        let repo = git_repo(uuid);
+        let path = event(&repo.path().join(".kin"), "aa", "event_retracted");
+        let plan = vec![Retracted {
+            events: BTreeMap::from([(
+                format!("codebase:{uuid}"),
+                BTreeSet::from(["event_retracted".to_owned()]),
+            )]),
+            ..Retracted::default()
+        }];
+        // Both take one lock; a second acquisition would wait for the first.
+        let repos = [repo.path().to_path_buf(), repo.path().to_path_buf()];
+        let (codebases, locks) = survey_codebases(&repos, &plan, &HashMap::new()).expect("survey");
+        assert_eq!((codebases.len(), locks.len()), (2, 1));
+        assert_eq!(codebases[0].delete().expect("delete"), 1);
+        assert_eq!(codebases[1].delete().expect("nothing left"), 0);
+        assert!(!path.exists());
+    }
+
     #[test]
     fn a_deleted_events_receipt_goes_with_it() {
         let uuid = "01234567-89ab-cdef-0123-456789abcdef";
@@ -743,20 +907,12 @@ mod tests {
         let other = receipts.join(format!("{}.json", "cd".repeat(32)));
         fs::write(&receipt, "{}").expect("receipt");
         fs::write(&other, "{}").expect("other receipt");
-        // A published manifest lists the event; another lists something else.
-        let manifests = kin.join("manifests");
-        let listed = manifests.join("11").join("22");
-        fs::create_dir_all(&listed).expect("manifests");
-        fs::write(
-            listed.join(format!("{}.json", "3".repeat(60))),
-            json!({"event_digests": [digest]}).to_string(),
-        )
-        .expect("manifest");
-        fs::write(
-            listed.join(format!("{}.json", "4".repeat(60))),
-            json!({"event_digests": ["f".repeat(64)]}).to_string(),
-        )
-        .expect("other manifest");
+        // A published manifest that lists something else is no obstacle.
+        manifest(
+            &kin,
+            '4',
+            &json!({"event_digests": ["f".repeat(64)]}).to_string(),
+        );
         let plan = vec![Retracted {
             events: BTreeMap::from([(
                 format!("codebase:{uuid}"),
@@ -766,10 +922,8 @@ mod tests {
         }];
         let report = retract_codebase(repo.path(), &plan, &HashMap::new(), true).expect("retract");
         assert_eq!(report["events_deleted"], 1, "{report}");
-        assert_eq!(
-            report["manifests_listing_retracted_events"],
-            json!([format!(".kin/manifests/11/22/{}.json", "3".repeat(60))])
-        );
+        assert_eq!(report["manifests_listing_retracted_events"], json!([]));
+        assert_eq!(report["apply_refused"], false);
         assert!(!path.exists());
         assert!(!receipt.exists());
         assert!(other.exists(), "another event's receipt stays");

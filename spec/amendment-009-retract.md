@@ -35,12 +35,13 @@ person's words needs. The command is additive. The ratified file is unchanged.
    > under `codebases_not_visited`, and events admitted to a Company store,
    > which it never deletes, under `company_events_not_deleted`. Each `--repo`
    > is also cleaned of the events earlier retractions recorded, so a clone or
-   > worktree can be visited after the first retraction. A published manifest
-   > that lists a deleted event stays in `.kin/manifests`, and `fsck` compares
-   > every manifest there, so it classifies the store `INCOMPLETE`
-   > (`MANIFEST_INCOMPLETE`) against it. Publishing a newer manifest does not
-   > retire the old one, and once the deletion is committed `repo
-   > publish-manifest` is refused with `MANIFEST_HEAD_REGRESSION` unless a
-   > maintainer-signed rollback exception explains it. Each `--repo` report
-   > names the affected manifests under `manifests_listing_retracted_events`;
-   > `retract` does not repair them.
+   > worktree can be visited after the first retraction. An event that a
+   > published manifest lists is never deleted: the manifest is signed and stays
+   > in `.kin/manifests`, `fsck` compares every manifest there, and a newer one
+   > does not retire it. With `--apply`, `retract` first checks every `--repo`
+   > under its admission lock, and if any would lose such an event it refuses
+   > the whole run with `MANIFEST_HEAD_REGRESSION`, exit 4, having changed
+   > nothing in any store. A manifest it cannot read counts as listing the
+   > event. A dry run reports the same finding as `apply_refused`, and names the
+   > manifests under `manifests_listing_retracted_events`. Withdrawing such a
+   > fact takes a maintainer-signed supersession or rollback.

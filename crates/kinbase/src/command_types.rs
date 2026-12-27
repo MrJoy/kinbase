@@ -216,6 +216,21 @@ pub enum SessionCommand {
     End {
         session: String,
     },
+    /// Settle unfinished fan-outs to a Company destination as refused, so
+    /// recovery stops retrying an event Company will never commit.
+    AbandonFanout {
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        /// The Company destination, e.g. `company:<id>`.
+        #[arg(long)]
+        destination: String,
+        /// Only these candidates (repeatable); default every unfinished one.
+        #[arg(long = "candidate")]
+        candidates: Vec<String>,
+        /// Write the receipts; without it, only report what would change.
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -244,6 +259,12 @@ pub enum HookCommand {
     Plan { host: Host },
     Install { host: Host },
     Dispatch { host: Host, event: String },
+}
+
+impl HookCommand {
+    pub(crate) fn is_stop_dispatch(&self) -> bool {
+        matches!(self, Self::Dispatch { event, .. } if event == "Stop")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

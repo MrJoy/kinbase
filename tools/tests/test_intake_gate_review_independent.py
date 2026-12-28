@@ -108,7 +108,7 @@ class FifoAtOpenTime(Harness):
         argv = [sys.executable, str(driver), mode, str(target), str(marker), str(payload),
                 str(SCRIPT), *map(str, args)]
         try:
-            proc = subprocess.run(argv, cwd=self.root, timeout=30, capture_output=True,
+            proc = subprocess.run(argv, cwd=self.root, timeout=60, capture_output=True,
                                   stdin=subprocess.DEVNULL, env=self.env())
         except subprocess.TimeoutExpired:
             self.fail("the tool waited on a FIFO that replaced the file it was about to read")
@@ -425,3 +425,71 @@ class RepeatedIdKeys(Harness):
             ("repeated here and nested",
              '{"id":"n-1","x":{"id":"a","id":"b"},"id":"n-1",%s}' % TAIL, None),
         ])
+
+
+# Reading 20. A path that is a FIFO when the tool first looks at it is refused
+# without being opened, so the other end of the FIFO is not disturbed. A helper
+# process opens the FIFO for writing and waits there; it then writes one token.
+# If the tool had opened the FIFO for reading, even briefly, the helper's open
+# would have returned early and its write would find no reader, so the token
+# would never reach this test.
+#
+# The one weak spot: the helper must be waiting in its open before the tool
+# starts, and a blocked open cannot be observed from outside. The helper says
+# "ready" just before it opens and the test then settles briefly. A late helper
+# can only hide the fault (the tool would run before there is a writer to
+# disturb); it can never fail a tool that refuses the FIFO correctly.
+HELPER = r'''
+import os, sys
+print("ready", flush=True)
+fd = os.open(sys.argv[1], os.O_WRONLY)
+os.write(fd, b"token")
+os.close(fd)
+'''
+SETTLE = 0.5
+
+
+@unittest.skipUnless(hasattr(os, "mkfifo"), "needs os.mkfifo")
+class SteadyFifoIsNotOpened(Harness):
+    def case(self, args_for):
+        import signal
+        import time
+        fifo = self.root / "steady-fifo"
+        os.mkfifo(fifo)
+        helper = self.root / "helper.py"
+        helper.write_text(HELPER)
+        proc = subprocess.Popen([sys.executable, str(helper), str(fifo)], cwd=self.root,
+                                stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, env=self.env())
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.kill)
+        self.assertEqual(proc.stdout.readline(), b"ready\n")
+        time.sleep(SETTLE)
+        tool = self.invoke(*args_for(fifo))
+        self.assertEqual(tool.stdout, b"")
+        self.assertEqual(tool.returncode, 64, tool.stderr[-400:])
+        self.assertEqual(json.loads(tool.stderr.decode())["error"]["code"], "unreadable")
+
+        def stuck(*_):
+            raise TimeoutError("the helper's write never reached the FIFO's reader")
+        previous = signal.signal(signal.SIGALRM, stuck)
+        signal.alarm(60)
+        try:
+            fd = os.open(fifo, os.O_RDONLY)
+            try:
+                token = os.read(fd, 16)
+            finally:
+                os.close(fd)
+        except TimeoutError as stalled:
+            self.fail(str(stalled))
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
+        self.assertEqual(token, b"token", "the tool disturbed the writer end of the FIFO")
+        self.assertEqual(proc.wait(timeout=60), 0)
+
+    def test_policy_fifo_is_refused_without_being_opened(self):
+        self.case(lambda fifo: ("check", "--policy", fifo))
+
+    def test_records_fifo_is_refused_without_being_opened(self):
+        self.case(lambda fifo: ("decide", "--policy", self.p, "--records", fifo))

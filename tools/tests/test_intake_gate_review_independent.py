@@ -148,3 +148,161 @@ class FifoAtOpenTime(Harness):
                     self.assertEqual(proc.returncode, 64, proc.stderr[-400:])
                     self.assertEqual(proc.stderr, wire(
                         {"error": {"code": "unreadable", "message": reference}}))
+
+
+# Reading 16 (finding 2). A line that is not JSON reports id null wherever the
+# error lies; a line that is a JSON object keeps a valid, unrepeated top-level
+# id at any depth. Either way the decision is refuse, invalid-record (the extra
+# key "x" makes even the well formed lines invalid records).
+def wrap(kinds, core):
+    left = "".join("[" if kind == "a" else '{"k":' for kind in kinds)
+    right = "".join("]" if kind == "a" else "}" for kind in reversed(kinds))
+    return left, core, right
+
+
+SHAPES = {
+    "arrays": lambda depth: ["a"] * depth,
+    "objects": lambda depth: ["o"] * depth,
+    "mixed": lambda depth: ["a" if i % 3 else "o" for i in range(depth)],
+}
+# Just past 32 in either counting, tens, hundreds, thousands.
+DEPTHS = (31, 32, 33, 34, 40, 64, 100, 300, 2000)
+
+# Each core is not JSON whatever surrounds it.
+BAD_CORES = {
+    "bare word": "nope",
+    "missing comma in array": "[1 2]",
+    "missing comma in object": '{"a":1 "b":2}',
+    "missing colon": '{"a" 1}',
+    "double colon": '{"a"::1}',
+    "missing value": '{"a":}',
+    "trailing comma in array": "[1,]",
+    "trailing comma in object": '{"a":1,}',
+    "leading comma": "[,1]",
+    "doubled comma": "[1,,2]",
+    "unquoted key": "{a:1}",
+    "single quotes": "'a'",
+    "truncated literal": "tru",
+    "capitalised literal": "True",
+    "NaN": "NaN",
+    "Infinity": "Infinity",
+    "leading zero": "01",
+    "lone minus": "-",
+    "trailing dot": "1.",
+    "bad escape": '"\\q"',
+    "short unicode escape": '"\\u12"',
+    "raw tab in string": '"a\tb"',
+    "unterminated string": '"abc',
+}
+GOOD_CORES = {
+    "number": "1", "string": '"text"', "brackets in a string": '"]}[{"',
+    "empty array": "[]", "empty object": "{}", "null": "null", "true": "true",
+    "exponent": "-0.5e+3", "spaced": ' {"a" : [ 1 , 2 ] } ',
+    "repeated key inside": '{"a":1,"a":2}', "repeated id inside": '[{"id":1,"id":2}]',
+}
+
+
+def envelope(inner, id_first):
+    if id_first:
+        return ('{"id":"n-1","x":' + inner + "}").encode()
+    return ('{"x":' + inner + ',"id":"n-1"}').encode()
+
+
+def structure_cases():
+    """Shapes broken by their brackets, not by a value. The innermost closer is
+    the wrong kind, a middle closer is the wrong kind, one closer is missing,
+    one closer is extra."""
+    def swap(text, index):
+        flip = {"]": "}", "}": "]"}
+        return text[:index] + flip[text[index]] + text[index + 1:]
+    yield "wrong innermost closer", lambda l, c, r: (l, c, swap(r, 0))
+    yield "wrong middle closer", lambda l, c, r: (l, c, swap(r, len(r) // 2))
+    yield "wrong outermost closer", lambda l, c, r: (l, c, swap(r, len(r) - 1))
+    yield "missing closer", lambda l, c, r: (l, c, r[:-1])
+    yield "extra closer", lambda l, c, r: (l, c, r + "]")
+    yield "extra opener", lambda l, c, r: (l + "[", c, r)
+
+
+class DeepMalformedJson(Harness):
+    def run_lines(self, lines):
+        self.r.write_bytes(b"\n".join(lines) + b"\n")
+        self.assertLessEqual(self.r.stat().st_size, LIMIT)
+        proc = self.invoke(*self.decide)
+        self.assertEqual(proc.stderr, b"")
+        self.assertEqual(proc.returncode, 4)
+        return json.loads(proc.stdout)["decisions"]
+
+    def family(self, build, identifier):
+        lines, labels = [], []
+        for shape, kinds in SHAPES.items():
+            for depth in DEPTHS:
+                for id_first in (True, False):
+                    lines.append(envelope(build(kinds(depth)), id_first))
+                    labels.append((shape, depth, "id first" if id_first else "id last"))
+        rows = self.run_lines(lines)
+        self.assertEqual(len(rows), len(lines))
+        wrong = [label for label, row in zip(labels, rows)
+                 if (row["id"], row["decision"], row["reasons"])
+                 != (identifier, "refuse", ["invalid-record"])]
+        self.assertEqual(wrong, [], "id reported or decision wrong for these shapes")
+
+    def test_malformed_json_below_level_32_never_reports_the_id(self):
+        # Falsifier: a tool that stops checking syntax below level 32 and
+        # keeps the id it saw before that point.
+        for name, core in BAD_CORES.items():
+            with self.subTest(malformed=name):
+                self.family(lambda kinds, core=core: "".join(wrap(kinds, core)), None)
+
+    def test_bracket_errors_below_level_32_never_report_the_id(self):
+        for name, change in structure_cases():
+            with self.subTest(malformed=name):
+                self.family(lambda kinds, change=change: "".join(change(*wrap(kinds, "1"))), None)
+
+    def test_trailing_junk_after_a_deep_object_never_reports_the_id(self):
+        for junk in ("x", "]", "}", ",", '{"id":"n-1"}'):
+            with self.subTest(junk=junk):
+                lines = [envelope("".join(wrap(kinds(depth), "1")), True) + junk.encode()
+                         for kinds in SHAPES.values() for depth in DEPTHS]
+                for row in self.run_lines(lines):
+                    self.assertEqual(
+                        (row["id"], row["decision"], row["reasons"]),
+                        (None, "refuse", ["invalid-record"]))
+
+    def test_well_formed_deep_json_keeps_the_id(self):
+        # The counterpart that must not regress (reading 13): a deep object,
+        # even one with a repeated key inside, is JSON, so its id is reported.
+        for name, core in GOOD_CORES.items():
+            with self.subTest(core=name):
+                self.family(lambda kinds, core=core: "".join(wrap(kinds, core)), "n-1")
+
+    def near_limit(self, build):
+        line = build() + b"\n"
+        self.assertLessEqual(len(line), LIMIT)
+        self.r.write_bytes(line)
+        return self.invoke(*self.decide)
+
+    def check_one(self, proc, identifier):
+        self.assertEqual(proc.stderr, b"")
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, self.decided(
+            [dict(result(identifier, "refuse", "invalid-record"), line=1)]))
+
+    def test_malformed_json_at_the_bottom_of_the_byte_limit_is_answered_in_time(self):
+        # Reading 14. The subprocess timeout is the only clock.
+        head = b'{"id":"n-1","x":'
+        room = LIMIT - 1 - len(head) - 1
+        depth = (room - len(b"nope")) // 2
+        self.check_one(self.near_limit(
+            lambda: head + b"[" * depth + b"nope" + b"]" * depth + b"}"), None)
+        depth = (room - len(b"{a:1}")) // 6
+        self.check_one(self.near_limit(
+            lambda: head + b'{"k":' * depth + b"{a:1}" + b"}" * depth + b"}"), None)
+        depth = (room - 1) // 2
+        self.check_one(self.near_limit(
+            lambda: head + b"[" * depth + b"1}" + b"]" * (depth - 1) + b"}"), None)
+
+    def test_well_formed_json_at_the_byte_limit_keeps_the_id(self):
+        head = b'{"id":"n-1","x":'
+        depth = (LIMIT - 1 - len(head) - 1 - len(b'{"a":1,"a":2}')) // 6
+        self.check_one(self.near_limit(
+            lambda: head + b'{"k":' * depth + b'{"a":1,"a":2}' + b"}" * depth + b"}"), "n-1")

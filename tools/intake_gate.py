@@ -288,6 +288,120 @@ def validate_policy(policy):
         raise Invalid()
 
 
+# --- decisions ---------------------------------------------------------------
+
+
+def _record_ok(record):
+    if not _exact_keys(record, (
+        "id", "source_kind", "channel", "submitter", "data_class", "taints",
+        "slack",
+    )):
+        return False
+    slack = record["slack"]
+    return (
+        _is_text(record["id"])
+        and _is_kind(record["source_kind"])
+        and _is_text(record["channel"])
+        and _is_text(record["submitter"])
+        and (record["data_class"] is None or _is_class(record["data_class"]))
+        and _list_of(
+            record["taints"],
+            lambda t: isinstance(t, str) and t in TAINTS,
+            True,
+        )
+        and (
+            slack is None
+            or (
+                _exact_keys(slack, ("channel", "users"))
+                and _is_text(slack["channel"])
+                and _list_of(slack["users"], _is_text, False)
+            )
+        )
+    )
+
+
+def _record_id(record):
+    """The id of a record that is an object with a valid id, else None."""
+    if isinstance(record, dict) and _is_text(record.get("id")):
+        return record["id"]
+    return None
+
+
+def _slack_name(name):
+    return _strip_hash(name).translate(_ASCII_LOWER)
+
+
+def _pattern_matches(pattern, channel):
+    pattern = _slack_name(pattern)
+    if pattern.endswith("*"):
+        return channel.startswith(pattern[:-1])
+    return channel == pattern
+
+
+def _applicable(record, policy):
+    """Every reason code that applies to a valid record."""
+    codes = set()
+    taints = set(record["taints"])
+    if taints & HARD_BLOCK_TAINTS:
+        codes.add("hard-block-taint")
+    slack = record["slack"]
+    if slack is not None:
+        name = _slack_name(slack["channel"])
+        if any(_pattern_matches(p, name) for p in policy["slack"]["blocked_channels"]):
+            codes.add("slack-channel-blocked")
+        blocked = policy["slack"]["blocked_users"]
+        if any(user in blocked for user in slack["users"]):
+            codes.add("slack-user-blocked")
+    channel = None
+    for candidate in policy["channels"]:
+        if candidate["id"] == record["channel"]:
+            channel = candidate
+    if channel is None:
+        codes.add("unknown-channel")
+    else:
+        if record["submitter"] not in channel["submitters"]:
+            codes.add("submitter-not-allowed")
+        if record["source_kind"] not in channel["source_kinds"]:
+            codes.add("source-kind-not-allowed")
+        if record["data_class"] is not None and CLASSES.index(
+            record["data_class"]
+        ) > CLASSES.index(channel["max_data_class"]):
+            codes.add("class-above-channel")
+    if record["source_kind"] == "chat_thread" and slack is None:
+        codes.add("slack-origin-missing")
+    if record["data_class"] is None:
+        codes.add("unclassified")
+    if taints & APPROVAL_GATING_TAINTS:
+        codes.add("approval-gating-taint")
+    return codes
+
+
+def _verdict(record_id, codes):
+    """Order the codes by REASONS and take the strictest decision among them."""
+    reasons = [code for code, _ in REASONS if code in codes]
+    decisions = [d for code, d in REASONS if code in codes]
+    if "refuse" in decisions:
+        decision = "refuse"
+    elif "hold" in decisions:
+        decision = "hold"
+    else:
+        decision = "admit"
+    return {"id": record_id, "decision": decision, "reasons": reasons}
+
+
+def _decide_valid_policy(record, policy):
+    if not _record_ok(record):
+        return _verdict(_record_id(record), {"invalid-record"})
+    return _verdict(record["id"], _applicable(record, policy))
+
+
+def decide(record, policy):
+    """Decide one parsed record. A bad policy raises Invalid; a bad record is
+    a refusal with `invalid-record`."""
+    validate_policy(policy)
+    return _decide_valid_policy(record, policy)
+
+
 # --- output ------------------------------------------------------------------
 
 
@@ -352,13 +466,55 @@ def _check(options):
     }
 
 
+def _record_lines(text):
+    """(line number, line) for every line that is not blank. A line ends at LF
+    only: other separators (U+2028, form feed, ...) are ordinary characters."""
+    kept = [
+        (number, line)
+        for number, line in enumerate(text.split("\n"), 1)
+        if line.strip(" \t\r") != ""
+    ]
+    if len(kept) > RECORDS_MAX:
+        raise Failure("too-large")
+    return kept
+
+
+def _decide_line(line, policy):
+    try:
+        value, repeated = parse_json(line)
+    except _NotJson:
+        return _verdict(None, {"invalid-record"})
+    if repeated:
+        # A repeated `id` key is ambiguous, so the id is not reported.
+        dups = getattr(value, "dups", frozenset())
+        record_id = None if "id" in dups else _record_id(value)
+        return _verdict(record_id, {"invalid-record"})
+    return _decide_valid_policy(value, policy)
+
+
+def _decide(options):
+    policy, digest = _load_policy(options["--policy"])
+    _, text = read_file(options["--records"], RECORDS_MAX_BYTES)
+    counts = {"admit": 0, "hold": 0, "refuse": 0}
+    decisions = []
+    for number, line in _record_lines(text):
+        verdict = _decide_line(line, policy)
+        verdict["line"] = number
+        counts[verdict["decision"]] += 1
+        decisions.append(verdict)
+    status = EXIT_REFUSE if counts["refuse"] else EXIT_HOLD if counts["hold"] else EXIT_OK
+    return status, {
+        "schema": DECISION_SCHEMA,
+        "policy_sha256": digest,
+        "counts": counts,
+        "decisions": decisions,
+    }
+
+
 def run(argv):
     """Return (status, stdout text). Raises Failure for an input error."""
     command, options = _parse_args(argv)
-    if command == "check":
-        status, out = _check(options)
-    else:
-        raise Failure("usage")
+    status, out = (_check if command == "check" else _decide)(options)
     return status, dumps(out)
 
 

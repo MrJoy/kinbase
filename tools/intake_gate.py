@@ -81,9 +81,8 @@ RECORDS_MAX_BYTES = 4194304
 RECORDS_MAX = 10000
 CHANNELS_MAX = 256
 TEXT_MAX = 128
-# Containers nested deeper than this are never handed to the JSON reader: its
-# recursion limit differs between Python versions, and nothing legal is deeper
-# than level 4.
+# Bound each decoder call because recursion limits differ between Python
+# versions. Nothing legal is deeper than level 4.
 NEST_MAX = 32
 
 # Exit statuses keep their spec/cli.md meanings: 2 is "a person must act", 4 is
@@ -166,11 +165,10 @@ def _reject_constant(_text):
     raise ValueError("constant")
 
 
-def _flatten(text):
-    """Replace every container opened below level NEST_MAX with the number 0.
-    That value is legal in no field, so the line stays invalid, while the
-    reader no longer meets depth it cannot handle and the answer does not
-    depend on the Python version. Unbalanced text stays unbalanced."""
+def _flatten(text, decode):
+    """Validate deeper pieces before replacing them in their parent.
+    Discarding unchecked syntax could report an id for a non-JSON line."""
+    parents = []
     out = []
     kept_from = 0
     depth = 0
@@ -179,18 +177,26 @@ def _flatten(text):
         if char[0] == '"':
             continue
         if char in "[{":
-            depth += 1
-            if depth == NEST_MAX + 1:
+            if depth and depth % NEST_MAX == 0:
                 out.append(text[kept_from:match.start()])
-                out.append("0")
+                parents.append(out)
+                out = []
+                kept_from = match.start()
+            depth += 1
         elif depth > 0:
             depth -= 1
-            if depth == NEST_MAX:
+            if depth and depth % NEST_MAX == 0:
+                out.append(text[kept_from:match.end()])
+                decode("".join(out))
+                out = parents.pop()
+                # Spaces prevent a missing comma from merging adjacent numbers.
+                out.append(" 0 ")
                 kept_from = match.end()
+    if parents:
+        raise _NotJson()
     if not out:
         return text
-    if depth <= NEST_MAX:
-        out.append(text[kept_from:])
+    out.append(text[kept_from:])
     return "".join(out)
 
 
@@ -212,14 +218,14 @@ def parse_json(text):
             obj.dups = frozenset(dups)
         return obj
 
+    decode = json.JSONDecoder(
+        object_pairs_hook=pairs,
+        parse_int=_number,
+        parse_float=_number,
+        parse_constant=_reject_constant,
+    ).decode
     try:
-        value = json.loads(
-            _flatten(text),
-            object_pairs_hook=pairs,
-            parse_int=_number,
-            parse_float=_number,
-            parse_constant=_reject_constant,
-        )
+        value = decode(_flatten(text, decode))
     except (ValueError, RecursionError):
         raise _NotJson()
     return value, bool(repeated)

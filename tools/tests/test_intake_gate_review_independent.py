@@ -232,10 +232,10 @@ class DeepMalformedJson(Harness):
         self.assertEqual(proc.returncode, 4)
         return json.loads(proc.stdout)["decisions"]
 
-    def family(self, build, identifier):
+    def family(self, build, identifier, depths=DEPTHS):
         lines, labels = [], []
         for shape, kinds in SHAPES.items():
-            for depth in DEPTHS:
+            for depth in depths:
                 for id_first in (True, False):
                     lines.append(envelope(build(kinds(depth)), id_first))
                     labels.append((shape, depth, "id first" if id_first else "id last"))
@@ -257,6 +257,22 @@ class DeepMalformedJson(Harness):
         for name, change in structure_cases():
             with self.subTest(malformed=name):
                 self.family(lambda kinds, change=change: "".join(change(*wrap(kinds, "1"))), None)
+
+    def test_nested_value_glued_to_a_neighbour_is_not_json_at_any_depth(self):
+        # A value written against a number or string with no comma is not JSON
+        # whatever encloses it, so the id is null at every depth from 1 to 100.
+        # The control, with its comma, is JSON and keeps the id.
+        sweep = range(1, 101)
+        for name, core in [
+            ("minus before a value", "[-[]]"), ("digits before a value", "[1[]]"),
+            ("digits after a value", "[[]2]"), ("digits both sides", "[1[]2]"),
+            ("dot before a value", "[1.[]]"), ("exponent mark before a value", "[1e[]]"),
+            ("string before a value", '["a"[]]'), ("string after a value", '[[]"a"]'),
+        ]:
+            with self.subTest(malformed=name):
+                self.family(lambda kinds, core=core: "".join(wrap(kinds, core)), None, sweep)
+        with self.subTest(control="comma between"):
+            self.family(lambda kinds: "".join(wrap(kinds, "[1,[]]")), "n-1", sweep)
 
     def test_trailing_junk_after_a_deep_object_never_reports_the_id(self):
         for junk in ("x", "]", "}", ",", '{"id":"n-1"}'):
@@ -363,9 +379,11 @@ class LineHeavyMemory(Harness):
         error = wire({"error": {"code": "too-large", "message": self.too_large_message()}})
         self.bound(b"1\n" * (LIMIT // 2), 64, b"", error)
 
-    def test_millions_of_blank_lines_do_not_cost_memory_per_line(self):
-        # Blank lines are skipped, so the answer is no decisions at all.
-        self.bound(b"\n" * LIMIT, 0, self.decided([]), b"")
+    def test_millions_of_whitespace_only_lines_do_not_cost_memory_per_line(self):
+        # Skipped lines (reading 2) are still lines: the answer is no
+        # decisions, and the cost must not grow with their number.
+        data = b"  \n" * (LIMIT // 3) + b"\n" * (LIMIT % 3)
+        self.bound(data, 0, self.decided([]), b"")
 
     def too_large_message(self):
         self.r.write_bytes(b"1\n" * 10001)
@@ -428,68 +446,73 @@ class RepeatedIdKeys(Harness):
 
 
 # Reading 20. A path that is a FIFO when the tool first looks at it is refused
-# without being opened, so the other end of the FIFO is not disturbed. A helper
-# process opens the FIFO for writing and waits there; it then writes one token.
-# If the tool had opened the FIFO for reading, even briefly, the helper's open
-# would have returned early and its write would find no reader, so the token
-# would never reach this test.
-#
-# The one weak spot: the helper must be waiting in its open before the tool
-# starts, and a blocked open cannot be observed from outside. The helper says
-# "ready" just before it opens and the test then settles briefly. A late helper
-# can only hide the fault (the tool would run before there is a writer to
-# disturb); it can never fail a tool that refuses the FIFO correctly.
-HELPER = r'''
-import os, sys
-print("ready", flush=True)
-fd = os.open(sys.argv[1], os.O_WRONLY)
-os.write(fd, b"token")
-os.close(fd)
+# without being opened, so the other end of the FIFO is not disturbed. The
+# child interpreter sees every opening the tool makes: its audit hook only
+# records whether any open event names the path. No clock is involved. The
+# same child on a regular file shows that the instrument can see an opening.
+RECORD_DRIVER = r'''
+import os, runpy, sys
+target, marker, script = sys.argv[1:4]
+real = os.path.realpath(target)
+state = {"seen": False}
+
+def hook(event, args):
+    if event != "open" or state["seen"]:
+        return
+    name = args[0]
+    if name is None or isinstance(name, int):
+        return
+    try:
+        name = os.path.realpath(os.fsdecode(name))
+    except TypeError:
+        return
+    if name == real:
+        state["seen"] = True
+        os.close(os.open(marker, os.O_WRONLY | os.O_CREAT))
+
+sys.addaudithook(hook)
+sys.argv = [script] + sys.argv[4:]
+runpy.run_path(script, run_name="__main__")
 '''
-SETTLE = 0.5
 
 
-@unittest.skipUnless(hasattr(os, "mkfifo"), "needs os.mkfifo")
 class SteadyFifoIsNotOpened(Harness):
-    def case(self, args_for):
-        import signal
-        import time
+    def watch(self, target, args):
+        driver = self.root / "record_driver.py"
+        driver.write_text(RECORD_DRIVER)
+        marker = self.root / "opened"
+        if marker.exists():
+            marker.unlink()
+        proc = subprocess.run(
+            [sys.executable, str(driver), str(target), str(marker), str(SCRIPT),
+             *map(str, args)],
+            cwd=self.root, timeout=60, capture_output=True, stdin=subprocess.DEVNULL,
+            env=self.env())
+        return proc, marker.exists()
+
+    def cases(self, fifo):
+        return [("check policy", fifo, ("check", "--policy", fifo)),
+                ("decide records", fifo, ("decide", "--policy", self.p, "--records", fifo))]
+
+    def test_instrument_sees_the_opening_of_a_regular_file(self):
+        # Without this, "no opening recorded" below could be a blind hook.
+        for label, args in [("check policy", self.check), ("decide records", self.decide)]:
+            with self.subTest(target=label):
+                target = self.p if args is self.check else self.r
+                proc, opened = self.watch(target, args)
+                self.assertTrue(opened)
+                self.assertEqual(proc.stderr, b"")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs os.mkfifo")
+    def test_path_that_is_steadily_a_fifo_is_refused_without_being_opened(self):
+        # Falsifier: a tool that opens first and judges the opened file.
         fifo = self.root / "steady-fifo"
         os.mkfifo(fifo)
-        helper = self.root / "helper.py"
-        helper.write_text(HELPER)
-        proc = subprocess.Popen([sys.executable, str(helper), str(fifo)], cwd=self.root,
-                                stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, env=self.env())
-        self.addCleanup(proc.wait)
-        self.addCleanup(proc.stdout.close)
-        self.addCleanup(proc.kill)
-        self.assertEqual(proc.stdout.readline(), b"ready\n")
-        time.sleep(SETTLE)
-        tool = self.invoke(*args_for(fifo))
-        self.assertEqual(tool.stdout, b"")
-        self.assertEqual(tool.returncode, 64, tool.stderr[-400:])
-        self.assertEqual(json.loads(tool.stderr.decode())["error"]["code"], "unreadable")
-
-        def stuck(*_):
-            raise TimeoutError("the helper's write never reached the FIFO's reader")
-        previous = signal.signal(signal.SIGALRM, stuck)
-        signal.alarm(60)
-        try:
-            fd = os.open(fifo, os.O_RDONLY)
-            try:
-                token = os.read(fd, 16)
-            finally:
-                os.close(fd)
-        except TimeoutError as stalled:
-            self.fail(str(stalled))
-        finally:
-            signal.alarm(0)
-            signal.signal(signal.SIGALRM, previous)
-        self.assertEqual(token, b"token", "the tool disturbed the writer end of the FIFO")
-        self.assertEqual(proc.wait(timeout=60), 0)
-
-    def test_policy_fifo_is_refused_without_being_opened(self):
-        self.case(lambda fifo: ("check", "--policy", fifo))
-
-    def test_records_fifo_is_refused_without_being_opened(self):
-        self.case(lambda fifo: ("decide", "--policy", self.p, "--records", fifo))
+        for label, target, args in self.cases(fifo):
+            with self.subTest(target=label):
+                proc, opened = self.watch(target, args)
+                self.assertEqual(proc.stdout, b"")
+                self.assertEqual(proc.returncode, 64, proc.stderr[-400:])
+                self.assertEqual(json.loads(proc.stderr.decode())["error"]["code"],
+                                 "unreadable")
+                self.assertFalse(opened, "the tool opened a path that was a FIFO")

@@ -107,8 +107,11 @@ COMMANDS = {
 }
 
 # A string or a bracket; strings are consumed whole so brackets inside them
-# are not counted.
-_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[\[\]{}]', re.DOTALL)
+# are not counted. A string with no closing quote (or ending in a lone
+# backslash) runs to the end of the text as one token, so this pattern can
+# never fail partway and the scan reads each character once; failing there
+# made the search restart at every later quote, quadratic in the input.
+_TOKEN = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*(?:"|\\?\Z)|[\[\]{}]', re.DOTALL)
 _ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 # Below U+0020, DEL and surrogates (which a `\ud800` escape can produce and
 # which cannot be written as UTF-8) are allowed in no string.
@@ -217,7 +220,7 @@ def parse_json(text):
             parse_float=_number,
             parse_constant=_reject_constant,
         )
-    except ValueError:
+    except (ValueError, RecursionError):
         raise _NotJson()
     return value, bool(repeated)
 

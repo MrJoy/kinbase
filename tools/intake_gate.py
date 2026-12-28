@@ -522,14 +522,21 @@ def _check(options):
 def _record_lines(text):
     """(line number, line) for every line that is not blank. A line ends at LF
     only: other separators (U+2028, form feed, ...) are ordinary characters."""
-    kept = [
-        (number, line)
-        for number, line in enumerate(text.split("\n"), 1)
-        if line.strip(" \t\r") != ""
-    ]
-    if len(kept) > RECORDS_MAX:
-        raise Failure("too-large")
-    return kept
+    # Splitting first can allocate millions of lines before the count check.
+    start = count = 0
+    number = 1
+    while start < len(text):
+        end = text.find("\n", start)
+        if end == -1:
+            end = len(text)
+        line = text[start:end]
+        if line.strip(" \t\r"):
+            count += 1
+            if count > RECORDS_MAX:
+                raise Failure("too-large")
+            yield number, line
+        start = end + 1
+        number += 1
 
 
 def _decide_line(line, prepared):

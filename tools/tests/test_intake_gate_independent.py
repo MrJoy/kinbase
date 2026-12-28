@@ -272,6 +272,34 @@ class Commands(unittest.TestCase):
         self.p.write_bytes(b"\xff")
         self.error("unreadable", self.decide)
 
+    def test_brackets_in_text_never_hide_blocks_or_repeated_keys(self):
+        opening, closing = "[" * 128, "]" * 128
+        mixed = "[" * 35 + "{" * 27 + '"\\' + "}" * 27 + "]" * 35
+        prefix, user = "{" * 48, "]" * 48
+        rules = policy()
+        rules["channels"][0]["submitters"].extend([mixed, closing])
+        rules["slack"] = dict(blocked_channels=[prefix + "*"], blocked_users=[user])
+        self.p.write_bytes(wire(rules))
+
+        # Reading 3. Keep both taints keys between the two strings. Losing
+        # the first key would leave an otherwise admissible record.
+        last = dict(id=opening, taints=[]) | record(id=opening, taints=[], submitter=closing)
+        duplicate = json.dumps(last).replace('"taints":', '"taints":["secret"],"taints":')
+        self.r.write_bytes(
+            wire(record(id=opening))
+            + wire(record(id=mixed, submitter=mixed, slack=origin("ok", mixed)))
+            + wire(record(id="blocked", slack=origin(prefix + "x", user)))
+            + wire(record(id="near", slack=origin(prefix[:-1] + "x", user[:-1])))
+            + duplicate.encode() + b"\n"
+        )
+        self.decisions(4, [
+            dict(result(opening, "admit"), line=1),
+            dict(result(mixed, "admit"), line=2),
+            dict(result("blocked", "refuse", "slack-channel-blocked", "slack-user-blocked"), line=3),
+            dict(result("near", "admit"), line=4),
+            dict(result(opening, "refuse", "invalid-record"), line=5),
+        ])
+
     def test_long_tokens_do_not_stall_or_lose_the_record_id(self):
         # Reading 14 uses the ordinary command timeout. The existing byte
         # boundary cases also exercise long runs of legal whitespace.

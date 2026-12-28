@@ -373,3 +373,55 @@ class LineHeavyMemory(Harness):
         proc = self.invoke(*self.decide)
         self.assertEqual(proc.returncode, 64)
         return json.loads(proc.stderr.decode())["error"]["message"]
+
+
+# Reading 18 (finding 4). A repeated key inside a nested object makes the line
+# invalid-record, but the top-level id, once and valid, is still reported. A
+# repeated top-level id gives null. Dropping the id whenever any object repeats
+# an "id" key would turn the first group red.
+TAIL = ('"channel":"eng-arch","data_class":"company-shareable","slack":null,'
+        '"source_kind":"kindex","submitter":"agent:dot","taints":["codebase"]')
+
+
+class RepeatedIdKeys(Harness):
+    def lines(self, cases):
+        self.r.write_bytes(b"".join(text.encode() + b"\n" for _, text, _ in cases))
+        proc = self.invoke(*self.decide)
+        self.assertEqual(proc.stderr, b"")
+        self.assertEqual(proc.returncode, 4)
+        rows = json.loads(proc.stdout)["decisions"]
+        self.assertEqual(len(rows), len(cases))
+        for (label, _, identifier), row in zip(cases, rows):
+            with self.subTest(case=label):
+                self.assertEqual((row["id"], row["decision"], row["reasons"]),
+                                 (identifier, "refuse", ["invalid-record"]))
+
+    def test_repeated_id_in_a_nested_object_keeps_the_top_level_id(self):
+        nested = '{"id":"other","id":"another"}'
+        self.lines([
+            ("unknown field, id first",
+             '{"id":"n-1","x":%s,%s}' % (nested, TAIL), "n-1"),
+            ("unknown field, id last",
+             '{"x":%s,%s,"id":"n-1"}' % (nested, TAIL), "n-1"),
+            ("same value repeated inside",
+             '{"id":"n-1","x":{"id":"n-1","id":"n-1"},%s}' % TAIL, "n-1"),
+            ("inside the slack object",
+             '{"id":"n-1",%s}' % TAIL.replace(
+                 '"slack":null', '"slack":{"channel":"ok","id":"a","id":"b","users":[]}'),
+             "n-1"),
+            ("inside an array of taints",
+             '{"id":"n-1",%s}' % TAIL.replace('["codebase"]', '[{"id":"a","id":"b"}]'),
+             "n-1"),
+            ("three levels down",
+             '{"id":"n-1","x":[{"y":[%s]}],%s}' % (nested, TAIL), "n-1"),
+            ("a single nested id is not the record's id",
+             '{"id":"n-1","x":{"id":"other"},%s}' % TAIL, "n-1"),
+        ])
+
+    def test_repeated_top_level_id_stays_null(self):
+        self.lines([
+            ("same value twice", '{"id":"n-1","id":"n-1",%s}' % TAIL, None),
+            ("two values", '{"id":"n-1",%s,"id":"other"}' % TAIL, None),
+            ("repeated here and nested",
+             '{"id":"n-1","x":{"id":"a","id":"b"},"id":"n-1",%s}' % TAIL, None),
+        ])

@@ -46,10 +46,14 @@ TAINTS = (
     "secret", "credential", "configured-canary", "forbidden-identifier",
     "personal-session", "company-confidential", "codebase", "public",
 )
+# Named outright, as the Rust methods do, so reordering TAINTS can never move
+# a taint out of the hard-block set.
 # Taint::hard_block: cannot be approved for any shared destination.
-HARD_BLOCK_TAINTS = frozenset(TAINTS[0:4])
+HARD_BLOCK_TAINTS = frozenset(
+    ("secret", "credential", "configured-canary", "forbidden-identifier")
+)
 # Taint::approval_gating: needs a person's approval before it is shared.
-APPROVAL_GATING_TAINTS = frozenset(TAINTS[4:6])
+APPROVAL_GATING_TAINTS = frozenset(("personal-session", "company-confidential"))
 
 # Lowest to highest. `restricted` and `company-shareable` come from Kindex
 # (src/kindex/channel_plan.py); Kinbase itself only has the taints.
@@ -77,6 +81,10 @@ RECORDS_MAX_BYTES = 4194304
 RECORDS_MAX = 10000
 CHANNELS_MAX = 256
 TEXT_MAX = 128
+# Containers nested deeper than this are never handed to the JSON reader: its
+# recursion limit differs between Python versions, and nothing legal is deeper
+# than level 4.
+NEST_MAX = 32
 
 # Exit statuses keep their spec/cli.md meanings: 2 is "a person must act", 4 is
 # a refusal. An input error is 64 so it is never mistaken for either.
@@ -98,6 +106,9 @@ COMMANDS = {
     "decide": ("--policy", "--records"),
 }
 
+# A string or a bracket; strings are consumed whole so brackets inside them
+# are not counted.
+_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[\[\]{}]', re.DOTALL)
 _ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 # Below U+0020, DEL and surrogates (which a `\ud800` escape can produce and
 # which cannot be written as UTF-8) are allowed in no string.
@@ -152,10 +163,38 @@ def _reject_constant(_text):
     raise ValueError("constant")
 
 
+def _flatten(text):
+    """Replace every container opened below level NEST_MAX with the number 0.
+    That value is legal in no field, so the line stays invalid, while the
+    reader no longer meets depth it cannot handle and the answer does not
+    depend on the Python version. Unbalanced text stays unbalanced."""
+    out = []
+    kept_from = 0
+    depth = 0
+    for match in _TOKEN.finditer(text):
+        char = match.group()
+        if char[0] == '"':
+            continue
+        if char in "[{":
+            depth += 1
+            if depth == NEST_MAX + 1:
+                out.append(text[kept_from:match.start()])
+                out.append("0")
+        elif depth > 0:
+            depth -= 1
+            if depth == NEST_MAX:
+                kept_from = match.end()
+    if not out:
+        return text
+    if depth <= NEST_MAX:
+        out.append(text[kept_from:])
+    return "".join(out)
+
+
 def parse_json(text):
     """Return (value, repeated) where `repeated` is True when any object at any
     depth names a key twice. Raises _NotJson for anything that is not JSON,
-    including NaN, Infinity and nesting too deep for the parser."""
+    including NaN and Infinity."""
     repeated = []
 
     def pairs(items):
@@ -172,13 +211,13 @@ def parse_json(text):
 
     try:
         value = json.loads(
-            text,
+            _flatten(text),
             object_pairs_hook=pairs,
             parse_int=_number,
             parse_float=_number,
             parse_constant=_reject_constant,
         )
-    except (ValueError, RecursionError):
+    except ValueError:
         raise _NotJson()
     return value, bool(repeated)
 
@@ -331,15 +370,20 @@ def _slack_name(name):
     return _strip_hash(name).translate(_ASCII_LOWER)
 
 
-def _pattern_matches(pattern, channel):
-    pattern = _slack_name(pattern)
-    if pattern.endswith("*"):
-        return channel.startswith(pattern[:-1])
-    return channel == pattern
+def _prepare(policy):
+    """Index a valid policy once so each record costs set lookups, not scans."""
+    names = [_slack_name(p) for p in policy["slack"]["blocked_channels"]]
+    return {
+        "channels": {c["id"]: c for c in policy["channels"]},
+        "users": frozenset(policy["slack"]["blocked_users"]),
+        "exact": frozenset(n for n in names if not n.endswith("*")),
+        "prefixes": tuple(n[:-1] for n in names if n.endswith("*")),
+    }
 
 
-def _applicable(record, policy):
-    """Every reason code that applies to a valid record."""
+def _applicable(record, prepared):
+    """Every reason code that applies to a valid record. It follows the rows of
+    REASONS one by one, which is why it is long and flat."""
     codes = set()
     taints = set(record["taints"])
     if taints & HARD_BLOCK_TAINTS:
@@ -347,15 +391,11 @@ def _applicable(record, policy):
     slack = record["slack"]
     if slack is not None:
         name = _slack_name(slack["channel"])
-        if any(_pattern_matches(p, name) for p in policy["slack"]["blocked_channels"]):
+        if name in prepared["exact"] or name.startswith(prepared["prefixes"]):
             codes.add("slack-channel-blocked")
-        blocked = policy["slack"]["blocked_users"]
-        if any(user in blocked for user in slack["users"]):
+        if any(user in prepared["users"] for user in slack["users"]):
             codes.add("slack-user-blocked")
-    channel = None
-    for candidate in policy["channels"]:
-        if candidate["id"] == record["channel"]:
-            channel = candidate
+    channel = prepared["channels"].get(record["channel"])
     if channel is None:
         codes.add("unknown-channel")
     else:
@@ -389,17 +429,17 @@ def _verdict(record_id, codes):
     return {"id": record_id, "decision": decision, "reasons": reasons}
 
 
-def _decide_valid_policy(record, policy):
+def _decide_prepared(record, prepared):
     if not _record_ok(record):
         return _verdict(_record_id(record), {"invalid-record"})
-    return _verdict(record["id"], _applicable(record, policy))
+    return _verdict(record["id"], _applicable(record, prepared))
 
 
 def decide(record, policy):
     """Decide one parsed record. A bad policy raises Invalid; a bad record is
     a refusal with `invalid-record`."""
     validate_policy(policy)
-    return _decide_valid_policy(record, policy)
+    return _decide_prepared(record, _prepare(policy))
 
 
 # --- output ------------------------------------------------------------------
@@ -479,7 +519,7 @@ def _record_lines(text):
     return kept
 
 
-def _decide_line(line, policy):
+def _decide_line(line, prepared):
     try:
         value, repeated = parse_json(line)
     except _NotJson:
@@ -489,16 +529,17 @@ def _decide_line(line, policy):
         dups = getattr(value, "dups", frozenset())
         record_id = None if "id" in dups else _record_id(value)
         return _verdict(record_id, {"invalid-record"})
-    return _decide_valid_policy(value, policy)
+    return _decide_prepared(value, prepared)
 
 
 def _decide(options):
     policy, digest = _load_policy(options["--policy"])
     _, text = read_file(options["--records"], RECORDS_MAX_BYTES)
+    prepared = _prepare(policy)
     counts = {"admit": 0, "hold": 0, "refuse": 0}
     decisions = []
     for number, line in _record_lines(text):
-        verdict = _decide_line(line, policy)
+        verdict = _decide_line(line, prepared)
         verdict["line"] = number
         counts[verdict["decision"]] += 1
         decisions.append(verdict)

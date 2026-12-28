@@ -306,3 +306,70 @@ class DeepMalformedJson(Harness):
         depth = (LIMIT - 1 - len(head) - 1 - len(b'{"a":1,"a":2}')) // 6
         self.check_one(self.near_limit(
             lambda: head + b'{"k":' * depth + b'{"a":1,"a":2}' + b"}" * depth + b"}"), "n-1")
+
+
+# Reading 17 (finding 3). The cost of a file made of many short lines must not
+# grow with its number of lines. Each measurement runs in its own fresh wrapper
+# interpreter, which starts the tool and reports the peak of its only child, so
+# no measurement sees what an earlier run used. The unit of ru_maxrss is bytes
+# on macOS and KiB elsewhere.
+MEASURE = r'''
+import resource, subprocess, sys
+out, err = sys.argv[1:3]
+with open(out, "wb") as o, open(err, "wb") as e:
+    status = subprocess.run(sys.argv[3:], stdout=o, stderr=e,
+                            stdin=subprocess.DEVNULL).returncode
+print(status, resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+'''
+MARGIN = 64 * MIB
+
+
+class LineHeavyMemory(Harness):
+    def measure(self, data):
+        try:
+            import resource  # noqa: F401
+        except ImportError:
+            self.skipTest("the resource module is not available on this platform")
+        self.r.write_bytes(data)
+        wrapper = self.root / "measure.py"
+        wrapper.write_text(MEASURE)
+        out, err = self.root / "measured.out", self.root / "measured.err"
+        proc = subprocess.run(
+            [sys.executable, str(wrapper), str(out), str(err), sys.executable, str(SCRIPT),
+             *map(str, self.decide)],
+            cwd=self.root, timeout=120, capture_output=True, stdin=subprocess.DEVNULL,
+            env=self.env())
+        self.assertEqual(proc.returncode, 0, proc.stderr[-400:])
+        status, peak = map(int, proc.stdout.split())
+        if peak <= 0:
+            self.skipTest("this platform reports no peak memory for a child")
+        scale = 1 if sys.platform == "darwin" else 1024
+        return status, peak * scale, out.read_bytes(), err.read_bytes()
+
+    def bound(self, data, status, stdout, stderr):
+        base_status, base_peak, base_out, _ = self.measure(wire(record()).rjust(LIMIT))
+        self.assertEqual((base_status, base_out), (0, self.decided(
+            [dict(result("n-1", "admit"), line=1)])))
+        self.assertEqual(len(data), LIMIT)
+        got_status, peak, got_out, got_err = self.measure(data)
+        self.assertEqual((got_status, got_out, got_err), (status, stdout, stderr))
+        self.assertLessEqual(
+            peak, base_peak + MARGIN,
+            "peak %.0f MiB against %.0f MiB for one record of the same size"
+            % (peak / MIB, base_peak / MIB))
+
+    def test_two_byte_lines_over_the_record_limit_do_not_cost_memory_per_line(self):
+        # Falsifier: a tool that builds an object per line before it counts.
+        error = wire({"error": {"code": "too-large", "message": self.too_large_message()}})
+        self.bound(b"1\n" * (LIMIT // 2), 64, b"", error)
+
+    def test_millions_of_blank_lines_do_not_cost_memory_per_line(self):
+        # Blank lines are skipped, so the answer is no decisions at all.
+        self.bound(b"\n" * LIMIT, 0, self.decided([]), b"")
+
+    def too_large_message(self):
+        self.r.write_bytes(b"1\n" * 10001)
+        self.p.write_bytes(wire(policy()))
+        proc = self.invoke(*self.decide)
+        self.assertEqual(proc.returncode, 64)
+        return json.loads(proc.stderr.decode())["error"]["message"]

@@ -229,19 +229,23 @@ def parse_json(text):
 
 
 def read_file(path, limit):
-    """Return (bytes, text). Size is checked before content, a FIFO or a
-    directory is refused without waiting on it, and a byte order mark is kept
-    so the JSON reader rejects it."""
+    """Return (bytes, text), keeping any byte order mark for the JSON reader.
+    Check type and size on the opened file because the path can be swapped."""
     try:
-        info = os.stat(path)
-        if not stat.S_ISREG(info.st_mode):
+        # Even a nonblocking open can wake a writer waiting on a FIFO.
+        if not stat.S_ISREG(os.stat(path).st_mode):
             raise Failure("unreadable")
-        if info.st_size > limit:
-            raise Failure("too-large")
-        # O_NONBLOCK: a FIFO swapped in after the stat must not hang the open.
+        # A FIFO swapped in after stat must not hang the open.
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
         with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise Failure("unreadable")
+            if info.st_size > limit:
+                raise Failure("too-large")
             data = handle.read(limit + 1)
+            if data is None:
+                raise Failure("unreadable")
     except (OSError, ValueError):
         raise Failure("unreadable")
     if len(data) > limit:

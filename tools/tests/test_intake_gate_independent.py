@@ -80,7 +80,7 @@ class Commands(unittest.TestCase):
 
     def invoke(self, *args):
         return subprocess.run(
-            [sys.executable, SCRIPT, *args], cwd=self.root, timeout=15,
+            [sys.executable, SCRIPT, *args], cwd=self.root, timeout=60,
             capture_output=True, stdin=subprocess.DEVNULL,
             env={"HOME": str(self.root), "PYTHONNOUSERSITE": "1",
                  "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "ascii",

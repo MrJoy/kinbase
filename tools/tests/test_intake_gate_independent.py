@@ -222,7 +222,8 @@ class Commands(unittest.TestCase):
         messages = set()
         for data in [
             b"", b"private-input", b"\xef\xbb\xbf" + raw, raw + raw,
-            b"[" * 5000 + b"]" * 5000, b"9" * 10000,
+            raw.replace(b'"agent:dot"', b"[" * 100_000 + b"]" * 100_000),
+            b"9" * 10000,
             raw.replace(b'"agent:dot"', b'"\\ud800"'),
             raw.replace(b'"channels":', b'"channels":[],"channels":'),
             raw.replace(b'"id":', b'"\\u0069d":"eng-arch","id":'),
@@ -277,7 +278,7 @@ class Commands(unittest.TestCase):
         self.batch(4, cases)
 
     def test_bad_lines_neither_abort_nor_disclose_ambiguous_ids(self):
-        # Readings 3–5. Deep values and long integers are legal JSON even
+        # Readings 3–5 and 13. Deep values and long integers are legal JSON even
         # when a default decoder cannot construct the enclosing object.
         raw = wire(record(slack=origin("private-input"))).rstrip(b"\n")
         lines = [
@@ -290,7 +291,7 @@ class Commands(unittest.TestCase):
             (raw.replace(b'"taints":', b'"taints":[],"taints":'), "n-1"),
             (raw.replace(b'private-input', b'\\ud800'), "n-1"),
             (raw.replace(b'"agent:dot"', b"8" * 10000), "n-1"),
-            (raw.replace(b'"agent:dot"', b"[" * 5000 + b"]" * 5000), "n-1"),
+            (raw.replace(b'"agent:dot"', b"[" * 1_000_000 + b"]" * 1_000_000), "n-1"),
             (raw.replace(b'"agent:dot"', b"NaN"), None),
             (raw.replace(b'"agent:dot"', b"Infinity"), None),
         ]

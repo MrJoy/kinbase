@@ -43,6 +43,24 @@ def result(identifier, decision, *reasons):
     return dict(id=identifier, decision=decision, reasons=list(reasons))
 
 
+def scanner_cases(limit):
+    # Reading 14. Keep the candidate id ahead of the long value so a
+    # malformed ending must discard it, while a complete object keeps it.
+    prefix = b'{"id":"n-1","x":'
+    room = limit - len(prefix)
+    yield "quotes", b'"' * limit, None
+    yield "missing value", prefix + b" " * room, None
+    yield "closing brackets", prefix + b"]" * room, None
+    yield "digits", prefix + b"9" * (room - 1) + b"}", "n-1"
+    # Balanced arrays avoid relying on malformed syntax below depth 32.
+    depth = (room - 1) // 2
+    yield "brackets", (prefix + b"[" * depth + b"]" * depth + b"}").ljust(limit), "n-1"
+    for name, unit in [("text", b"a"), ("backslashes", b"\\\\"), ("escaped quotes", b'\\"')]:
+        body = prefix + b'"' + unit * ((room - 3) // len(unit))
+        yield name, (body + b'"}').ljust(limit), "n-1"
+        yield "unterminated " + name, body.ljust(limit, b"a"), None
+
+
 def wire(value):
     return (json.dumps(value, sort_keys=True, separators=(",", ":"),
                        ensure_ascii=False) + "\n").encode()
@@ -253,6 +271,19 @@ class Commands(unittest.TestCase):
         self.assertEqual(message, self.error("too-large", (*self.decide[:-1], "private-input")))
         self.p.write_bytes(b"\xff")
         self.error("unreadable", self.decide)
+
+    def test_long_tokens_do_not_stall_or_lose_the_record_id(self):
+        # Reading 14 uses the ordinary command timeout. The existing byte
+        # boundary cases also exercise long runs of legal whitespace.
+        for name, data, identifier in scanner_cases(4194304):
+            with self.subTest(records=name):
+                self.r.write_bytes(data)
+                row = result(identifier, "refuse", "invalid-record")
+                self.decisions(4, [dict(row, line=1)])
+        for name, data, _ in scanner_cases(262144):
+            with self.subTest(policy=name):
+                self.p.write_bytes(data)
+                self.error("invalid-policy", self.check)
 
     def test_only_lf_advances_line_and_output_stays_utf8(self):
         self.r.write_bytes(b"")

@@ -2773,8 +2773,10 @@ fn read_kindex_submission(
             .query_map([], |row| row.get(0))?
             .collect()
     };
-    if names("SELECT name FROM sqlite_schema WHERE type != 'index'")? != ["nodes"]
-        || names("SELECT name FROM pragma_table_info('nodes') ORDER BY cid")?
+    // `table_xinfo` also lists the generated columns that `table_info` hides.
+    if names("SELECT type || ' ' || name FROM sqlite_schema WHERE type != 'index'")?
+        != ["table nodes"]
+        || names("SELECT name FROM pragma_table_xinfo('nodes') ORDER BY cid")?
             != KINDEX_SUBMISSION_COLUMNS
     {
         return Ok(None);
@@ -2786,7 +2788,10 @@ fn read_kindex_submission(
     let Some(row) = rows.next()? else {
         return Ok(None);
     };
-    if row.get::<_, Option<String>>(5)?.as_deref() != Some(KINDEX_SUBMISSION_SOURCE) {
+    // Kindex always leaves `extra` empty, so a file that fills it in isn't its own.
+    if row.get::<_, Option<String>>(5)?.as_deref() != Some(KINDEX_SUBMISSION_SOURCE)
+        || row.get_ref(4)?.as_blob().ok() != Some(b"{}".as_slice())
+    {
         return Ok(None);
     }
     let node = KindexNode {
@@ -2794,7 +2799,7 @@ fn read_kindex_submission(
         node_type: row.get(1)?,
         title: row.get(2)?,
         content: row.get(3)?,
-        metadata: serde_json::from_slice(&row.get::<_, Vec<u8>>(4)?).unwrap_or_default(),
+        metadata: Map::new(),
         asserted_at: None,
     };
     let (status, audience) = (row.get(6)?, row.get(7)?);

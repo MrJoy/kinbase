@@ -801,6 +801,24 @@ fn a_file_that_only_resembles_a_submitted_observation_is_refused() {
             "not a Kindex export",
         ),
         (
+            "ALTER TABLE nodes ADD COLUMN note TEXT AS (title);",
+            "not a Kindex export",
+        ),
+        (
+            "ALTER TABLE nodes RENAME TO kept; CREATE VIEW nodes AS SELECT * FROM kept;
+             PRAGMA writable_schema = ON;
+             DELETE FROM sqlite_schema WHERE type = 'table';",
+            "not a Kindex export",
+        ),
+        (
+            "UPDATE nodes SET extra = CAST('{\"status\": \"retired\"}' AS BLOB);",
+            "not a Kindex export",
+        ),
+        (
+            "UPDATE nodes SET extra = CAST('not JSON' AS BLOB);",
+            "not a Kindex export",
+        ),
+        (
             "UPDATE nodes SET audience = 'private';",
             "contains no nodes this repository can take",
         ),

@@ -30,6 +30,10 @@ Notable changes to Kinbase. Dates are UTC.
   `recall` uses the repository's recorded proof clock again
   (`as_of_source=recorded-proof-clock`), not the cached authority snapshot's
   `issued_at`. `project` and SessionStart still advance to the snapshot.
+- A profile with no recorded proof clock uses the `issued_at` of the authority
+  snapshot it has verified (`as_of_source=authority-snapshot:issued_at`), so an
+  installer no longer has to write a clock into the private store. With neither,
+  a command that omits `--as-of` still refuses.
 - A git commit carrying an agent `Co-authored-by:` trailer is recorded as
   `ai_generated` whoever its author is, so its standing stays capped; existing
   repositories re-record such commits on their next ingest. Ingest output now
@@ -45,6 +49,22 @@ Notable changes to Kinbase. Dates are UTC.
 
 ### Fixed
 
+- `ingest kindex` reads what `kin export --format jsonl` (or `json`) writes and
+  refuses Kindex's own database, naming the command to run. It used to open the
+  database and guess: any note whose `prov_source` or `prov_who` held other text
+  than an agent's name was recorded as written by a person, so an agent's note
+  could carry a person's standing, and its supersedes, contradicts and expiry
+  data were lost. A Kindex note's `provenance` is now always `unknown`, for rows
+  recorded earlier too. Facts already admitted to a store keep the label they
+  were signed with. A note is withdrawn when the export says it no longer stands
+  or is no longer for the team or the public; one an export leaves out still
+  stands, because an export does not say which audience it was made for. An
+  export with a note that does not say whether it stands or who it is for is
+  refused, and a note whose status Kinbase does not know is left as it was.
+  Notes marked for the organization (`org`) are skipped and counted, though a
+  team export contains them. Two exports in one source, or one with an
+  unreadable record, are refused. The 0.36 SQLite export still works, by the
+  same rules: it withdraws nothing by leaving it out.
 - A user turn the host's harness wrote is no longer recorded as the person's
   prompt. Claude Code delivers background-task notifications, subagent and
   peer hand-backs (with or without their `<agent-message>` envelope),

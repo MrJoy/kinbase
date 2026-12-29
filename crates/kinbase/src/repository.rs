@@ -1641,6 +1641,18 @@ pub fn authority_snapshot_instant(launcher: &Launcher) -> Option<String> {
     cache.meta("issued_at")
 }
 
+/// The verified authority snapshot as the proof clock, for a profile where no
+/// `repo init` has recorded one yet. A machine that signed in to a Company
+/// store holds this proof already, so no installer has to write a clock into
+/// the private store on Kinbase's behalf.
+pub fn snapshot_clock(launcher: &Launcher) -> Option<crate::time::AsOf> {
+    let instant = authority_snapshot_instant(launcher)?;
+    Some(crate::time::AsOf {
+        as_of: crate::time::recorded_with_offset(&instant).ok()?,
+        as_of_source: "authority-snapshot:issued_at".to_owned(),
+    })
+}
+
 /// A repository's recorded proof clock, advanced to the verified authority
 /// snapshot when that is later. Explicit `--as-of` values are left alone.
 pub fn advance_as_of(launcher: &Launcher, as_of: &crate::time::AsOf) -> crate::time::AsOf {
@@ -1672,6 +1684,9 @@ pub fn recorded_clock(launcher: &Launcher, repo: &Repository) -> Result<String, 
         .and_then(|text| crate::time::parse_rfc3339_millis(text.trim()).ok())
     {
         return Ok(crate::time::format_rfc3339_millis(value));
+    }
+    if let Some(clock) = snapshot_clock(launcher) {
+        return Ok(clock.as_of);
     }
     Err(ContractError::refused(
         "CONFIG_INVARIANT",

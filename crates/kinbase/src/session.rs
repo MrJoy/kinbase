@@ -65,6 +65,10 @@ struct PendingMeta {
     attempts: u32,
     #[serde(default)]
     worker_pid: Option<u32>,
+    /// More than one hook may bring this prompt: once it is settled, a
+    /// receipt keeps a late one from queueing it again.
+    #[serde(default)]
+    once: bool,
 }
 
 pub fn pending_observations_dir() -> std::path::PathBuf {
@@ -85,6 +89,20 @@ fn working_path(directory: &Path, token: &str) -> std::path::PathBuf {
 
 fn meta_path(directory: &Path, token: &str) -> std::path::PathBuf {
     directory.join(format!("{token}.meta.json"))
+}
+
+fn done_path(directory: &Path, token: &str) -> std::path::PathBuf {
+    directory.join(format!("{token}.done"))
+}
+
+/// Held while a prompt is queued, claimed, settled or put back, so that none
+/// of them acts on what another is halfway through. Never held while a prompt
+/// is classified.
+fn lock_queue(directory: &Path) -> Result<std::fs::File, ContractError> {
+    crate::paths::lock_file(
+        &directory.with_file_name(".queue.lock"),
+        "prompt queue lock",
+    )
 }
 
 fn token_of(path: &Path) -> Option<String> {
@@ -112,6 +130,15 @@ fn remove_pending(directory: &Path, token: &str) {
     let _ = std::fs::remove_file(queued_path(directory, token));
     let _ = std::fs::remove_file(working_path(directory, token));
     let _ = std::fs::remove_file(meta_path(directory, token));
+}
+
+/// The prompt is dealt with: recorded, or given up. The receipt, which holds
+/// nothing, comes first, so no hook finds neither it nor the prompt.
+fn settle_prompt(directory: &Path, token: &str, once: bool) {
+    if once {
+        let _ = write_new_private_file(&done_path(directory, token), b"");
+    }
+    remove_pending(directory, token);
 }
 
 fn process_alive(pid: u32) -> bool {
@@ -200,15 +227,15 @@ pub fn queue_hook_observation(
         .collect();
     // Grok Build also runs the hooks in Claude Code's settings, so both of
     // Kinbase's bring it the same prompt: the one that comes second leaves it
-    // to the worker that has it, and it is classified once.
+    // to the worker that has it or had it, and it is classified once.
     let mut queue_lock = None;
     if host == "grok" {
         token = sha256_text(&format!("{session}\0{event_id}"))[..24].to_owned();
-        queue_lock = Some(crate::paths::lock_file(
-            &directory.with_file_name(".queue.lock"),
-            "prompt queue lock",
-        )?);
-        if queued_path(&directory, &token).exists() || working_path(&directory, &token).exists() {
+        queue_lock = Some(lock_queue(&directory)?);
+        if queued_path(&directory, &token).exists()
+            || working_path(&directory, &token).exists()
+            || done_path(&directory, &token).exists()
+        {
             return Ok(Some(event_id));
         }
     }
@@ -227,6 +254,7 @@ pub fn queue_hook_observation(
             spawned_at: now,
             attempts: 0,
             worker_pid: None,
+            once: host == "grok",
         },
     )?;
     write_new_private_file(&event, line.as_bytes())?;
@@ -234,7 +262,7 @@ pub fn queue_hook_observation(
     if spawn_observe_worker(session, &event, repo) {
         return Ok(Some(event_id));
     }
-    remove_pending(&directory, &token);
+    settle_prompt(&directory, &token, host == "grok");
     let mut fallback = map.clone();
     fallback.insert("id".to_owned(), Value::String(event_id));
     record_hook_observation_as(host, &fallback, Some(session), repo)
@@ -308,6 +336,7 @@ pub fn claim_pending(event: &Path) -> Option<PendingClaim> {
         return None;
     }
     let directory = event.parent()?.to_path_buf();
+    let _queue_lock = lock_queue(&directory).ok()?;
     std::fs::rename(event, working_path(&directory, &token)).ok()?;
     if let Some(mut meta) = read_meta(&directory, &token) {
         meta.worker_pid = Some(std::process::id());
@@ -321,8 +350,12 @@ pub fn claim_pending(event: &Path) -> Option<PendingClaim> {
 /// dropped with an audit record (which never carries the prompt).
 pub fn finish_pending(claim: PendingClaim, failure: Option<&ContractError>) {
     let PendingClaim { directory, token } = claim;
+    let _queue_lock = lock_queue(&directory);
     match failure {
-        None => remove_pending(&directory, &token),
+        None => {
+            let once = read_meta(&directory, &token).is_some_and(|meta| meta.once);
+            settle_prompt(&directory, &token, once);
+        }
         Some(error) => record_failed_attempt(&directory, &token, &error.code),
     }
 }
@@ -335,7 +368,7 @@ fn record_failed_attempt(directory: &Path, token: &str, code: &str) {
     meta.attempts += 1;
     meta.worker_pid = None;
     if meta.attempts >= PENDING_MAX_ATTEMPTS {
-        remove_pending(directory, token);
+        settle_prompt(directory, token, meta.once);
         if let Ok(private) = crate::private::PrivateStore::open_core() {
             let _ = private.audit(
                 "pending-observation-dropped",
@@ -389,21 +422,34 @@ fn pending_entries(directory: &Path) -> Vec<(String, PendingMeta)> {
 /// Drop prompts past retention, requeue ones whose worker died, and restart
 /// ones no worker has taken.
 fn sweep_pending(directory: &Path) {
-    for (token, mut meta) in pending_entries(directory) {
-        let working = working_path(directory, &token).exists();
+    use std::os::unix::fs::MetadataExt;
+    remove_old_receipts(directory);
+    for (token, _) in pending_entries(directory) {
+        // What was listed may have moved on since: look again with the queue
+        // held.
+        let Ok(queue_lock) = lock_queue(directory) else {
+            return;
+        };
+        let Some(mut meta) = read_meta(directory, &token) else {
+            continue;
+        };
+        let taken = std::fs::symlink_metadata(working_path(directory, &token));
+        let working = taken.is_ok();
         if working && meta.worker_pid.is_some_and(process_alive) {
             continue;
         }
-        // A worker takes the prompt first and writes its id after: one that
-        // has just been started and has no id yet is not a dead one.
-        if working
-            && meta.worker_pid.is_none()
-            && seconds_since(&meta.spawned_at) <= PENDING_STALE_SECONDS
+        // An older Kinbase's worker writes its id after it takes the prompt,
+        // without holding the queue: one with no id yet is dead only if it
+        // took the prompt (the rename, which sets this time) a while ago.
+        if meta.worker_pid.is_none()
+            && taken.is_ok_and(|taken| {
+                chrono::Utc::now().timestamp() - taken.ctime() <= PENDING_STALE_SECONDS
+            })
         {
             continue;
         }
         if seconds_since(&meta.queued_at) > PENDING_RETENTION_SECONDS {
-            remove_pending(directory, &token);
+            settle_prompt(directory, &token, meta.once);
             continue;
         }
         if working {
@@ -414,12 +460,32 @@ fn sweep_pending(directory: &Path) {
         if seconds_since(&meta.spawned_at) > PENDING_STALE_SECONDS {
             meta.spawned_at = now_rfc3339_millis();
             if write_meta(directory, &token, &meta).is_ok() {
+                drop(queue_lock);
                 spawn_observe_worker(
                     &meta.session,
                     &queued_path(directory, &token),
                     Path::new(&meta.repo),
                 );
             }
+        }
+    }
+}
+
+/// A receipt is kept as long as a prompt may wait. The observation itself is
+/// recorded once however often the same event comes back.
+fn remove_old_receipts(directory: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.extension().is_some_and(|extension| extension == "done")
+            && entry.metadata().is_ok_and(|receipt| {
+                chrono::Utc::now().timestamp() - receipt.mtime() > PENDING_RETENTION_SECONDS
+            })
+        {
+            let _ = std::fs::remove_file(path);
         }
     }
 }

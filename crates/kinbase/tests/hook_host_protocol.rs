@@ -414,7 +414,10 @@ fn a_prompt_in_grok_build_is_recorded_as_grok_builds() {
     );
     prompt("We decided to keep the retry budget at three.", json!({}));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while fs::read_dir(pending_dir(&world)).is_ok_and(|entries| entries.count() > 0) {
+    let waiting = |name: std::ffi::OsString| !name.to_string_lossy().ends_with(".done");
+    while fs::read_dir(pending_dir(&world))
+        .is_ok_and(|mut entries| entries.any(|entry| waiting(entry.expect("entry").file_name())))
+    {
         assert!(
             std::time::Instant::now() < deadline,
             "the worker never finished"
@@ -649,8 +652,8 @@ fn prompt_record(text: &str) -> String {
 
 #[test]
 fn a_prompt_its_worker_has_just_taken_is_not_lost() {
-    // The worker takes the prompt first and writes its id after: a hook that
-    // looks in between leaves both alone.
+    // A worker with no id yet is judged by when it took the prompt, not by how
+    // long the prompt had waited for it.
     let temp = TempDir::new().expect("tempdir");
     let world = world(&temp);
     let event = queue_entry(
@@ -658,8 +661,8 @@ fn a_prompt_its_worker_has_just_taken_is_not_lost() {
         "taken",
         "host-session-20",
         &prompt_record("We chose to keep three retries."),
-        1,
-        1,
+        121,
+        121,
     );
     let working = event.with_file_name("taken.working.jsonl");
     fs::rename(&event, &working).expect("taken");
@@ -725,6 +728,73 @@ fn both_hooks_of_grok_build_queue_a_prompt_once() {
         .filter(|name| name.ends_with(".jsonl"))
         .collect();
     assert_eq!(queued, [format!("{token}.working.jsonl")]);
+}
+
+#[test]
+fn a_hook_of_grok_build_that_comes_late_does_not_queue_the_prompt_again() {
+    let temp = TempDir::new().expect("tempdir");
+    let world = world(&temp);
+    let session = "host-session-22";
+    let prompt = json!({
+        "hookEventName": "user_prompt_submit",
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": session,
+        "cwd": world.repo.display().to_string(),
+        "id": "evt-22",
+        "prompt": "We decided to keep the retry budget at three."
+    });
+    let hook = |host: &str| {
+        let output = kinbase(
+            &world,
+            &["hooks", "dispatch", host, "UserPromptSubmit"],
+            &[("GROK_SESSION_ID", Path::new(session))],
+            prompt.to_string().as_bytes(),
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let left = || {
+        let mut names: Vec<String> = fs::read_dir(pending_dir(&world))
+            .expect("pending")
+            .map(|entry| {
+                let name = entry.expect("entry").file_name();
+                name.into_string().expect("name")
+            })
+            .collect();
+        names.sort();
+        names
+    };
+    let token = &kinbase::hash::sha256_text(&format!("{session}\0evt-22"))[..24];
+    let receipt = vec![format!("{token}.done")];
+    hook("grok");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while left() != receipt {
+        assert!(std::time::Instant::now() < deadline, "{:?}", left());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    hook("claude");
+    assert_eq!(left(), receipt);
+    // The receipt says nothing, and goes when a prompt would.
+    let path = pending_dir(&world).join(&receipt[0]);
+    assert_eq!(fs::metadata(&path).expect("receipt").len(), 0);
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.set_modified(old))
+        .expect("aged");
+    let stop = json!({"session_id": session, "cwd": world.repo.display().to_string(),
+                      "hook_event_name": "Stop"});
+    kinbase(
+        &world,
+        &["hooks", "dispatch", "claude", "Stop", "--json"],
+        &[],
+        stop.to_string().as_bytes(),
+    );
+    assert_eq!(left(), Vec::<String>::new());
 }
 
 #[test]

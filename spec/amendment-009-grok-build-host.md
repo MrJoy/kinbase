@@ -37,7 +37,8 @@ prints. The change is additive. The ratified files are unchanged.
    > whose envelope has Grok Build's spelling of the event, and whose environment
    > names the envelope's session as the one Grok Build runs, records it as Grok
    > Build's, whichever host it was installed for. A prompt that both hooks bring is
-   > queued once. What Grok Build's agent asks a subagent is not the person's prompt
+   > queued once: an empty receipt, named by a digest of the session and event ids and
+   > kept for 24 hours, stands for one that is already recorded. What Grok Build's agent asks a subagent is not the person's prompt
    > and is not recorded.
    >
    > Grok Build passes on what a PreToolUse hook prints and drops what a

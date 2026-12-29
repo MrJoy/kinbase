@@ -2901,21 +2901,38 @@ fn kin_note(
 fn scan_kin_directory(source: &Path, repo: &Repository) -> Result<SourceScan, ContractError> {
     let mut scan = SourceScan::default();
     let tracked = crate::codebase::git(source, &["ls-files", "-z", "--", "."])?;
-    let private = std::fs::read_to_string(source.join("config")).is_ok_and(|text| {
-        text.lines().any(|line| {
-            line.split('#')
-                .next()
-                .and_then(|line| line.strip_prefix("audience:"))
-                .is_some_and(|value| value.trim().trim_matches(['"', '\'']) == "private")
-        })
-    });
+    let regular =
+        |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file());
+    // Markdown and snapshots carry no audience of their own, so they are taken
+    // only when the directory's settings, themselves in Git, name one.
+    let mut shared = false;
+    if tracked.split('\0').any(|name| name == "config") {
+        let path = source.join("config");
+        let settings = regular(&path)
+            .then(|| read_bounded(&path).ok())
+            .flatten()
+            .and_then(|bytes| String::from_utf8(bytes).ok());
+        if let Some(text) = settings {
+            let audiences: Vec<&str> = text
+                .lines()
+                .filter_map(|line| line.split('#').next()?.strip_prefix("audience:"))
+                .map(|value| value.trim().trim_matches(['"', '\'']))
+                .collect();
+            shared = !audiences.is_empty()
+                && audiences
+                    .iter()
+                    .all(|audience| matches!(*audience, "team" | "public"));
+        } else {
+            scan.skip("kindex: .kin/config cannot be read");
+            scan.withdrawn = Some(BTreeSet::new());
+        }
+    }
     let mut notes: Vec<(PathBuf, KindexNode)> = Vec::new();
     let mut edges: Vec<(String, String, String)> = Vec::new();
     for name in tracked.split('\0').filter(|name| !name.contains('/')) {
         let path = source.join(name);
-        let regular = std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file());
         // `config` and `kinbase.toml` are settings, and dotfiles are Git's.
-        if !regular || name.starts_with('.') || matches!(name, "config" | "kinbase.toml") {
+        if name.is_empty() || name.starts_with('.') || matches!(name, "config" | "kinbase.toml") {
             continue;
         }
         let snapshot = matches!(name, "index.json" | "code-map.json");
@@ -2924,11 +2941,18 @@ fn scan_kin_directory(source: &Path, repo: &Repository) -> Result<SourceScan, Co
             scan.skip("kindex: file is not one this adapter reads");
             continue;
         }
+        let unit = relative_to(&repo.root, &path);
+        // Git still lists it, so its notes were not removed: they are only out
+        // of reach, behind a link or missing from this working tree.
+        if !regular(&path) {
+            scan.skip(format!("kindex: {unit} cannot be read"));
+            scan.withdrawn = Some(BTreeSet::new());
+            continue;
+        }
         let bytes = read_bounded(&path)?;
         check_budget(&mut scan, bytes.len())?;
-        let unit = relative_to(&repo.root, &path);
         if snapshot || markdown {
-            if private {
+            if !shared {
                 scan.skip("kindex: audience is not team or public");
                 continue;
             }

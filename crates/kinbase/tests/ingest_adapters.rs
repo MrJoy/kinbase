@@ -1489,6 +1489,7 @@ fn a_kin_directory_is_indexed_and_kept_without_guessing_an_author() {
         "{\"title\":\"Wide logs\",\"content\":\"One log line a request.\",\"audience\":\"team\",\"type\":\"constraint\",\"tags\":\"a,b\"}\n",
     )
     .unwrap();
+    fs::write(kin.join("config"), "name: repo-a\naudience: team # ours\n").unwrap();
     fs::write(kin.join("README.md"), "# How we work\n\nAsk first.\n").unwrap();
     fs::write(
         kin.join("index.json"),
@@ -1531,7 +1532,10 @@ fn a_kin_directory_is_indexed_and_kept_without_guessing_an_author() {
     kin_shared(&repo, &[kin_note("n1", "Retries", "Retry once.")]);
     machine.ingest(&repo, "kindex", ".kin");
     let rows = kin_rows(&machine);
-    assert!(rows.contains_key("n1") && !rows.contains_key("n2"), "{rows:?}");
+    assert!(
+        rows.contains_key("n1") && !rows.contains_key("n2"),
+        "{rows:?}"
+    );
 }
 
 #[test]
@@ -1552,6 +1556,71 @@ fn a_kin_file_that_cannot_be_read_withdraws_nothing() {
     assert!(kin_rows(&machine).contains_key("n1"));
     let error = refusal(&machine, &repo, ".kin/README.md");
     assert!(error.contains("Ingest the `.kin` directory"), "{error}");
+}
+
+#[test]
+fn a_tracked_kin_file_out_of_reach_withdraws_nothing_until_git_drops_it() {
+    let machine = Machine::new();
+    let repo = machine.repository("repo-a", REPO_A);
+    let kin = repo.join(".kin");
+    kin_shared(&repo, &[kin_note("n1", "Retries", "Retry once.")]);
+    let rule = "{\"id\":\"n2\",\"title\":\"Logs\",\"content\":\"Wide.\",\"audience\":\"team\"}\n";
+    fs::write(kin.join("rules.jsonl"), rule).unwrap();
+    git(&repo, &["add", "-A"]);
+    machine.ingest(&repo, "kindex", ".kin");
+
+    let unread = "kindex: .kin/rules.jsonl cannot be read";
+    fs::remove_file(kin.join("rules.jsonl")).unwrap();
+    let missing = machine.ingest(&repo, "kindex", ".kin");
+    assert_eq!(missing["skipped_source_records"][unread], 1, "{missing}");
+    assert!(kin_rows(&machine).contains_key("n2"));
+    std::os::unix::fs::symlink("nowhere", kin.join("rules.jsonl")).unwrap();
+    let linked = machine.ingest(&repo, "kindex", ".kin");
+    assert_eq!(linked["skipped_source_records"][unread], 1, "{linked}");
+    assert!(kin_rows(&machine).contains_key("n2"));
+
+    git(&repo, &["rm", "-qf", "--cached", ".kin/rules.jsonl"]);
+    machine.ingest(&repo, "kindex", ".kin");
+    let rows = kin_rows(&machine);
+    assert!(
+        rows.contains_key("n1") && !rows.contains_key("n2"),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn a_kin_page_is_taken_only_when_a_tracked_config_shares_the_directory() {
+    let machine = Machine::new();
+    let repo = machine.repository("repo-a", REPO_A);
+    let kin = repo.join(".kin");
+    let page = ".kin/README.md";
+    kin_shared(&repo, &[kin_note("n1", "Retries", "Retry once.")]);
+    fs::write(kin.join("README.md"), "# How we work\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    fs::write(kin.join("config"), "audience: team\n").unwrap();
+    // The settings are not in Git, so they share nothing.
+    machine.ingest(&repo, "kindex", ".kin");
+    assert!(!kin_rows(&machine).contains_key(page));
+    fs::write(kin.join("config"), "name: repo-a\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    machine.ingest(&repo, "kindex", ".kin");
+    assert!(!kin_rows(&machine).contains_key(page));
+
+    fs::write(kin.join("config"), "audience: public\n").unwrap();
+    machine.ingest(&repo, "kindex", ".kin");
+    assert!(kin_rows(&machine).contains_key(page));
+    // Settings behind a link say nothing, so the page is neither read nor withdrawn.
+    fs::rename(kin.join("config"), repo.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink("../elsewhere", kin.join("config")).unwrap();
+    let linked = machine.ingest(&repo, "kindex", ".kin");
+    let unread = "kindex: .kin/config cannot be read";
+    assert_eq!(linked["skipped_source_records"][unread], 1, "{linked}");
+    assert!(kin_rows(&machine).contains_key(page));
+
+    fs::remove_file(kin.join("config")).unwrap();
+    fs::write(kin.join("config"), "audience: private\n").unwrap();
+    machine.ingest(&repo, "kindex", ".kin");
+    assert!(!kin_rows(&machine).contains_key(page));
 }
 
 #[test]

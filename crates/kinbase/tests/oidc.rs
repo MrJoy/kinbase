@@ -173,6 +173,111 @@ fn login_then_request_refreshes_once_and_reaches_the_store() {
     assert!(diag.get("at").is_some_and(|at| !at.is_null()));
 }
 
+/// A machine that has signed in but where no `repo init` has run: the signed
+/// snapshot it holds is its proof of time, and nothing has to write a clock
+/// into the private store for it. Before that snapshot there is no such proof.
+#[test]
+fn a_signed_in_machine_takes_its_clock_from_the_store_it_verified() {
+    let rig = Rig::boot(Cfg::oidc().certified());
+    let store = rig.home.join("personal/kinbase-personal.sqlite3");
+    let _ = fs::remove_file(rig.repo.join(".kin/local/proof-clock"));
+    let clocks = |statement: &str| {
+        rusqlite::Connection::open(&store)
+            .expect("private store")
+            .execute(statement, [])
+            .expect("clock rows")
+    };
+    assert!(clocks("DELETE FROM meta WHERE key LIKE 'proof-clock:%'") > 0);
+    let project = || {
+        let repo = rig.repo.display().to_string();
+        rig.run(
+            &[
+                "project",
+                "--repo",
+                &repo,
+                "--task",
+                "t",
+                "--decision",
+                "d",
+                "--json",
+            ],
+            None,
+        )
+    };
+    // The commands that write take the clock from the same place.
+    let repo = rig.repo.display().to_string();
+    let ticket = rig.repo.join("tickets.jsonl");
+    fs::write(
+        &ticket,
+        "{\"id\":\"ENG-1\",\"title\":\"Retries\",\"body\":\"The scheduler retries a failed job three times.\"}\n",
+    )
+    .expect("ticket");
+    let ticket = ticket.display().to_string();
+    let ingest = || {
+        rig.run(
+            &[
+                "ingest",
+                "issue_tracker",
+                &ticket,
+                "--repo",
+                &repo,
+                "--json",
+            ],
+            None,
+        )
+    };
+    let admit = || {
+        rig.run(
+            &[
+                "corpus", "admit", "--store", "codebase", "--repo", &repo, "--json",
+            ],
+            None,
+        )
+    };
+    for refused in [project(), ingest(), admit()] {
+        let why = stderr(&refused);
+        assert!(!refused.status.success(), "{}", stdout(&refused));
+        assert!(why.contains("no recorded proof clock"), "{why}");
+    }
+    ok(&rig.login(false));
+    let now = kinbase::time::proof_clock().as_of;
+    ok(&rig.run(
+        &["--json", "status", "--repo", &repo, "--as-of", &now],
+        None,
+    ));
+    let projected = project();
+    ok(&projected);
+    assert_eq!(
+        body(&projected)["as_of_source"],
+        "authority-snapshot:issued_at"
+    );
+    // What an installer asks to learn whether the machine is ready.
+    let signed_at = || {
+        let asked = rig.run(&["--json", "status", "--repo", &repo], None);
+        ok(&asked);
+        assert_eq!(body(&asked)["as_of_source"], "authority-snapshot:issued_at");
+        body(&asked)["as_of"].clone()
+    };
+    signed_at();
+    // A write may fetch a newer snapshot first, and is dated by that one.
+    let ingested = ingest();
+    ok(&ingested);
+    assert_eq!(
+        body(&ingested)["observations"][0]["observed_at"],
+        signed_at()
+    );
+    let admitted = admit();
+    ok(&admitted);
+    assert_eq!(body(&admitted)["admitted"], 1, "{}", stdout(&admitted));
+    let admitted = kinbase::store::read_events(&rig.repo.join(".kin")).expect("events");
+    let dated: Vec<Value> = admitted
+        .iter()
+        .filter(|event| event.statement.contains("scheduler retries"))
+        .map(|event| json!(event.asserted_at))
+        .collect();
+    assert_eq!(dated, [signed_at()]);
+}
+
 #[test]
 fn a_bad_callback_stores_nothing() {
     // mode, token-endpoint fault, login completes, marker in the callback response, error code

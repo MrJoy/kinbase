@@ -500,11 +500,9 @@ fn resolve_as_of(
         };
         match per_repo.or(store.meta("proof-clock:default")?) {
             Some(value) => crate::time::AsOf::recorded(value.trim()).map_err(as_of_error)?,
-            None => {
-                return Err(as_of_error(
-                    "no recorded proof clock is available; --as-of is required".to_owned(),
-                ))
-            }
+            None => crate::repository::snapshot_clock(launcher).ok_or_else(|| {
+                as_of_error("no recorded proof clock is available; --as-of is required".to_owned())
+            })?,
         }
     };
     // Omitted --as-of is the recorded proof clock (ruling R-1/C12). The

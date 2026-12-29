@@ -2574,6 +2574,7 @@ fn export_time(map: &Map<String, Value>) -> Option<String> {
 const KINDEX_EXPORT_REMEDY: &str = "Run `kin export --audience team --format jsonl > kindex-export.jsonl` in the repository and ingest that file.";
 
 /// One node as Kindex exported it.
+#[derive(PartialEq)]
 struct KindexNode {
     id: String,
     node_type: Option<String>,
@@ -2581,7 +2582,6 @@ struct KindexNode {
     content: Option<String>,
     metadata: Map<String, Value>,
     asserted_at: Option<String>,
-    path: PathBuf,
 }
 
 fn sqlite_files(source: &Path) -> Result<Vec<PathBuf>, ContractError> {
@@ -2680,7 +2680,6 @@ fn kindex_records(bytes: &[u8]) -> Result<Option<Vec<Map<String, Value>>>, Contr
 /// this adapter does not know says neither, so that node stays as it was.
 fn read_kindex_export(
     scan: &mut SourceScan,
-    path: &Path,
     records: Vec<Map<String, Value>>,
     nodes: &mut Vec<KindexNode>,
     edges: &mut Vec<(String, String, String)>,
@@ -2727,7 +2726,6 @@ fn read_kindex_export(
                 .into_iter()
                 .filter_map(text)
                 .find_map(|value| crate::time::normalize_foreign_time(&value)),
-            path: path.to_path_buf(),
             id,
         });
     }
@@ -2775,7 +2773,6 @@ fn read_kindex_sqlite(
             content: row.get(3).ok(),
             metadata: serde_json::from_slice(&payload).unwrap_or_default(),
             asserted_at: time_string(row.get::<_, String>(5).ok().as_deref()),
-            path: path.to_path_buf(),
         });
     }
     let mut statement = connection
@@ -2810,23 +2807,41 @@ fn scan_kindex(source: &Path, repo: &Repository) -> Result<SourceScan, ContractE
     let mut edges: Vec<(String, String, String)> = Vec::new();
     let sqlite = sqlite_files(source)?;
     let mut exports = 0usize;
+    let mut export = source.to_path_buf();
     for path in &sqlite {
+        let (known, linked) = (exported.len(), edges.len());
         read_kindex_sqlite(path, &mut exported, &mut edges)?;
         scan.unit_ids.insert(relative_to(&repo.root, path));
-    }
-    if sqlite.is_empty() {
-        for path in source_files(source)? {
-            let bytes = read_bounded(&path)?;
-            check_budget(&mut scan, bytes.len())?;
-            let Some(records) = kindex_records(&bytes)? else {
-                scan.skip("kindex: file is not a Kindex export");
-                continue;
-            };
+        // A backup copy says the same thing twice, so it is the same export.
+        let copy = exports == 1
+            && exported[..known] == exported[known..]
+            && edges[..linked] == edges[linked..];
+        if copy {
+            exported.truncate(known);
+            edges.truncate(linked);
+        } else {
             exports += 1;
-            scan.unit_ids.insert(relative_to(&repo.root, &path));
-            read_kindex_export(&mut scan, &path, records, &mut exported, &mut edges);
+            export.clone_from(path);
         }
     }
+    for path in source_files(source)? {
+        if sqlite.contains(&path) {
+            continue;
+        }
+        let bytes = read_bounded(&path)?;
+        check_budget(&mut scan, bytes.len())?;
+        let Some(records) = kindex_records(&bytes)? else {
+            scan.skip("kindex: file is not a Kindex export");
+            continue;
+        };
+        exports += 1;
+        scan.unit_ids.insert(relative_to(&repo.root, &path));
+        read_kindex_export(&mut scan, records, &mut exported, &mut edges);
+        export = path;
+    }
+    // Neither format says which notes it left out, so none is withdrawn for
+    // being missing.
+    scan.withdrawn.get_or_insert_with(BTreeSet::new);
     // An export carries no time of its own, so two of them cannot be ordered
     // and a note the newer one dropped would stand on the older one's word.
     if exports > 1 {
@@ -2860,7 +2875,7 @@ fn scan_kindex(source: &Path, repo: &Repository) -> Result<SourceScan, ContractE
         // saved under and where its text came from, never whether a person or
         // an agent wrote it. Reading an author out of those fields credited
         // agents' notes to people, at a person's standing.
-        let mut record = SourceRecord::new(&id, relative_to(&repo.root, &node.path));
+        let mut record = SourceRecord::new(&id, relative_to(&repo.root, &export));
         record.logical_key = format!("kindex:{id}");
         record.statement = statement_text.clone();
         record.atom_kind = match node_type.as_deref() {
@@ -2896,7 +2911,7 @@ fn scan_kindex(source: &Path, repo: &Repository) -> Result<SourceScan, ContractE
             }
             _ => {}
         }
-        record.origin = repo.origin_trust(&node.path);
+        record.origin = repo.origin_trust(&export);
         record
             .attributes
             .insert("node_type".to_owned(), json!(node_type));

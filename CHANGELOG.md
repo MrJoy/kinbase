@@ -63,7 +63,8 @@ Notable changes to Kinbase. Dates are UTC.
   refused, and a note whose status Kinbase does not know is left as it was.
   Notes marked for the organization (`org`) are skipped and counted, though a
   team export contains them. Two exports in one source, or one with an
-  unreadable record, are refused. The 0.36 SQLite export still works.
+  unreadable record, are refused. The 0.36 SQLite export still works, by the
+  same rules: it withdraws nothing by leaving it out.
 - A user turn the host's harness wrote is no longer recorded as the person's
   prompt. Claude Code delivers background-task notifications, subagent and
   peer hand-backs (with or without their `<agent-message>` envelope),

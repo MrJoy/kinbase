@@ -883,6 +883,50 @@ fn a_note_kindex_says_is_withdrawn_is_retired() {
 }
 
 #[test]
+fn a_directory_with_two_kindex_exports_is_refused_whatever_their_formats() {
+    let machine = Machine::new();
+    let repo = machine.repository("repo-a", REPO_A);
+    let notes = repo.join("notes");
+    fs::create_dir_all(&notes).unwrap();
+    fs::write(notes.join("export.jsonl"), KINDEX_EXPORT).unwrap();
+    machine.ingest(&repo, "kindex", "notes");
+    let before = kindex_rows(&machine);
+    let sqlite_export = |name: &str, statement: &str| {
+        rusqlite::Connection::open(notes.join(name))
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE nodes (id TEXT PRIMARY KEY, node_type TEXT, title TEXT,
+                     content TEXT, payload BLOB, created_at TEXT);
+                 CREATE TABLE edges (src TEXT, dst TEXT, relationship TEXT, reason TEXT);
+                 INSERT INTO nodes VALUES ('0000000000a4', 'decision', 'Retries', '{statement}',
+                     CAST('{{}}' AS BLOB), '2026-09-01T00:00:00.000Z');"
+            ))
+            .unwrap();
+    };
+    sqlite_export("a.sqlite3", "Retry failed webhooks twice.");
+    let error = refusal(&machine, &repo, "notes");
+    assert!(error.contains("2 Kindex exports"), "{error}");
+    assert_eq!(kindex_rows(&machine), before);
+    // Alone, the SQLite export leaves the other notes out. That is no more a
+    // withdrawal than it is in the format Kindex writes today.
+    fs::remove_file(notes.join("export.jsonl")).unwrap();
+    machine.ingest(&repo, "kindex", "notes");
+    let after = kindex_rows(&machine);
+    assert_eq!(after.len(), before.len());
+    assert!(after["0000000000a4"]["statement"]
+        .as_str()
+        .unwrap()
+        .contains("twice"));
+    // A copy that says the same is the same export. One that differs is not.
+    sqlite_export("b.sqlite3", "Retry failed webhooks twice.");
+    machine.ingest(&repo, "kindex", "notes");
+    sqlite_export("c.sqlite3", "Retry failed webhooks never.");
+    let error = refusal(&machine, &repo, "notes");
+    assert!(error.contains("2 Kindex exports"), "{error}");
+    assert_eq!(kindex_rows(&machine), after);
+}
+
+#[test]
 fn a_kindex_note_that_does_not_say_where_it_stands_is_never_withdrawn() {
     let machine = Machine::new();
     let repo = machine.repository("repo-a", REPO_A);

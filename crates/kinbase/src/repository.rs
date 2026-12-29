@@ -4434,7 +4434,7 @@ pub fn doctor(
         "company": {"configured": launcher.shared.company.is_some(), "url": launcher.shared.company.as_ref().map(|c| c.url.clone()), "env_endpoint_present": launcher.company_env_present},
         "codebase": {"initialized": repo.as_ref().is_some_and(|r| r.config.is_some())},
         "host": host,
-        "host_versions": {"codex": crate::hooks::host_version("codex", &launcher.shared.hosts), "claude": crate::hooks::host_version("claude", &launcher.shared.hosts), "supported_ranges": launcher.shared.hosts},
+        "host_versions": {"codex": crate::hooks::host_version("codex", &launcher.shared.hosts), "claude": crate::hooks::host_version("claude", &launcher.shared.hosts), "grok": crate::hooks::host_version("grok", &launcher.shared.hosts), "supported_ranges": launcher.shared.hosts},
         "hooks": hooks,
         "hooks_approval_required": hooks_approval_required,
         "sweep": sweep,

@@ -26,6 +26,13 @@ Notable changes to Kinbase. Dates are UTC.
   after the refusal no longer reopens the fan-out as pending. The refusal is local:
   its receipt carries `company_outcome`, which is `unknown` until a late answer shows
   Company committed the event, and then `committed` with Company's receipt.
+- Grok Build as a host: `kinbase hooks plan|install grok` writes
+  `hooks/kinbase.json` under `$GROK_HOME` or `~/.grok`, and `[hosts] grok_version`
+  bounds its version. A prompt is recorded as Grok Build's also when Grok Build
+  runs the hook in Claude Code's settings, and once when it runs both. Grok Build
+  drops what a hook says at the start of a session, so that context comes with the
+  session's first tool call. Its own transcripts can't be ingested yet. The spec
+  change is a candidate, amendment 009.
 
 - What people say to a Company comes back. A contribution waiting for a steward is
   returned by `GET /facts` and `GET /snapshot` as `contributions`, with status
@@ -93,6 +100,9 @@ Notable changes to Kinbase. Dates are UTC.
 
 ### Fixed
 
+- A hook that swept the prompt queue just as a worker took a prompt no longer
+  counts that worker as dead. It put the prompt back in the queue, where it waited
+  two minutes and spent one of its three attempts.
 - An observation submitted through Kindex (`kin kinbase submit` or its
   `kinbase_submit` tool) is ingested again. Kindex hands it over in a one-row SQLite
   file made for Kinbase, which Unreleased builds mistook for Kindex's own database

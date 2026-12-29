@@ -9,6 +9,7 @@ pub fn source_kind_is_supported(source_kind: &str) -> bool {
         source_kind,
         "codex_jsonl"
             | "claude_jsonl"
+            | "grok_jsonl"
             | "repo_code"
             | "repo_symbols"
             | "repo_tests"
@@ -261,7 +262,7 @@ pub fn atomize(
         // Host-session bytes are Personal by provenance. A paraphrase is still
         // Personal even when no canary string matches; it is never a shared
         // candidate without a separately derived Codebase observation.
-        "codex_jsonl" | "claude_jsonl" | "chat_thread" | "document" => {
+        "codex_jsonl" | "claude_jsonl" | "grok_jsonl" | "chat_thread" | "document" => {
             destinations.push("personal".to_owned());
         }
         "company" | "authority_answer" => {
@@ -321,7 +322,7 @@ pub fn atomize(
 
 pub fn provenance_taint(source_kind: &str) -> Option<Taint> {
     match source_kind {
-        "codex_jsonl" | "claude_jsonl" => Some(Taint::PersonalSession),
+        "codex_jsonl" | "claude_jsonl" | "grok_jsonl" => Some(Taint::PersonalSession),
         "company" | "authority_answer" | "chat_thread" | "document" => {
             Some(Taint::CompanyConfidential)
         }

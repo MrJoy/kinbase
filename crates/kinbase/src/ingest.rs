@@ -39,7 +39,8 @@ pub fn ingest(
     _classifier: Option<&crate::config::SharedClassifier>,
     json: bool,
 ) -> Result<(), ContractError> {
-    if !source_kind_is_supported(source_kind) {
+    // Grok Build's prompts come from its hooks; its transcripts are not read.
+    if !source_kind_is_supported(source_kind) || source_kind == "grok_jsonl" {
         return Err(ContractError::new(
             "CONFIG_INVARIANT",
             format!("unsupported source kind: {source_kind}"),
@@ -1380,7 +1381,7 @@ fn adopt_legacy_identities(
 
 pub fn store_for_source(source_kind: &str) -> crate::StoreKind {
     match source_kind {
-        "codex_jsonl" | "claude_jsonl" => crate::StoreKind::Personal,
+        "codex_jsonl" | "claude_jsonl" | "grok_jsonl" => crate::StoreKind::Personal,
         "company" | "authority_answer" => crate::StoreKind::Company,
         _ => crate::StoreKind::Codebase,
     }

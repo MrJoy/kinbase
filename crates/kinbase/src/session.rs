@@ -156,6 +156,11 @@ pub fn queue_hook_observation(
     {
         return Ok(None);
     }
+    // Nor is what Grok Build's agent asks a subagent: it names the kind of
+    // subagent with the prompt.
+    if host == "grok" && map.contains_key("subagentType") {
+        return Ok(None);
+    }
     let (Some(session), Some(prompt)) = (session, prompt) else {
         return record_hook_observation_as(host, map, None, repo);
     };
@@ -183,16 +188,30 @@ pub fn queue_hook_observation(
         "role": "user",
         "text": prompt,
         "observed_at": observed_at,
-        "source_kind": if host == "claude" { "claude_jsonl" } else { "codex_jsonl" }
+        "source_kind": source_kind_of_host(host)
     });
     let directory = pending_observations_dir();
     crate::paths::ensure_private_dir(&directory, "pending observations")?;
     sweep_pending(&directory);
-    let token: String = crate::crypto::random_token()
+    let mut token: String = crate::crypto::random_token()
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .take(24)
         .collect();
+    // Grok Build also runs the hooks in Claude Code's settings, so both of
+    // Kinbase's bring it the same prompt: the one that comes second leaves it
+    // to the worker that has it, and it is classified once.
+    let mut queue_lock = None;
+    if host == "grok" {
+        token = sha256_text(&format!("{session}\0{event_id}"))[..24].to_owned();
+        queue_lock = Some(crate::paths::lock_file(
+            &directory.with_file_name(".queue.lock"),
+            "prompt queue lock",
+        )?);
+        if queued_path(&directory, &token).exists() || working_path(&directory, &token).exists() {
+            return Ok(Some(event_id));
+        }
+    }
     let event = queued_path(&directory, &token);
     let mut line = crate::json::jcs_text(&record);
     line.push('\n');
@@ -211,6 +230,7 @@ pub fn queue_hook_observation(
         },
     )?;
     write_new_private_file(&event, line.as_bytes())?;
+    drop(queue_lock);
     if spawn_observe_worker(session, &event, repo) {
         return Ok(Some(event_id));
     }
@@ -374,6 +394,14 @@ fn sweep_pending(directory: &Path) {
         if working && meta.worker_pid.is_some_and(process_alive) {
             continue;
         }
+        // A worker takes the prompt first and writes its id after: one that
+        // has just been started and has no id yet is not a dead one.
+        if working
+            && meta.worker_pid.is_none()
+            && seconds_since(&meta.spawned_at) <= PENDING_STALE_SECONDS
+        {
+            continue;
+        }
         if seconds_since(&meta.queued_at) > PENDING_RETENTION_SECONDS {
             remove_pending(directory, &token);
             continue;
@@ -457,12 +485,7 @@ fn record_hook_observation_as(
                 format!("{}\0{event_id}\0{digest}", session.unwrap_or("hook")).as_bytes()
             )
         ),
-        source_kind: if host == "claude" {
-            "claude_jsonl"
-        } else {
-            "codex_jsonl"
-        }
-        .to_owned(),
+        source_kind: source_kind_of_host(host).to_owned(),
         source_identity: session
             .map(|session| format!("session:{session}"))
             .unwrap_or_else(|| "hook:UserPromptSubmit".to_owned()),
@@ -908,10 +931,20 @@ fn adopt_seen_prompt_ids(session: &str, records: &mut [Map<String, Value>]) {
 
 /// A host session token is caller-supplied and opaque.  Record it as active
 /// when it has not been seen before so Stop/SessionEnd can checkpoint it.
+/// The source kind of what a host's hooks report.
+fn source_kind_of_host(host: &str) -> &'static str {
+    match host {
+        "claude" => "claude_jsonl",
+        "grok" => "grok_jsonl",
+        _ => "codex_jsonl",
+    }
+}
+
 /// The host a session source kind comes from.
 fn host_of_source_kind(source_kind: &str) -> &'static str {
     match source_kind {
         "claude_jsonl" => "claude",
+        "grok_jsonl" => "grok",
         "codex_jsonl" => "codex",
         _ => "other",
     }
@@ -2543,6 +2576,7 @@ fn host_name(host: crate::HostKind) -> &'static str {
     match host {
         crate::HostKind::Codex => "codex",
         crate::HostKind::Claude => "claude",
+        crate::HostKind::Grok => "grok",
     }
 }
 

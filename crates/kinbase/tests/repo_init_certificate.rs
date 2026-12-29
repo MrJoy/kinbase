@@ -527,6 +527,88 @@ fn packet11_hooks_dispatch_returns_identical_canonical_facts_for_both_hosts() {
         kinbase::json::canonical_text(&codex["canonical_facts"]),
         kinbase::json::canonical_text(&claude["canonical_facts"])
     );
+
+    // Grok Build drops what a SessionStart hook prints, so the same facts come
+    // once, with the session's first tool call. It also runs Claude Code's hooks,
+    // and names the session it runs in their environment.
+    let in_grok = |host: &str, event: &str, session: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_kinbase"))
+            .current_dir(&repo)
+            .args(["hooks", "dispatch", host, event])
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("GROK_SESSION_ID", session)
+            .env_remove("KINBASE_COMPANY_URL")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn_alone()
+            .expect("spawn hooks dispatch");
+        let envelope = json!({
+            "hookEventName": "named_its_own_way",
+            "hook_event_name": event,
+            "session_id": session,
+            "cwd": repo.to_str().expect("repository path is UTF-8")
+        });
+        child
+            .stdin
+            .take()
+            .expect("hooks dispatch stdin")
+            .write_all(envelope.to_string().as_bytes())
+            .expect("write hooks dispatch stdin");
+        let output = child.wait_with_output().expect("run hooks dispatch");
+        assert!(
+            output.status.success(),
+            "{host} {event} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("hook output is UTF-8")
+    };
+    let kept = personal_root.join("start-context");
+    for (starts, calls) in [("grok", "grok"), ("claude", "claude"), ("grok", "claude")] {
+        assert_eq!(in_grok(starts, "SessionStart", "grok-1"), "");
+        let [file] = &fs::read_dir(&kept)
+            .expect("start context directory")
+            .map(|entry| entry.expect("start context").path())
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("one session has one start context");
+        };
+        let mode = fs::metadata(file)
+            .expect("start context")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(
+            in_grok(calls, "PreToolUse", "grok-2"),
+            "",
+            "another session"
+        );
+        let given: Value = serde_json::from_str(&in_grok(calls, "PreToolUse", "grok-1"))
+            .expect("first tool call gets one JSON object");
+        assert_eq!(given["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+        assert!(
+            given["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .expect("context is text")
+                .contains("logical_packet11_hook"),
+            "{given}"
+        );
+        assert_eq!(in_grok(calls, "PreToolUse", "grok-1"), "", "given once");
+    }
+    in_grok("grok", "SessionStart", "grok-1");
+    in_grok("grok", "SessionEnd", "grok-1");
+    assert_eq!(
+        in_grok("grok", "PreToolUse", "grok-1"),
+        "",
+        "the session is over"
+    );
+    assert_eq!(
+        fs::read_dir(&kept)
+            .expect("start context directory")
+            .count(),
+        0
+    );
 }
 #[allow(clippy::too_many_arguments)]
 fn packet11_project_fact(

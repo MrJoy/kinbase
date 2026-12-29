@@ -28,7 +28,7 @@ pub fn parse_or_exit() -> Cli {
             let json = args.iter().any(|arg| arg == "--json");
             let contract_error = usage_error(&args, error.to_string());
             let native_stop = args.starts_with(&["hooks".into(), "dispatch".into()])
-                && matches!(args.get(2).map(String::as_str), Some("codex" | "claude"))
+                && matches!(args.get(2).map(String::as_str), Some("codex" | "claude" | "grok"))
                 && args.get(3).is_some_and(|event| event == "Stop");
             print_error(json, &contract_error, native_stop);
             std::process::exit(contract_error.exit());
@@ -154,6 +154,7 @@ fn dispatch(json: bool, command: Command, native_stop: &mut bool) -> Result<(), 
                 host.map(|h| match h {
                     Host::Codex => "codex",
                     Host::Claude => "claude",
+                    Host::Grok => "grok",
                 }),
                 json,
             )
@@ -522,5 +523,6 @@ fn host_kind(host: Host) -> crate::HostKind {
     match host {
         Host::Codex => crate::HostKind::Codex,
         Host::Claude => crate::HostKind::Claude,
+        Host::Grok => crate::HostKind::Grok,
     }
 }

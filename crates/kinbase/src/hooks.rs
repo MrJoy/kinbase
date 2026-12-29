@@ -20,6 +20,9 @@ const HOOK_EVENTS: [&str; 6] = [
     "SessionEnd",
 ];
 
+/// As long as Claude Code gives a hook whose entry names no timeout.
+const GROK_HOOK_TIMEOUT_SECONDS: u64 = 60;
+
 pub fn dispatch(
     command: crate::command_types::HookCommand,
     json: bool,
@@ -69,18 +72,20 @@ fn host_name(host: crate::command_types::Host) -> &'static str {
     match host {
         crate::command_types::Host::Codex => "codex",
         crate::command_types::Host::Claude => "claude",
+        crate::command_types::Host::Grok => "grok",
     }
 }
 
 /// The host's user-level config file, and how to name it (relative to HOME
 /// when it lives there, absolute otherwise). Claude Code reads its settings
 /// from `$CLAUDE_CONFIG_DIR` and Codex from `$CODEX_HOME` when set; a hook
-/// written under HOME regardless was never read.
+/// written under HOME regardless was never read. Grok Build runs every file in
+/// `$GROK_HOME/hooks`, so Kinbase has one of its own there.
 fn host_config(host: &str) -> Result<(PathBuf, String), ContractError> {
-    let (variable, default_directory, file) = if host == "claude" {
-        ("CLAUDE_CONFIG_DIR", ".claude", "settings.json")
-    } else {
-        ("CODEX_HOME", ".codex", "config.toml")
+    let (variable, default_directory, file) = match host {
+        "claude" => ("CLAUDE_CONFIG_DIR", ".claude", "settings.json"),
+        "grok" => ("GROK_HOME", ".grok", "hooks/kinbase.json"),
+        _ => ("CODEX_HOME", ".codex", "config.toml"),
     };
     let home = user_home()?;
     let directory = match std::env::var_os(variable)
@@ -105,16 +110,16 @@ fn host_config(host: &str) -> Result<(PathBuf, String), ContractError> {
 }
 
 fn host_range(host: &str, ranges: &crate::config::SharedHosts) -> String {
-    if host == "claude" {
-        ranges.claude_version.clone()
-    } else {
-        ranges.codex_version.clone()
+    match host {
+        "claude" => ranges.claude_version.clone(),
+        "grok" => ranges.grok_version.clone(),
+        _ => ranges.codex_version.clone(),
     }
 }
 
 fn resolve_host_executable(host: &str) -> Result<PathBuf, ContractError> {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let executable_name = if host == "claude" { "claude" } else { "codex" };
+    let executable_name = host;
     for directory in std::env::split_paths(&path) {
         if directory.as_os_str().is_empty() {
             continue;
@@ -289,6 +294,7 @@ impl ScratchHome {
             .env("XDG_CACHE_HOME", self.root.join("cache"))
             .env("CODEX_HOME", self.root.join(".codex"))
             .env("CLAUDE_CONFIG_DIR", self.root.join(".claude"))
+            .env("GROK_HOME", self.root.join(".grok"))
             .env_remove("KINBASE_COMPANY_URL")
             .stdin(std::process::Stdio::null());
     }
@@ -352,7 +358,7 @@ fn planned_config_content(
     destination: &Path,
     program: &str,
 ) -> Result<String, ContractError> {
-    // Claude settings and Codex hooks.json share one nested format.
+    // Claude settings, Codex hooks.json and Grok Build share one nested format.
     if destination.extension().is_some_and(|extension| extension == "json") {
         let bytes = render_claude_settings(destination, host, program)?;
         String::from_utf8(bytes)
@@ -612,7 +618,11 @@ fn render_claude_settings(
     host: &str,
     program: &str,
 ) -> Result<Vec<u8>, ContractError> {
-    let label = if host == "claude" { "Claude settings" } else { "Codex hooks.json" };
+    let label = match host {
+        "claude" => "Claude settings",
+        "grok" => "Grok Build hooks",
+        _ => "Codex hooks.json",
+    };
     let mut document: Value = if path.exists() {
         let bytes = std::fs::read(path).map_err(io_error)?;
         // The user's settings file is their document, not a Kinbase record:
@@ -666,7 +676,13 @@ fn render_claude_settings(
                 .and_then(Value::as_array)
                 .is_none_or(|handlers| !handlers.is_empty())
         });
-        entries.push(json!({"hooks": [{"type": "command", "command": command}]}));
+        let mut handler = json!({"type": "command", "command": command});
+        if host == "grok" {
+            // Grok Build ends a hook after five seconds, and a SessionEnd hook
+            // after less, unless its entry says otherwise.
+            handler["timeout"] = json!(GROK_HOOK_TIMEOUT_SECONDS);
+        }
+        entries.push(json!({"hooks": [handler]}));
     }
     // Written back as the user's document (their strings and numbers kept,
     // key order preserved), not collapsed into one canonical record line.
@@ -703,7 +719,6 @@ fn dispatch_event(
     json: bool,
     native_stop: &mut bool,
 ) -> Result<(), ContractError> {
-    let host = host_name(host_arg);
     let mut stdin = Vec::new();
     std::io::stdin().read_to_end(&mut stdin).map_err(|error| {
         ContractError::invariant(format!("host hook stdin is unreadable: {error}"))
@@ -729,6 +744,7 @@ fn dispatch_event(
                 )
             })?
     };
+    let host = if run_by_grok(&map) { "grok" } else { host_name(host_arg) };
     let event_type = if supported_event(event) {
         event.to_owned()
     } else {
@@ -743,7 +759,7 @@ fn dispatch_event(
         return Err(ContractError::degraded(
             "UNSUPPORTED_HOST_VERSION",
             format!("unsupported host event: {event_type}"),
-            "Use a ratified Codex or Claude native envelope.",
+            "Use a native envelope of Codex, Claude or Grok Build.",
         ));
     }
     *native_stop = !json && event_type == "Stop";
@@ -995,6 +1011,16 @@ fn dispatch_event(
         println!("{}", crate::json::jcs_text(&response));
         return Ok(());
     }
+    if host == "grok" {
+        let session = map.get("session_id").and_then(Value::as_str).unwrap_or_default();
+        if let Some(output) = grok_context(&event_type, session, &cwd, &bounded)? {
+            std::io::stdout()
+                .write_all(&output)
+                .and_then(|_| std::io::stdout().flush())
+                .map_err(io_error)?;
+        }
+        return admission_failure.map_or(Ok(()), Err);
+    }
     let output = match host_context_event(&event_type) {
         // The host adds a context hook's output to the model's context: it
         // gets the evidence in the host's own shape, and nothing at all when
@@ -1022,6 +1048,81 @@ fn host_context_event(event_type: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+
+/// Whether Grok Build runs this hook. It also runs the hooks in Claude Code's
+/// settings, with an envelope that has its own spelling of the event beside
+/// theirs, and puts the session into every hook's environment.
+fn run_by_grok(map: &Map<String, Value>) -> bool {
+    map.contains_key("hookEventName")
+        && map
+            .get("session_id")
+            .and_then(Value::as_str)
+            .is_some_and(|session| {
+                std::env::var("GROK_SESSION_ID").is_ok_and(|running| running == session)
+            })
+}
+
+/// What a hook tells Grok Build. It drops the output of a SessionStart hook and
+/// passes on that of a PreToolUse hook, so what the start found is kept and
+/// given once, with the session's first tool call. Kept under the Personal
+/// root, named by a digest: a session id is the host's text, not a path.
+fn grok_context(
+    event_type: &str,
+    session: &str,
+    cwd: &Path,
+    evidence: &BoundedEvidence,
+) -> Result<Option<Vec<u8>>, ContractError> {
+    if session.is_empty() {
+        return Ok(None);
+    }
+    let directory = crate::store::store_root(crate::StoreKind::Personal, cwd).join("start-context");
+    let kept = directory.join(format!("{}.json", crate::hash::sha256_text(session)));
+    match event_type {
+        "SessionStart" => {
+            // What a session that ended without a SessionEnd left behind.
+            for entry in std::fs::read_dir(&directory).into_iter().flatten().flatten() {
+                let old = entry
+                    .metadata()
+                    .and_then(|metadata| metadata.modified())
+                    .is_ok_and(|at| {
+                        at.elapsed().is_ok_and(|age| age.as_secs() > START_CONTEXT_SECONDS)
+                    });
+                if old {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+            match host_context_output("PreToolUse", evidence) {
+                Some(output) => {
+                    crate::paths::ensure_private_dir(&directory, "start context")?;
+                    crate::paths::write_atomic(&kept, output.as_bytes(), 0o600, false)?;
+                }
+                None => {
+                    let _ = std::fs::remove_file(&kept);
+                }
+            }
+            Ok(None)
+        }
+        "PreToolUse" => {
+            // Tool calls run side by side, and so can a copy of this hook in
+            // Claude Code's settings: whoever renames the file gives it.
+            let taken = directory.join(format!("{}.taken", crate::crypto::random_token()));
+            if std::fs::rename(&kept, &taken).is_err() {
+                return Ok(None);
+            }
+            let output = std::fs::read(&taken).map_err(io_error);
+            let _ = std::fs::remove_file(&taken);
+            output.map(Some)
+        }
+        "SessionEnd" => {
+            let _ = std::fs::remove_file(&kept);
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// How long the start context of a session that calls no tool is kept.
+const START_CONTEXT_SECONDS: u64 = 24 * 3600;
 
 /// The evidence one host call may carry, within the projection ceiling
 /// (32 items / 128 KiB, verification.md): unknowns first, so a caveat is not
@@ -1481,12 +1582,19 @@ pub fn hook_state(host: &str, ranges: &crate::config::SharedHosts) -> Value {
     }
 }
 
-/// Every ratified host's hook state, for `doctor`.
+/// Every ratified host's hook state, for `doctor`, and Grok Build's where it
+/// is in use: nobody else needs its hooks.
 pub fn doctor_report(ranges: &crate::config::SharedHosts) -> Value {
-    json!({
+    let mut report = json!({
         "codex": hook_state("codex", ranges),
         "claude": hook_state("claude", ranges)
-    })
+    });
+    let in_use = host_config("grok")
+        .is_ok_and(|(path, _)| path.ancestors().nth(2).is_some_and(Path::is_dir));
+    if in_use {
+        report["grok"] = hook_state("grok", ranges);
+    }
+    report
 }
 
 /// Whether every planned event has this program's own dispatcher, judged by

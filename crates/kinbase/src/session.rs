@@ -1037,8 +1037,6 @@ fn adopt_seen_prompt_ids(session: &str, records: &mut [Map<String, Value>]) {
     }
 }
 
-/// A host session token is caller-supplied and opaque.  Record it as active
-/// when it has not been seen before so Stop/SessionEnd can checkpoint it.
 /// The source kind of what a host's hooks report.
 fn source_kind_of_host(host: &str) -> &'static str {
     match host {
@@ -1058,6 +1056,8 @@ fn host_of_source_kind(source_kind: &str) -> &'static str {
     }
 }
 
+/// A host session token is caller-supplied and opaque.  Record it as active
+/// when it has not been seen before so Stop/SessionEnd can checkpoint it.
 fn ensure_session_record(session: &str, host: &str) -> Result<(), ContractError> {
     if personal_records("sessions.jsonl")
         .into_iter()

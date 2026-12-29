@@ -38,7 +38,8 @@ Notable changes to Kinbase. Dates are UTC.
   bounds its version. A prompt is recorded as Grok Build's also when Grok Build
   runs the hook in Claude Code's settings, and once when it runs both. Grok Build
   drops what a hook says at the start of a session, so that context comes with the
-  session's first tool call. Its own transcripts can't be ingested yet. The spec
+  session's first tool call, kept within the 10,000 characters Grok Build takes from a
+  hook. Its own transcripts can't be ingested yet. The spec
   change is a candidate, amendment 009.
 
 - What people say to a Company comes back. A contribution waiting for a steward is

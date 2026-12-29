@@ -1336,6 +1336,7 @@ fn session_start(
         &crate::time::AsOf {
             as_of: clock,
             as_of_source: "recorded-proof-clock".to_owned(),
+            follows_snapshot: false,
         },
     );
     let clock = resolved_as_of.as_of.clone();

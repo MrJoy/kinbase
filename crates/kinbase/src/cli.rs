@@ -281,6 +281,13 @@ fn dispatch(json: bool, command: Command, native_stop: &mut bool) -> Result<(), 
             let repo = repo
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
             let as_of = resolve_as_of(&launcher, &repo, as_of.as_deref())?;
+            // It advances to the snapshot by itself, but only asks for a newer
+            // one when the cached one has aged.
+            let as_of = if as_of.follows_snapshot {
+                crate::repository::RepoContext::load_online(launcher.clone(), &repo, &as_of)?.1
+            } else {
+                as_of
+            };
             crate::projector::run(
                 &launcher,
                 &repo,
@@ -468,12 +475,13 @@ fn resolve_as_of(
     repo_path: &Path,
     explicit: Option<&str>,
 ) -> Result<crate::time::AsOf, ContractError> {
-    if let Some(text) = explicit {
+    let snapshot = explicit == Some("snapshot");
+    if let Some(text) = explicit.filter(|_| !snapshot) {
         return crate::time::AsOf::explicit(text).map_err(|message| {
             ContractError::new(
                 "CONFIG_INVARIANT",
                 message,
-                "Pass --as-of as RFC 3339 UTC with millisecond precision, e.g. 2026-09-07T12:00:00.000Z.",
+                "Pass --as-of as RFC 3339 UTC with millisecond precision, e.g. 2026-09-07T12:00:00.000Z, or as `snapshot`.",
                 false,
                 crate::error::ExitCode::Refused,
             )
@@ -507,8 +515,16 @@ fn resolve_as_of(
         }
     };
     // Omitted --as-of is the recorded proof clock (ruling R-1/C12). The
-    // projector and hook advance to the signed snapshot on their own.
-    Ok(recorded)
+    // projector and hook advance to the signed snapshot on their own, and
+    // `--as-of snapshot` asks for the same instant.
+    Ok(if snapshot {
+        crate::time::AsOf {
+            follows_snapshot: true,
+            ..crate::repository::advance_as_of(launcher, &recorded)
+        }
+    } else {
+        recorded
+    })
 }
 
 fn store_to_kind(store: Store) -> crate::StoreKind {

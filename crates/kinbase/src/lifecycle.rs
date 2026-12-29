@@ -201,11 +201,15 @@ fn limit(message: &str) -> ContractError {
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>, ContractError> {
+    read_bounded_to(path, MAX_FILE_BYTES)
+}
+
+fn read_bounded_to(path: &Path, limit: usize) -> Result<Vec<u8>, ContractError> {
     let metadata = std::fs::metadata(path).map_err(io_error)?;
-    if metadata.len() as usize > MAX_FILE_BYTES {
+    if metadata.len() as usize > limit {
         return Err(ContractError::new(
             "LIMIT_EXCEEDED",
-            format!("source file exceeds the {MAX_FILE_BYTES}-byte bound"),
+            format!("source file exceeds the {limit}-byte bound"),
             "Split the source into bounded adapter batches.",
             false,
             crate::error::ExitCode::Refused,
@@ -2625,10 +2629,14 @@ pub fn is_kindex_export_source(source: &Path) -> bool {
     if is_kin_directory(source) {
         return false;
     }
-    if source.is_file()
-        && read_bounded(source).is_ok_and(|bytes| !matches!(kindex_records(&bytes), Ok(None)))
-    {
-        return true;
+    if source.is_file() {
+        match read_bounded_to(source, MAX_DIRECTORY_BYTES) {
+            Ok(bytes) if !matches!(kindex_records(&bytes), Ok(None)) => return true,
+            // No signed event is this large, so this adapter's bound is the
+            // one to report.
+            Err(error) if error.code == "LIMIT_EXCEEDED" => return true,
+            _ => {}
+        }
     }
     sqlite_files(source)
         .map(|files| !files.is_empty())
@@ -3217,7 +3225,14 @@ fn scan_kindex(source: &Path, repo: &Repository) -> Result<SourceScan, ContractE
         if sqlite.contains(&path) {
             continue;
         }
-        let bytes = read_bounded(&path)?;
+        // One export file holds a whole graph and cannot be split, so it has
+        // the bound a directory has.
+        let bytes = read_bounded_to(&path, MAX_DIRECTORY_BYTES).map_err(|mut error| {
+            if error.code == "LIMIT_EXCEEDED" {
+                error.remediation = "Export fewer notes: archive what no longer stands, then run `kin export` again.".to_owned();
+            }
+            error
+        })?;
         check_budget(&mut scan, bytes.len())?;
         let Some(records) = kindex_records(&bytes)? else {
             scan.skip("kindex: file is not a Kindex export");
@@ -3309,6 +3324,11 @@ fn record_kindex_nodes(
             "id": id, "node_type": node_type, "title": title, "content": statement_text,
             "payload": metadata
         }));
+        // The export may be larger than one source body; no note in it may be.
+        if record.content.len() > MAX_FILE_BYTES {
+            scan.skip("kindex: note is over the 1 MiB source bound");
+            continue;
+        }
         record.confidence = 8_000;
         record.asserted_at = node.asserted_at;
         record.effective_until = kindex_horizon(&metadata);

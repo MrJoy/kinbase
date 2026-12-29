@@ -520,6 +520,32 @@ impl RepoContext {
         })
     }
 
+    /// [`Self::load`] online, with the instant to reduce at. An `as_of` that
+    /// follows the snapshot moves to the one this load stored, and trust is
+    /// resolved again there: what the newer snapshot brought was not yet in
+    /// effect at the older instant.
+    pub fn load_online(
+        launcher: Launcher,
+        repo_path: &Path,
+        as_of: &crate::time::AsOf,
+    ) -> Result<(Self, crate::time::AsOf), ContractError> {
+        let mut context = Self::load(launcher, repo_path, true, Some(&as_of.as_of))?;
+        if !as_of.follows_snapshot {
+            return Ok((context, as_of.clone()));
+        }
+        let latest = advance_as_of(&context.launcher, as_of);
+        if latest.as_of != as_of.as_of {
+            let trust = build_trust(&context.launcher, &context.repo, false, Some(&latest.as_of))?;
+            context.trust = TrustContext {
+                company_query_attempted: context.trust.company_query_attempted,
+                company_reachable: context.trust.company_reachable,
+                company_connect_seconds: context.trust.company_connect_seconds,
+                ..trust
+            };
+        }
+        Ok((context, latest))
+    }
+
     /// Every stored event, loaded and verified on first use. A context lives
     /// for one command, and no command writes events through it.
     pub fn load_events(&self) -> Result<&(Vec<LoadedEvent>, LoadCounts), ContractError> {
@@ -1650,6 +1676,7 @@ pub fn snapshot_clock(launcher: &Launcher) -> Option<crate::time::AsOf> {
     Some(crate::time::AsOf {
         as_of: crate::time::recorded_with_offset(&instant).ok()?,
         as_of_source: "authority-snapshot:issued_at".to_owned(),
+        follows_snapshot: false,
     })
 }
 
@@ -2939,7 +2966,7 @@ pub fn status(
     // is held for the whole report so it never straddles a writer's journal
     // transition (writers advance between reads, never under one).
     let _generation_read = Repository::shared_generation_lock(repo_path)?;
-    let context = RepoContext::load(launcher, repo_path, true, Some(&as_of.as_of))?;
+    let (context, as_of) = &RepoContext::load_online(launcher, repo_path, as_of)?;
     let (view, counts, references) = if context.repo.config.is_some() {
         context.current_view(&as_of.as_of, None)?
     } else {
@@ -4476,7 +4503,7 @@ pub fn fsck(
     json_output: bool,
 ) -> Result<(), ContractError> {
     let started = std::time::Instant::now();
-    let context = RepoContext::load(launcher, repo_path, true, Some(&as_of.as_of))?;
+    let (context, as_of) = &RepoContext::load_online(launcher, repo_path, as_of)?;
     let repo = &context.repo;
     if repo.config.is_none() {
         let result = json!({"status": "unverified", "event_count": 0, "full": full, "reason": "repo-uninitialized", "as_of": as_of.as_of, "as_of_source": as_of.as_of_source, "admitted_paths": [], "foreign_paths": [], "unknowns": []});

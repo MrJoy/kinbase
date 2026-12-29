@@ -1,6 +1,8 @@
 use clap::{Subcommand, ValueEnum};
 use std::path::PathBuf;
 
+const AS_OF_HELP: &str = "RFC 3339 UTC millisecond reducer instant, or `snapshot` for the later of the recorded proof clock and the newest authority snapshot, once the Company has been asked for it; defaults to the recorded proof clock";
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
     #[command(subcommand)]
@@ -12,10 +14,7 @@ pub enum Command {
     Status {
         #[arg(long)]
         repo: Option<PathBuf>,
-        #[arg(
-            long = "as-of",
-            help = "Explicit RFC 3339 UTC millisecond reducer instant; defaults to the recorded proof clock"
-        )]
+        #[arg(long = "as-of", help = AS_OF_HELP)]
         as_of: Option<String>,
     },
     Doctor {
@@ -56,7 +55,7 @@ pub enum Command {
         repo: Option<PathBuf>,
         #[arg(long)]
         full: bool,
-        #[arg(long = "as-of")]
+        #[arg(long = "as-of", help = AS_OF_HELP)]
         as_of: Option<String>,
     },
     Explain {
@@ -65,7 +64,7 @@ pub enum Command {
         repo: Option<PathBuf>,
         #[arg(long)]
         decision: String,
-        #[arg(long = "as-of")]
+        #[arg(long = "as-of", help = AS_OF_HELP)]
         as_of: Option<String>,
         #[arg(long)]
         authority_cursor: Option<u64>,
@@ -97,7 +96,7 @@ pub enum Command {
         /// is evidence for every service, not only for itself.
         #[arg(long = "evidence-repo")]
         evidence_repos: Vec<PathBuf>,
-        #[arg(long = "as-of")]
+        #[arg(long = "as-of", help = AS_OF_HELP)]
         as_of: Option<String>,
     },
     #[command(subcommand)]
@@ -172,7 +171,7 @@ pub enum CorpusCommand {
         store: Store,
         #[arg(long)]
         repo: Option<PathBuf>,
-        #[arg(long = "as-of")]
+        #[arg(long = "as-of", help = AS_OF_HELP)]
         as_of: Option<String>,
         #[arg(long)]
         reducer_version: Option<u64>,

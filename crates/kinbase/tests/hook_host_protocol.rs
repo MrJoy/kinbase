@@ -227,26 +227,21 @@ fn install_keeps_a_settings_file_with_floats_and_multi_line_commands() {
 fn a_refired_stop_does_not_checkpoint_again() {
     let temp = TempDir::new().expect("tempdir");
     let world = world(&temp);
-    for (host, flag) in [("claude", "stop_hook_active"), ("grok", "stopHookActive")] {
-        let mut stop = json!({
-            "session_id": "host-session-9",
-            "cwd": world.repo.display().to_string(),
-            "hook_event_name": "Stop"
-        });
-        stop[flag] = json!(true);
-        let output = kinbase(
-            &world,
-            &["hooks", "dispatch", host, "Stop"],
-            &[],
-            stop.to_string().as_bytes(),
-        );
-        assert!(output.status.success(), "{host}");
-        assert!(output.stdout.is_empty(), "{host}");
-        assert!(
-            !world.personal.join("session-checkpoints.jsonl").exists(),
-            "{host}"
-        );
-    }
+    let stop = json!({
+        "session_id": "host-session-9",
+        "cwd": world.repo.display().to_string(),
+        "hook_event_name": "Stop",
+        "stop_hook_active": true
+    });
+    let output = kinbase(
+        &world,
+        &["hooks", "dispatch", "claude", "Stop"],
+        &[],
+        stop.to_string().as_bytes(),
+    );
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(!world.personal.join("session-checkpoints.jsonl").exists());
 }
 
 #[test]
@@ -290,6 +285,23 @@ fn a_prompt_reaches_the_sessions_checkpoint() {
 
     let mut stop = base.clone();
     stop["hook_event_name"] = json!("Stop");
+    // With work waiting, a Stop the host fired again still leaves it alone.
+    for (host, flag) in [("claude", "stop_hook_active"), ("grok", "stopHookActive")] {
+        let mut again = stop.clone();
+        again[flag] = json!(true);
+        let output = kinbase(
+            &world,
+            &["hooks", "dispatch", host, "Stop", "--json"],
+            &[],
+            again.to_string().as_bytes(),
+        );
+        assert!(output.status.success(), "{host}");
+        assert!(
+            output.stdout.is_empty(),
+            "{host}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
     let receipt = ok(&kinbase(
         &world,
         &["hooks", "dispatch", "claude", "Stop", "--json"],

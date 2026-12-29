@@ -174,6 +174,18 @@ pub fn ingest(
         && source_available
         && !crate::lifecycle::is_kindex_export_source(source)
         && (source.join("events").is_dir() || source.is_file());
+    if kin_events_intake
+        && source.is_file()
+        && source_canonical
+            .parent()
+            .is_some_and(crate::lifecycle::is_kin_directory)
+    {
+        return Err(ContractError::refused(
+            "CONFIG_INVARIANT",
+            "the source is one file of a `.kin/` directory",
+            "Ingest the `.kin` directory, which is one source.",
+        ));
+    }
     let mut quarantine_records: Vec<NativeRecord> = Vec::new();
     let mut scan = if !source_available {
         if prior_observations.is_empty() {
@@ -230,6 +242,24 @@ pub fn ingest(
             unit.reducer_owned = true;
             scan.unit_ids.insert(".kin/events".to_owned());
             scan.records.push(unit);
+        }
+        if crate::lifecycle::is_kin_directory(source) {
+            // The unsigned notes beside the signed events.
+            let notes = crate::lifecycle::scan(
+                source_kind,
+                source,
+                &discovered_repository,
+                &now,
+                checkpoint,
+            )?;
+            scan.source_digest =
+                sha256_bytes(format!("{}\n{}", scan.source_digest, notes.source_digest).as_bytes());
+            scan.bytes_read += notes.bytes_read;
+            scan.unit_ids.extend(notes.unit_ids);
+            scan.records.extend(notes.records);
+            scan.skipped = notes.skipped;
+            scan.withdrawn = notes.withdrawn;
+            scan.narrowed_view = notes.narrowed_view;
         }
         scan
     } else {
@@ -313,6 +343,7 @@ pub fn ingest(
     let mut revocation_observed_count = 0;
     let mut reported: Vec<Observation> = Vec::new();
     let mut observation_count = 0usize;
+    let mut signed_event_count = 0usize;
     let mut skipped = 0usize;
     let mut present_native_ids: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
@@ -657,6 +688,7 @@ pub fn ingest(
         }
         private.insert_observation(&fresh)?;
         observation_count += 1;
+        signed_event_count += usize::from(record.reducer_owned);
         let observation_value = serde_json::to_value(&fresh)
             .map_err(|error| ContractError::internal(error.to_string()))?;
         crate::store::append_record(
@@ -801,8 +833,7 @@ pub fn ingest(
         }
     }
     let fact_count = derived_facts.len();
-    let manifest_publication = if kin_events_intake
-        && observation_count > 0
+    let manifest_publication = if signed_event_count > 0
         && crate::repository::committed_event_count(repo)? > 0
     {
         Some(crate::repository::publish_manifest_value(launcher, repo)?)

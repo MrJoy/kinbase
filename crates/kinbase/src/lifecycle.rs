@@ -2595,8 +2595,20 @@ fn sqlite_files(source: &Path) -> Result<Vec<PathBuf>, ContractError> {
         .collect())
 }
 
+/// True for the directory a repository carries its shared knowledge in.
+pub fn is_kin_directory(source: &Path) -> bool {
+    source.is_dir()
+        && source
+            .canonicalize()
+            .is_ok_and(|path| path.file_name().is_some_and(|name| name == ".kin"))
+}
+
 /// True when the source is an export for this adapter, not signed events.
 pub fn is_kindex_export_source(source: &Path) -> bool {
+    // A database under `.kin/local/` is Kindex's own and is never looked at.
+    if is_kin_directory(source) {
+        return false;
+    }
     if source.is_file()
         && read_bounded(source).is_ok_and(|bytes| !matches!(kindex_records(&bytes), Ok(None)))
     {
@@ -2789,6 +2801,235 @@ fn read_kindex_sqlite(
     Ok(())
 }
 
+/// The notes in one `.kin/` file: `knowledge.json` (Kindex's older form, an
+/// object of records), or a `.jsonl` file, which people and agents also write by
+/// hand. None when a line cannot be read, because it may have been any note.
+fn kin_records(path: &Path, bytes: &[u8]) -> Option<Vec<Map<String, Value>>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let objects = |values: Vec<Value>| {
+        values
+            .into_iter()
+            .map(|value| value.as_object().cloned())
+            .collect()
+    };
+    if path
+        .extension()
+        .is_some_and(|extension| extension == "jsonl")
+    {
+        let lines = text.split('\n').filter(|line| !line.trim().is_empty());
+        return objects(
+            lines
+                .map(serde_json::from_str)
+                .collect::<Result<_, _>>()
+                .ok()?,
+        );
+    }
+    let document: Value = serde_json::from_str(text).ok()?;
+    objects(document["records"].as_object()?.values().cloned().collect())
+}
+
+/// One note in a `.kin/` file, or why this adapter does not take it. A note a
+/// person or an agent wrote by hand may have no ID, so its file and title name it.
+fn kin_note(
+    unit: &str,
+    record: Map<String, Value>,
+    edges: &mut Vec<(String, String, String)>,
+) -> Result<KindexNode, &'static str> {
+    let text = |key: &str| {
+        record
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned)
+    };
+    let title = text("title");
+    if title.is_none() && text("content").is_none() {
+        return Err("kindex: record is not a note");
+    }
+    if !matches!(text("audience").as_deref(), Some("team" | "public")) {
+        return Err("kindex: audience is not team or public");
+    }
+    if !matches!(
+        text("status").as_deref(),
+        None | Some("active" | "open-question")
+    ) {
+        return Err("kindex: node is not active");
+    }
+    let id = match (text("id"), &title) {
+        (Some(id), _) => id,
+        (None, Some(title)) => format!("{unit}#{title}"),
+        (None, None) => return Err("kindex: note has neither an ID nor a title"),
+    };
+    let mut metadata = record.clone();
+    for key in ["id", "type", "title", "content"] {
+        metadata.remove(key);
+    }
+    if let Some(end) = record
+        .get("verification")
+        .and_then(|value| value["invalid_at"].as_str())
+    {
+        let end = crate::time::normalize_foreign_time(end)
+            .ok_or("kindex: note stopped holding at a time that cannot be read")?;
+        metadata.insert("effective_until".to_owned(), json!(end));
+    }
+    for edge in record
+        .get("connections")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let (Some(to), Some(kind)) = (edge["target"].as_str(), edge["type"].as_str()) {
+            edges.push((id.clone(), to.to_owned(), kind.to_owned()));
+        }
+    }
+    Ok(KindexNode {
+        node_type: text("type"),
+        title,
+        content: text("content"),
+        metadata,
+        asserted_at: text("updated_at")
+            .and_then(|value| crate::time::normalize_foreign_time(&value)),
+        id,
+    })
+}
+
+/// Read what a repository's `.kin/` says besides signed events: Kindex's shared
+/// notes, the Markdown and JSONL notes beside them, and the snapshots it
+/// generates from the code. Only files Git tracks count, because those are what
+/// the repository shares. Everything under `.kin/local/` and the other
+/// directories stays unread, and no file is changed.
+fn scan_kin_directory(source: &Path, repo: &Repository) -> Result<SourceScan, ContractError> {
+    let mut scan = SourceScan::default();
+    let tracked = crate::codebase::git(source, &["ls-files", "-z", "--", "."])?;
+    let private = std::fs::read_to_string(source.join("config")).is_ok_and(|text| {
+        text.lines().any(|line| {
+            line.split('#')
+                .next()
+                .and_then(|line| line.strip_prefix("audience:"))
+                .is_some_and(|value| value.trim().trim_matches(['"', '\'']) == "private")
+        })
+    });
+    let mut notes: Vec<(PathBuf, KindexNode)> = Vec::new();
+    let mut edges: Vec<(String, String, String)> = Vec::new();
+    for name in tracked.split('\0').filter(|name| !name.contains('/')) {
+        let path = source.join(name);
+        let regular = std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file());
+        // `config` and `kinbase.toml` are settings, and dotfiles are Git's.
+        if !regular || name.starts_with('.') || matches!(name, "config" | "kinbase.toml") {
+            continue;
+        }
+        let snapshot = matches!(name, "index.json" | "code-map.json");
+        let markdown = name.ends_with(".md");
+        if !(snapshot || markdown || name == "knowledge.json" || name.ends_with(".jsonl")) {
+            scan.skip("kindex: file is not one this adapter reads");
+            continue;
+        }
+        let bytes = read_bounded(&path)?;
+        check_budget(&mut scan, bytes.len())?;
+        let unit = relative_to(&repo.root, &path);
+        if snapshot || markdown {
+            if private {
+                scan.skip("kindex: audience is not team or public");
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let title = text
+                .lines()
+                .find_map(|line| line.strip_prefix("# "))
+                .unwrap_or(name)
+                .trim()
+                .to_owned();
+            let content = if markdown {
+                text.trim().to_owned()
+            } else {
+                // The code is what these are made from, and this product reads
+                // it itself. So a snapshot is one observation, not one a module.
+                let nodes = serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .and_then(|value| value["nodes"].as_array().map(Vec::len));
+                let Some(nodes) = nodes else {
+                    scan.skip(format!("kindex: {unit} cannot be read"));
+                    scan.withdrawn = Some(BTreeSet::new());
+                    continue;
+                };
+                format!("Kindex's snapshot {unit} lists {nodes} parts of this repository.")
+            };
+            scan.unit_ids.insert(unit.clone());
+            let digest = json!({"sha256": sha256_bytes(&bytes)});
+            notes.push((
+                path,
+                KindexNode {
+                    id: unit,
+                    node_type: None,
+                    title: Some(title),
+                    content: Some(content),
+                    metadata: digest.as_object().cloned().unwrap_or_default(),
+                    asserted_at: None,
+                },
+            ));
+            continue;
+        }
+        scan.unit_ids.insert(unit.clone());
+        let Some(records) = kin_records(&path, &bytes) else {
+            // What this file held is unknown, so nothing is withdrawn for
+            // being missing until it can be read again.
+            scan.skip(format!("kindex: {unit} cannot be read"));
+            scan.withdrawn = Some(BTreeSet::new());
+            continue;
+        };
+        for record in records {
+            match kin_note(&unit, record, &mut edges) {
+                Ok(note) => notes.push((path.clone(), note)),
+                Err(reason) => scan.skip(reason),
+            }
+        }
+    }
+    let untracked = crate::codebase::git(
+        source,
+        &["ls-files", "-z", "--others", "--exclude-standard", "--", "."],
+    )?;
+    for _ in untracked
+        .split('\0')
+        .filter(|name| !name.is_empty() && !name.contains('/') && !name.starts_with('.'))
+    {
+        scan.skip("kindex: file is not in Git");
+    }
+    // A shared file keeps every version of a note that was published to it.
+    // The latest stands. Two that cannot be ordered disagree, and are both kept.
+    let written = |note: &KindexNode| {
+        note.metadata
+            .get("updated_at")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut latest: BTreeMap<String, String> = BTreeMap::new();
+    for (_, note) in &notes {
+        let known = latest.entry(note.id.clone()).or_default();
+        *known = written(note).max(known.clone());
+    }
+    let mut kept: Vec<(PathBuf, KindexNode)> = Vec::new();
+    for (path, mut note) in notes {
+        if written(&note) != latest[&note.id] {
+            scan.skip("kindex: an earlier version of a note");
+            continue;
+        }
+        if let Some((_, first)) = kept.iter().find(|(_, other)| other.id == note.id) {
+            if *first == note {
+                continue;
+            }
+            let body = json!([note.title, note.content, note.metadata]);
+            let digest = sha256_bytes(&crate::json::canonical_bytes(&body));
+            let first = std::mem::take(&mut note.id);
+            note.id = format!("{first}#{}", &digest[..12]);
+            edges.push((note.id.clone(), first, "contradicts".to_owned()));
+        }
+        kept.push((path, note));
+    }
+    record_kindex_nodes(&mut scan, repo, kept, &edges);
+    Ok(scan)
+}
+
 /// The first instant a node is no longer live: the payload's own instant, or
 /// the end of the last day Kindex's `expires` names (its nodes hold through it).
 fn kindex_horizon(metadata: &Map<String, Value>) -> Option<String> {
@@ -2802,6 +3043,9 @@ fn kindex_horizon(metadata: &Map<String, Value>) -> Option<String> {
 }
 
 fn scan_kindex(source: &Path, repo: &Repository) -> Result<SourceScan, ContractError> {
+    if is_kin_directory(source) {
+        return scan_kin_directory(source, repo);
+    }
     let mut scan = SourceScan::default();
     let mut exported: Vec<KindexNode> = Vec::new();
     let mut edges: Vec<(String, String, String)> = Vec::new();
@@ -2851,10 +3095,35 @@ fn scan_kindex(source: &Path, repo: &Repository) -> Result<SourceScan, ContractE
             "Ingest one export file by its own path.",
         ));
     }
+    let exported = exported
+        .into_iter()
+        .map(|node| (export.clone(), node))
+        .collect();
+    record_kindex_nodes(&mut scan, repo, exported, &edges);
+    if scan.records.is_empty() && scan.withdrawn.as_ref().is_none_or(BTreeSet::is_empty) {
+        return Err(ContractError::refused(
+            "CONFIG_INVARIANT",
+            "Kindex export contains no nodes this repository can take",
+            KINDEX_EXPORT_REMEDY,
+        )
+        .with_detail(json!({"skipped_source_records": scan.skipped})));
+    }
+    Ok(scan)
+}
+
+/// Turn Kindex's nodes, each with the file it came from, into records, and
+/// mark what replaced or contradicts what.
+fn record_kindex_nodes(
+    scan: &mut SourceScan,
+    repo: &Repository,
+    exported: Vec<(PathBuf, KindexNode)>,
+    edges: &[(String, String, String)],
+) {
     let mut nodes: BTreeMap<String, SourceRecord> = BTreeMap::new();
     // `supersedes` as the node itself states it, which has one direction.
     let mut stated: BTreeSet<(String, String)> = BTreeSet::new();
-    for node in exported {
+    let mut origins: BTreeMap<PathBuf, String> = BTreeMap::new();
+    for (file, node) in exported {
         let KindexNode {
             id,
             node_type,
@@ -2875,7 +3144,7 @@ fn scan_kindex(source: &Path, repo: &Repository) -> Result<SourceScan, ContractE
         // saved under and where its text came from, never whether a person or
         // an agent wrote it. Reading an author out of those fields credited
         // agents' notes to people, at a person's standing.
-        let mut record = SourceRecord::new(&id, relative_to(&repo.root, &export));
+        let mut record = SourceRecord::new(&id, relative_to(&repo.root, &file));
         record.logical_key = format!("kindex:{id}");
         record.statement = statement_text.clone();
         record.atom_kind = match node_type.as_deref() {
@@ -2911,7 +3180,10 @@ fn scan_kindex(source: &Path, repo: &Repository) -> Result<SourceScan, ContractE
             }
             _ => {}
         }
-        record.origin = repo.origin_trust(&export);
+        record.origin = origins
+            .entry(file)
+            .or_insert_with_key(|file| repo.origin_trust(file))
+            .clone();
         record
             .attributes
             .insert("node_type".to_owned(), json!(node_type));
@@ -2964,15 +3236,6 @@ fn scan_kindex(source: &Path, repo: &Repository) -> Result<SourceScan, ContractE
         }
     }
     scan.records = nodes.into_values().collect();
-    if scan.records.is_empty() && scan.withdrawn.as_ref().is_none_or(BTreeSet::is_empty) {
-        return Err(ContractError::refused(
-            "CONFIG_INVARIANT",
-            "Kindex export contains no nodes this repository can take",
-            KINDEX_EXPORT_REMEDY,
-        )
-        .with_detail(json!({"skipped_source_records": scan.skipped})));
-    }
-    Ok(scan)
 }
 
 // --------------------------------------------------------------------------

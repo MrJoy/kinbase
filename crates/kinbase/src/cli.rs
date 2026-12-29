@@ -280,6 +280,13 @@ fn dispatch(json: bool, command: Command, native_stop: &mut bool) -> Result<(), 
             let repo = repo
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
             let as_of = resolve_as_of(&launcher, &repo, as_of.as_deref())?;
+            // It advances to the snapshot by itself, but only asks for a newer
+            // one when the cached one has aged.
+            let as_of = if as_of.follows_snapshot {
+                crate::repository::RepoContext::load_online(launcher.clone(), &repo, &as_of)?.1
+            } else {
+                as_of
+            };
             crate::projector::run(
                 &launcher,
                 &repo,
@@ -510,7 +517,10 @@ fn resolve_as_of(
     // projector and hook advance to the signed snapshot on their own, and
     // `--as-of snapshot` asks for the same instant.
     Ok(if snapshot {
-        crate::repository::advance_as_of(launcher, &recorded)
+        crate::time::AsOf {
+            follows_snapshot: true,
+            ..crate::repository::advance_as_of(launcher, &recorded)
+        }
     } else {
         recorded
     })

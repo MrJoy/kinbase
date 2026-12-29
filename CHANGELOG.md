@@ -7,10 +7,12 @@ Notable changes to Kinbase. Dates are UTC.
 ### Added
 
 - `--as-of snapshot` on `status`, `fsck`, `explain`, `project` and
-  `corpus rebuild` reads as of the authority snapshot this machine has verified,
-  or the recorded proof clock when that is later. Omitting `--as-of` still uses
-  the recorded clock. A caller that wants what stands now, as Kindex does when it
-  syncs, no longer misses a fact signed after that clock.
+  `corpus rebuild` asks the Company for its latest signed snapshot and reads as of
+  that one, or as of the recorded proof clock when that is later. With the Company
+  out of reach, the last verified snapshot stands. A caller that wants what stands
+  now, as Kindex does when it syncs, no longer misses a fact signed after the
+  recorded clock. Omitting `--as-of` still uses the recorded clock, and `project`
+  still advances from it to the snapshot it holds.
 - `kinbase ingest kindex .kin` now reads the notes in a repository's `.kin/`, not
   only its signed events: Kindex's `knowledge.json` and `knowledge.jsonl`, other
   JSONL and Markdown notes beside them, and one observation each for `index.json`
@@ -65,7 +67,8 @@ Notable changes to Kinbase. Dates are UTC.
 ### Fixed
 
 - `kinbase ingest kindex` takes a Kindex export of up to 128 MiB. It refused one
-  over 1 MiB, though an export holds a whole graph and cannot be split.
+  over 1 MiB, though an export holds a whole graph and cannot be split. One note
+  is still held to 1 MiB: a longer one is left out and named.
 - An observation submitted through Kindex (`kin kinbase submit` or its
   `kinbase_submit` tool) is ingested again. Kindex hands it over in a one-row SQLite
   file made for Kinbase, which Unreleased builds mistook for Kindex's own database

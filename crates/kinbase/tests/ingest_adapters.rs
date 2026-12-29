@@ -731,6 +731,39 @@ fn a_kindex_export_larger_than_one_source_file_is_read() {
 }
 
 #[test]
+fn a_note_over_the_source_bound_is_left_out_of_a_large_kindex_export() {
+    let machine = Machine::new();
+    let repo = machine.repository("repo-a", REPO_A);
+    let mut note: Value = serde_json::from_str(KINDEX_EXPORT.lines().next().unwrap()).unwrap();
+    note["id"] = json!("oversized");
+    note["status"] = json!("active");
+    note["audience"] = json!("team");
+    note["content"] = json!("x".repeat(1024 * 1024));
+    let export = format!("{}\n{note}\n", KINDEX_EXPORT.trim_end());
+    fs::write(repo.join("export.jsonl"), export).unwrap();
+    let receipt = machine.ingest(&repo, "kindex", "export.jsonl");
+    assert_eq!(receipt["observation_count"], 4, "{receipt}");
+    assert!(
+        receipt.to_string().contains("over the 1 MiB source bound"),
+        "{receipt}"
+    );
+}
+
+#[test]
+fn a_kindex_export_over_its_own_bound_names_that_bound() {
+    let machine = Machine::new();
+    let repo = machine.repository("repo-a", REPO_A);
+    let path = repo.join("export.jsonl");
+    fs::write(&path, KINDEX_EXPORT).unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(128 * 1024 * 1024 + 1).unwrap();
+    let error = refusal(&machine, &repo, "export.jsonl");
+    assert!(error.contains("LIMIT_EXCEEDED"), "{error}");
+    assert!(error.contains("134217728-byte"), "{error}");
+    assert!(error.contains("kin export"), "{error}");
+}
+
+#[test]
 fn a_kindex_database_is_refused_not_read() {
     let machine = Machine::new();
     let repo = machine.repository("repo-a", REPO_A);

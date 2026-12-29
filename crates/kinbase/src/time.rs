@@ -49,6 +49,10 @@ pub fn plus_seconds(value: &str, seconds: i64) -> Result<String, String> {
 pub struct AsOf {
     pub as_of: String,
     pub as_of_source: String,
+    /// `--as-of snapshot`: a command that asks the Company for a newer
+    /// authority snapshot reads as of that one, not the one it started with.
+    #[serde(skip)]
+    pub follows_snapshot: bool,
 }
 
 impl AsOf {
@@ -57,6 +61,7 @@ impl AsOf {
         Ok(Self {
             as_of: format_rfc3339_millis(parsed),
             as_of_source: "explicit:--as-of".to_owned(),
+            follows_snapshot: false,
         })
     }
 
@@ -74,6 +79,7 @@ impl AsOf {
             } else {
                 format!("recorded-proof-clock+{offset}s")
             },
+            follows_snapshot: false,
         })
     }
 }
@@ -97,6 +103,7 @@ impl AsOf {
         Self {
             as_of: candidate,
             as_of_source: source.to_owned(),
+            follows_snapshot: self.follows_snapshot,
         }
     }
 }
@@ -146,6 +153,7 @@ pub fn proof_clock() -> AsOf {
     AsOf {
         as_of: format_rfc3339_millis(proof_clock_instant()),
         as_of_source: source,
+        follows_snapshot: false,
     }
 }
 

@@ -34,8 +34,42 @@ Notable changes to Kinbase. Dates are UTC.
   session's first tool call. Its own transcripts can't be ingested yet. The spec
   change is a candidate, amendment 009.
 
+- What people say to a Company comes back. A contribution waiting for a steward is
+  returned by `GET /facts` and `GET /snapshot` as `contributions`, with status
+  `said-not-settled` and who to talk to, for its submitter and for readers of its
+  authority scope. `kinbase project` lists up to five that bear on the question under
+  `said_not_settled`, apart from trusted facts, with a fixed `when_challenged`
+  instruction: report it as something someone said, and send a user who disputes or
+  presses to the named authority. They come only from a snapshot the Company root signed
+  that is still inside its clocks. `/facts` pages them with `contributions_after`, and
+  they count against the hourly read ceiling. (candidate amendment 009)
+
 ### Changed
 
+- A Company reader can no longer find an idea it may not read by saying it and asking
+  about it. Every answer is worked out only from the scopes the token reads, the public
+  registry, and what the same client submitted. Before this, any `facts:read` token
+  could read every question and answer in full, and every open Unknown and relaxation;
+  counts, event rows, versions and refusals showed the rest existed. A question, answer,
+  Unknown, relaxation, version, event or withdrawal in a scope the token cannot read is
+  now absent, and asking for one by id answers like one that was never made. Refusals
+  carry `talk_to`, the registry's authority for the scope. `denied_count` is gone from
+  `/facts` and `/snapshot`; `metrics` moved from `/status` to `GET /steward-queue`, which
+  needs `admin:issue`. A question is stored under an id derived from its client key and the id it
+  posted; the posted id still finds it for its asker and for the authority answering it.
+  Fact versions are numbered among those the reader may read. A relaxation from a scope
+  the reader cannot read shows what it does to the fact and not its text. What is kept
+  under a scope nobody has registered is hidden from a token without a scope list too;
+  `GET /steward-queue` lists those scopes and their Unknowns' ids under `unregistered`.
+  The record that counts how many facts a revoked key had signed, in every scope, moved
+  from `GET /revocations` and `GET /events` to `residuals` in the steward queue.
+  (candidate amendment 009)
+- A contribution waits for a steward only when its approval is signed by the
+  contribution's own signer over its exact event id and digest, and none of its fields
+  carries a secret. Before this, Company queued it without checking either.
+- A withdrawal or misextraction notice that names several statements is judged for each
+  one by the authority over that statement's scope. Before this, authority over the first
+  one named decided for all of them.
 - A statement goes to the Company only when it claims organization-wide
   ownership. A phrase such as "company-wide", "organization-wide" or "all
   teams" counts on its own, matched as whole words. A topic word (`policy`,
@@ -69,6 +103,10 @@ Notable changes to Kinbase. Dates are UTC.
 - A hook that swept the prompt queue just as a worker took a prompt no longer
   counts that worker as dead. It put the prompt back in the queue, where it waited
   two minutes and spent one of its three attempts.
+- An observation submitted through Kindex (`kin kinbase submit` or its
+  `kinbase_submit` tool) is ingested again. Kindex hands it over in a one-row SQLite
+  file made for Kinbase, which Unreleased builds mistook for Kindex's own database
+  and refused. Any other file in that shape is still refused.
 - A record its source puts back as it was stands again on the next ingest, and the
   version that had replaced it becomes history. The replaced version used to stay
   current.

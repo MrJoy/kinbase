@@ -3657,7 +3657,7 @@ pub struct DerivedView {
 
 pub fn store_for(source_kind: &str) -> &'static str {
     match source_kind {
-        "codex_jsonl" | "claude_jsonl" => "personal",
+        "codex_jsonl" | "claude_jsonl" | "grok_jsonl" => "personal",
         "authority_answer" => "company",
         _ => "codebase",
     }
@@ -4090,7 +4090,9 @@ pub fn derive(observations: &[Observation], trust: &TrustFacts, as_of: &str) -> 
         });
         let source_kind = rows[0].source_kind.clone();
         match source_kind.as_str() {
-            "codex_jsonl" | "claude_jsonl" => derive_personal(&mut builder, &key, &rows),
+            "codex_jsonl" | "claude_jsonl" | "grok_jsonl" => {
+                derive_personal(&mut builder, &key, &rows)
+            }
             "repo_code" | "docs_adr" => derive_repository_file(&mut builder, &key, &rows),
             "repo_tests" | "runtime_evidence" => derive_ordered(&mut builder, &key, &rows),
             "git_history" => derive_git(&mut builder, &key, &rows),

@@ -270,6 +270,7 @@ impl HookCommand {
 pub enum Host {
     Codex,
     Claude,
+    Grok,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

@@ -53,8 +53,8 @@ protocol, physically separate stores.
 - **Bound approval fatigue.** At most four shared-destination approval prompts per
   person and host in any sliding hour, never three in a row without returning the
   person to their task, and never an accept-all.
-- **Run on the ordinary Codex and Claude lifecycle.** Host adapters present the
-  same protocol and hold no publication authority.
+- **Run on the ordinary Codex, Claude and Grok Build lifecycle.** Host adapters
+  present the same protocol and hold no publication authority.
 
 ## What it does not claim
 

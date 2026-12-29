@@ -142,6 +142,10 @@ pub struct SourceScan {
     /// origin still matches is not retired: leaving the window is not
     /// leaving the source.
     pub present_elsewhere: BTreeMap<String, String>,
+    /// For a source that does not say what it left out: the identities it
+    /// states are withdrawn. There a missing record is not a withdrawal, so
+    /// only these retire one, and a link to a missing record stands.
+    pub withdrawn: Option<BTreeSet<String>>,
     /// Where the next page of a windowed source starts, when there is one.
     pub next_checkpoint: Option<String>,
     /// For host transcripts: what this scan saw, and when it began, so a
@@ -2605,8 +2609,8 @@ pub fn is_kindex_export_source(source: &Path) -> bool {
 
 /// The records of a `kin export` document (a JSON array, or one object a
 /// line); None when the bytes are some other document. One bad record refuses
-/// the whole export: a note missing from an export is retired, so a partial
-/// one must not be read as a complete one.
+/// the whole export: what that record said is unknown, and it may have been a
+/// withdrawal.
 fn kindex_records(bytes: &[u8]) -> Result<Option<Vec<Map<String, Value>>>, ContractError> {
     let partial = || {
         ContractError::refused(
@@ -2657,7 +2661,9 @@ fn kindex_records(bytes: &[u8]) -> Result<Option<Vec<Map<String, Value>>>, Contr
 
 /// Read one `kin export` document. Kindex says who a node is for and whether
 /// it stands. This adapter feeds the Codebase store, which ships with the
-/// repository, so it takes only standing nodes meant for the team or the public.
+/// repository, so it takes only standing nodes meant for the team or the public,
+/// not those marked for the organization. A node it does not take is withdrawn:
+/// Kindex says here that it no longer stands, or is no longer for this store.
 fn read_kindex_export(
     scan: &mut SourceScan,
     path: &Path,
@@ -2665,20 +2671,23 @@ fn read_kindex_export(
     nodes: &mut Vec<KindexNode>,
     edges: &mut Vec<(String, String, String)>,
 ) {
+    let mut withdrawn = BTreeSet::new();
     for record in records {
         let text = |key: &str| record.get(key).and_then(Value::as_str).map(str::to_owned);
+        let id = text("id").unwrap_or_default();
         if !matches!(
             text("status").as_deref(),
             Some("active") | Some("open-question")
         ) {
             scan.skip("kindex: node is not active");
+            withdrawn.insert(id);
             continue;
         }
         if !matches!(text("audience").as_deref(), Some("team") | Some("public")) {
             scan.skip("kindex: audience is not team or public");
+            withdrawn.insert(id);
             continue;
         }
-        let id = text("id").unwrap_or_default();
         for edge in record["edges"].as_array().into_iter().flatten() {
             match (edge["to"].as_str(), edge["type"].as_str()) {
                 (Some(to), Some(kind)) => edges.push((id.clone(), to.to_owned(), kind.to_owned())),
@@ -2704,6 +2713,8 @@ fn read_kindex_export(
             id,
         });
     }
+    // The export names neither its audience nor how many nodes it left out.
+    scan.withdrawn = Some(withdrawn);
 }
 
 /// Read one SQLite export: `nodes(id, node_type, title, content, payload,
@@ -2920,7 +2931,7 @@ fn scan_kindex(source: &Path, repo: &Repository) -> Result<SourceScan, ContractE
         }
     }
     scan.records = nodes.into_values().collect();
-    if scan.records.is_empty() {
+    if scan.records.is_empty() && scan.withdrawn.as_ref().is_none_or(BTreeSet::is_empty) {
         return Err(ContractError::refused(
             "CONFIG_INVARIANT",
             "Kindex export contains no nodes this repository can take",

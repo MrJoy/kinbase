@@ -797,6 +797,91 @@ fn an_author_an_earlier_kinbase_guessed_is_not_read_back() {
     }
 }
 
+/// Kindex's fixture export with only the records `keep` allows, their links to
+/// the others dropped, as Kindex writes a narrower export.
+fn kindex_export_of(keep: impl Fn(&Value) -> bool) -> String {
+    let mut records: Vec<Value> = KINDEX_EXPORT
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(keep)
+        .collect();
+    let ids: Vec<Value> = records.iter().map(|record| record["id"].clone()).collect();
+    for record in &mut records {
+        record["edges"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|edge| ids.contains(&edge["to"]));
+    }
+    records.iter().map(|record| format!("{record}\n")).collect()
+}
+
+#[test]
+fn a_note_a_narrower_kindex_export_leaves_out_still_stands() {
+    let machine = Machine::new();
+    let repo = machine.repository("repo-a", REPO_A);
+    let export = repo.join("export.jsonl");
+    // The public export of a graph whose team export went first, and a team
+    // export cut off between two records: valid documents that say nothing
+    // about the notes they leave out.
+    let whole = KINDEX_EXPORT.replacen(
+        r#""content": "Never retry a failed webhook.", "intent": "", "status": "active", "audience": "team""#,
+        r#""content": "Never retry a failed webhook.", "intent": "", "status": "active", "audience": "public""#,
+        1,
+    );
+    assert_ne!(whole, KINDEX_EXPORT);
+    let public = kindex_export_of(|record| record["id"] == "0000000000a4").replacen(
+        r#""audience":"team""#,
+        r#""audience":"public""#,
+        1,
+    );
+    assert!(public.contains(r#""edges":[]"#), "{public}");
+    let cut: String = whole
+        .lines()
+        .take(2)
+        .map(|line| format!("{line}\n"))
+        .collect();
+    for narrower in [public, cut] {
+        fs::write(&export, &whole).unwrap();
+        machine.ingest(&repo, "kindex", "export.jsonl");
+        let before = kindex_rows(&machine);
+        assert_eq!(before.len(), 4);
+        fs::write(&export, narrower).unwrap();
+        let receipt = machine.ingest(&repo, "kindex", "export.jsonl");
+        let after = kindex_rows(&machine);
+        for (id, row) in &before {
+            for link in ["parents", "contradicts"] {
+                let of = |row: &Value| (row[link].clone(), row["attributes"][link].clone());
+                assert_eq!(of(&after[id]), of(row), "{id}: {receipt}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_note_kindex_says_is_withdrawn_is_retired() {
+    let machine = Machine::new();
+    let repo = machine.repository("repo-a", REPO_A);
+    let export = repo.join("export.jsonl");
+    fs::write(&export, KINDEX_EXPORT).unwrap();
+    machine.ingest(&repo, "kindex", "export.jsonl");
+    // a4 was archived and a5 is now for the organization; nothing else is
+    // said, and there is nothing left to take.
+    let mut withdrawn = kindex_export_of(|record| record["id"] == "0000000000a4").replacen(
+        r#""status":"active""#,
+        r#""status":"archived""#,
+        1,
+    );
+    withdrawn += &kindex_export_of(|record| record["id"] == "0000000000a5").replacen(
+        r#""audience":"team""#,
+        r#""audience":"org""#,
+        1,
+    );
+    fs::write(&export, withdrawn).unwrap();
+    let receipt = machine.ingest(&repo, "kindex", "export.jsonl");
+    let standing: Vec<String> = kindex_rows(&machine).into_keys().collect();
+    assert_eq!(standing, ["0000000000a3", "0000000000a6"], "{receipt}");
+}
+
 fn refusal(machine: &Machine, repo: &Path, source: &str) -> String {
     let output = machine.kinbase(
         repo,

@@ -376,6 +376,51 @@ pub fn ingest(
         present_native_ids.insert(record.native_id.clone());
         present_digests.insert(record.content_digest());
     }
+    // A source that does not say what it left out also drops the links to it.
+    // Those links stand: without them a replaced or disputed note would look
+    // settled again.
+    if let Some(withdrawn) = &scan.withdrawn {
+        let unseen =
+            |id: &String| !present_native_ids.contains(id) && !withdrawn.contains(id.as_str());
+        for record in &mut scan.records {
+            let prior = prior_by_native.get(&record.native_id);
+            for old in prior
+                .into_iter()
+                .flatten()
+                .filter(|old| old.lifecycle == "observed")
+            {
+                for parent in old.parents.iter().flatten().filter(|id| unseen(id)) {
+                    if !record.parents.contains(parent) {
+                        record.parents.push(parent.clone());
+                    }
+                }
+                let attribute = |key| old.attributes.as_ref().and_then(|map| map.get(key));
+                if let Some(Value::String(by)) = attribute("superseded_by") {
+                    if unseen(by) {
+                        record
+                            .attributes
+                            .entry("superseded_by")
+                            .or_insert_with(|| json!(by));
+                    }
+                }
+                let disputes = attribute("contradicts").and_then(Value::as_array);
+                for other in disputes.into_iter().flatten() {
+                    if !other.as_str().is_some_and(|id| unseen(&id.to_owned())) {
+                        continue;
+                    }
+                    let list = record
+                        .attributes
+                        .entry("contradicts")
+                        .or_insert_with(|| json!([]));
+                    if let Some(list) = list.as_array_mut() {
+                        if !list.contains(other) {
+                            list.push(other.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
     for record in &scan.records {
         let digest = record.content_digest();
         let observation_id = format!(
@@ -588,6 +633,7 @@ pub fn ingest(
         } else if let Some(old) = prior_observations.iter().find(|old| {
             old.lifecycle == "observed"
                 && old.content_digest == digest
+                && scan.withdrawn.is_none()
                 && !present_native_ids.contains(&old.native_id)
                 && !renamed_old_ids.contains(&old.observation_id)
         }) {
@@ -625,6 +671,13 @@ pub fn ingest(
     // absent when the unit itself is gone. History stays addressable.
     for (native_id, rows) in &prior_by_native {
         if present_native_ids.contains(native_id) {
+            continue;
+        }
+        if scan
+            .withdrawn
+            .as_ref()
+            .is_some_and(|stated| !stated.contains(native_id))
+        {
             continue;
         }
         // Outside a windowed scan but still in the source, and still of the

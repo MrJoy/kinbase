@@ -52,8 +52,12 @@ Notable changes to Kinbase. Dates are UTC.
   could carry a person's standing, and its supersedes, contradicts and expiry
   data were lost. A Kindex note's `provenance` is now always `unknown`, for rows
   recorded earlier too. Facts already admitted to a store keep the label they
-  were signed with. Two exports in one source, or one with an unreadable record,
-  are refused. The 0.36 SQLite export still works.
+  were signed with. A note is withdrawn when the export says it no longer stands
+  or is no longer for the team or the public; one an export leaves out still
+  stands, because an export does not say which audience it was made for. Notes
+  marked for the organization (`org`) are skipped and counted, though a team
+  export contains them. Two exports in one source, or one with an unreadable
+  record, are refused. The 0.36 SQLite export still works.
 - A user turn the host's harness wrote is no longer recorded as the person's
   prompt. Claude Code delivers background-task notifications, subagent and
   peer hand-backs (with or without their `<agent-message>` envelope),

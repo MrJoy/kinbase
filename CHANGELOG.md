@@ -59,6 +59,10 @@ Notable changes to Kinbase. Dates are UTC.
 
 ### Fixed
 
+- An observation submitted through Kindex (`kin kinbase submit` or its
+  `kinbase_submit` tool) is ingested again. Kindex hands it over in a one-row SQLite
+  file made for Kinbase, which Unreleased builds mistook for Kindex's own database
+  and refused. Any other file in that shape is still refused.
 - A record its source puts back as it was stands again on the next ingest, and the
   version that had replaced it becomes history. The replaced version used to stay
   current.

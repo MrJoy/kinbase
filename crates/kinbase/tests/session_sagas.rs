@@ -155,6 +155,7 @@ struct Certified {
     personal: PathBuf,
     repo: PathBuf,
     maintainer: PrivateKey,
+    root_key: PrivateKey,
 }
 
 const REPOSITORY: &str = "01234567-89ab-cdef-0123-456789abcdef";
@@ -241,6 +242,7 @@ fn certified() -> Certified {
         personal,
         repo,
         maintainer,
+        root_key,
     }
 }
 
@@ -1057,4 +1059,103 @@ fn a_company_commit_that_lands_after_abandon_is_recorded_on_the_refused_receipt(
         .map(|row| &row["company_outcome"])
         .collect();
     assert_eq!(outcomes, ["unknown", "committed"], "{rows:?}");
+}
+
+/// One directory holds both, and Kindex's own database sits beside them.
+#[test]
+fn signed_events_and_kindex_notes_in_one_kin_directory_are_both_taken() {
+    let world = certified();
+    plant_orphan(&world);
+    let issued = "2026-09-11T12:00:00.000Z";
+    let snapshot = json!({
+        "schema": "kinbase-snapshot/1", "company_id": "company-test",
+        "cursor": "1000", "authority_cursor": "1000", "revocation_cursor": "1000",
+        "client_nonce": "session-sagas-offline-cache", "issued_at": issued,
+        "revocation_valid_until": "2030-01-01T00:00:00.000Z",
+        "fact_valid_until": "2030-01-01T00:00:00.000Z",
+        "registry": [{
+            "authority_id": "repository-maintainer",
+            "scope": format!("codebase:{REPOSITORY}"),
+            "public_key": world.maintainer.public().to_hex(),
+            "status": "active"
+        }],
+        "revocations": [], "facts": [], "unknowns": [], "relaxations": [],
+        "certificates": [], "fact_versions": {}
+    });
+    let root = &world.root_key;
+    kinbase::company::cache::Cache::open(&world._temp.path().join("company-cache"))
+        .expect("open authority cache")
+        .store_snapshot(
+            &root.sign_document("receipt", &snapshot).expect("sign"),
+            &root.public(),
+            issued,
+        )
+        .expect("store authority snapshot");
+    let kin = world.repo.join(".kin");
+    fs::write(
+        kin.join("notes.jsonl"),
+        "{\"id\":\"n1\",\"title\":\"Wide logs\",\"content\":\"One log line a request.\",\"audience\":\"team\"}\n",
+    )
+    .expect("notes");
+    fs::create_dir_all(kin.join("local")).expect("local");
+    fs::write(kin.join("local/kindex.db"), "not read").expect("database");
+    for args in [
+        &["add", "-A"][..],
+        &[
+            "-c",
+            "user.name=A",
+            "-c",
+            "user.email=a@example.com",
+            "commit",
+            "--no-verify",
+            "-qm",
+            "Share notes",
+        ],
+    ] {
+        let done = Command::new("git")
+            .current_dir(&world.repo)
+            .args(args)
+            .output_alone()
+            .expect("git");
+        assert!(done.status.success(), "{args:?}: {done:?}");
+    }
+    let ingest = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_kinbase"))
+            .current_dir(&world.repo)
+            .args(["ingest", "kindex", ".kin", "--json", "--repo"])
+            .arg(&world.repo)
+            .env("HOME", &world.home)
+            .env("XDG_CONFIG_HOME", &world.config_home)
+            .env_remove("KINBASE_COMPANY_URL")
+            .output_alone()
+            .expect("run kinbase ingest");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).expect("receipt")
+    };
+    let receipt = ingest();
+    assert_eq!(receipt["observation_count"], 2, "{receipt}");
+    assert_eq!(receipt["quarantined_count"], 0, "{receipt}");
+    assert!(receipt["manifest_publication"].is_object(), "{receipt}");
+    // The receipt binds the signed event's fact beside the note's.
+    let facts = receipt["derived_facts"].as_array().expect("facts");
+    assert_eq!(facts.len(), 2, "{receipt}");
+    assert_eq!(
+        facts
+            .iter()
+            .filter(|fact| fact["reducer_owned"] == true)
+            .count(),
+        1,
+        "{receipt}"
+    );
+    // A change to a note alone publishes no new manifest of the signed events.
+    let mut notes = fs::read(kin.join("notes.jsonl")).expect("notes");
+    notes.extend_from_slice(b"{\"id\":\"n2\",\"title\":\"Retries\",\"audience\":\"team\"}\n");
+    fs::write(kin.join("notes.jsonl"), notes).expect("notes");
+    let receipt = ingest();
+    assert_eq!(receipt["observation_count"], 1, "{receipt}");
+    assert!(receipt["manifest_publication"].is_null(), "{receipt}");
 }

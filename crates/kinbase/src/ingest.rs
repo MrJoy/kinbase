@@ -174,6 +174,18 @@ pub fn ingest(
         && source_available
         && !crate::lifecycle::is_kindex_export_source(source)
         && (source.join("events").is_dir() || source.is_file());
+    if kin_events_intake
+        && source.is_file()
+        && source_canonical
+            .parent()
+            .is_some_and(crate::lifecycle::is_kin_directory)
+    {
+        return Err(ContractError::refused(
+            "CONFIG_INVARIANT",
+            "the source is one file of a `.kin/` directory",
+            "Ingest the `.kin` directory, which is one source.",
+        ));
+    }
     let mut quarantine_records: Vec<NativeRecord> = Vec::new();
     let mut scan = if !source_available {
         if prior_observations.is_empty() {
@@ -230,6 +242,24 @@ pub fn ingest(
             unit.reducer_owned = true;
             scan.unit_ids.insert(".kin/events".to_owned());
             scan.records.push(unit);
+        }
+        if crate::lifecycle::is_kin_directory(source) {
+            // The unsigned notes beside the signed events.
+            let notes = crate::lifecycle::scan(
+                source_kind,
+                source,
+                &discovered_repository,
+                &now,
+                checkpoint,
+            )?;
+            scan.source_digest =
+                sha256_bytes(format!("{}\n{}", scan.source_digest, notes.source_digest).as_bytes());
+            scan.bytes_read += notes.bytes_read;
+            scan.unit_ids.extend(notes.unit_ids);
+            scan.records.extend(notes.records);
+            scan.skipped = notes.skipped;
+            scan.withdrawn = notes.withdrawn;
+            scan.narrowed_view = notes.narrowed_view;
         }
         scan
     } else {
@@ -313,6 +343,7 @@ pub fn ingest(
     let mut revocation_observed_count = 0;
     let mut reported: Vec<Observation> = Vec::new();
     let mut observation_count = 0usize;
+    let mut signed_event_count = 0usize;
     let mut skipped = 0usize;
     let mut present_native_ids: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
@@ -371,10 +402,11 @@ pub fn ingest(
         }
     }
     let mut noncanonical_count = 0usize;
-    let mut present_digests: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut present_versions: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
     for record in &scan.records {
         present_native_ids.insert(record.native_id.clone());
-        present_digests.insert(record.content_digest());
+        present_versions.insert((record.native_id.clone(), record.content_digest()));
     }
     // A source that does not say what it left out also drops the links to it.
     // Those links stand: without them a replaced or disputed note would look
@@ -581,6 +613,35 @@ pub fn ingest(
                 merged.lifecycle = "observed".to_owned();
                 merged.observed_at = now.clone();
             }
+            // The source went back to an earlier version of this record, so that
+            // version stands again and the one that had replaced it is history.
+            let same_native = || prior_by_native.get(&record.native_id).into_iter().flatten();
+            if record.present
+                && merged.lifecycle == "superseded"
+                && !same_native()
+                    .any(|row| row.lifecycle == "observed" && row.content_digest == digest)
+            {
+                merged.lifecycle = "observed".to_owned();
+                merged.observed_at = now.clone();
+                for displaced in same_native().filter(|row| {
+                    row.lifecycle == "observed"
+                        && !present_versions
+                            .contains(&(row.native_id.clone(), row.content_digest.clone()))
+                }) {
+                    let mut retired = displaced.clone();
+                    retired.lifecycle = "superseded".to_owned();
+                    private.update_observation(&retired)?;
+                    let change = json!({
+                        "observation_id": displaced.observation_id,
+                        "new_observation_id": merged.observation_id,
+                        "from_disposition": displaced.disposition,
+                        "to_disposition": "amended_new_observation",
+                        "observed_at": now
+                    });
+                    private.audit("disposition-change", &change)?;
+                    changed_dispositions.push(change);
+                }
+            }
             if merged != *existing {
                 private.update_observation(&merged)?;
                 if merged.lifecycle != existing.lifecycle {
@@ -657,6 +718,7 @@ pub fn ingest(
         }
         private.insert_observation(&fresh)?;
         observation_count += 1;
+        signed_event_count += usize::from(record.reducer_owned);
         let observation_value = serde_json::to_value(&fresh)
             .map_err(|error| ContractError::internal(error.to_string()))?;
         crate::store::append_record(
@@ -783,26 +845,29 @@ pub fn ingest(
             })
         })
         .collect();
-    if derived_facts.is_empty() {
-        // Reducer-owned events (`.kin/events`) derive through the reducer;
-        // report their fact bindings from the event itself.
-        for observation in &reported {
-            if observation.reducer_owned == Some(true) {
-                derived_facts.push(json!({
-                    "fact_id": format!("fact_{:x}", Sha256::digest(format!("{}\0{}", observation.scope.clone().unwrap_or_default(), observation.statement.clone().unwrap_or_default()).as_bytes())),
-                    "logical_key": observation.logical_key,
-                    "logical_scope": observation.scope,
-                    "atom_kind": "claim",
-                    "disposition": observation.disposition,
-                    "admitted": observation.lifecycle == "observed",
-                    "reducer_owned": true
-                }));
-            }
+    // Reducer-owned events (`.kin/events`) derive through the reducer; report
+    // their fact bindings from the event itself, beside any note's facts.
+    let bound: std::collections::BTreeSet<String> = derived_facts
+        .iter()
+        .filter_map(|fact| fact["evidence_refs"].as_array())
+        .flatten()
+        .filter_map(|id| id.as_str().map(str::to_owned))
+        .collect();
+    for observation in &reported {
+        if observation.reducer_owned == Some(true) && !bound.contains(&observation.observation_id) {
+            derived_facts.push(json!({
+                "fact_id": format!("fact_{:x}", Sha256::digest(format!("{}\0{}", observation.scope.clone().unwrap_or_default(), observation.statement.clone().unwrap_or_default()).as_bytes())),
+                "logical_key": observation.logical_key,
+                "logical_scope": observation.scope,
+                "atom_kind": "claim",
+                "disposition": observation.disposition,
+                "admitted": observation.lifecycle == "observed",
+                "reducer_owned": true
+            }));
         }
     }
     let fact_count = derived_facts.len();
-    let manifest_publication = if kin_events_intake
-        && observation_count > 0
+    let manifest_publication = if signed_event_count > 0
         && crate::repository::committed_event_count(repo)? > 0
     {
         Some(crate::repository::publish_manifest_value(launcher, repo)?)

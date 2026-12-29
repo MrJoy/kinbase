@@ -14,7 +14,7 @@ pub enum Command {
         repo: Option<PathBuf>,
         #[arg(
             long = "as-of",
-            help = "Explicit RFC 3339 UTC millisecond reducer instant; defaults to the recorded proof clock"
+            help = "Explicit RFC 3339 UTC millisecond reducer instant, or `snapshot` for the later of the recorded proof clock and the verified authority snapshot; defaults to the recorded proof clock"
         )]
         as_of: Option<String>,
     },

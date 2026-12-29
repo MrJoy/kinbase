@@ -201,11 +201,15 @@ fn limit(message: &str) -> ContractError {
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>, ContractError> {
+    read_bounded_to(path, MAX_FILE_BYTES)
+}
+
+fn read_bounded_to(path: &Path, limit: usize) -> Result<Vec<u8>, ContractError> {
     let metadata = std::fs::metadata(path).map_err(io_error)?;
-    if metadata.len() as usize > MAX_FILE_BYTES {
+    if metadata.len() as usize > limit {
         return Err(ContractError::new(
             "LIMIT_EXCEEDED",
-            format!("source file exceeds the {MAX_FILE_BYTES}-byte bound"),
+            format!("source file exceeds the {limit}-byte bound"),
             "Split the source into bounded adapter batches.",
             false,
             crate::error::ExitCode::Refused,
@@ -2626,7 +2630,8 @@ pub fn is_kindex_export_source(source: &Path) -> bool {
         return false;
     }
     if source.is_file()
-        && read_bounded(source).is_ok_and(|bytes| !matches!(kindex_records(&bytes), Ok(None)))
+        && read_bounded_to(source, MAX_DIRECTORY_BYTES)
+            .is_ok_and(|bytes| !matches!(kindex_records(&bytes), Ok(None)))
     {
         return true;
     }
@@ -3217,7 +3222,9 @@ fn scan_kindex(source: &Path, repo: &Repository) -> Result<SourceScan, ContractE
         if sqlite.contains(&path) {
             continue;
         }
-        let bytes = read_bounded(&path)?;
+        // One export file holds a whole graph and cannot be split, so it has
+        // the bound a directory has.
+        let bytes = read_bounded_to(&path, MAX_DIRECTORY_BYTES)?;
         check_budget(&mut scan, bytes.len())?;
         let Some(records) = kindex_records(&bytes)? else {
             scan.skip("kindex: file is not a Kindex export");

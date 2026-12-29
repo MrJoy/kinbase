@@ -1403,6 +1403,34 @@ fn packet19_fresh_clone_resolves_cached_company_reference() {
         first_unpinned["current_view_digest"]
     );
 
+    // A recorded clock older than the signed snapshot stays the default, and
+    // `--as-of snapshot` reads as of the snapshot instead.
+    let clock = repo.join(".kin/local/proof-clock");
+    fs::write(&clock, "2026-09-08T11:00:00.000Z").expect("write an older recorded clock");
+    let explain = |as_of: &[&str]| -> Value {
+        let output = Command::new(env!("CARGO_BIN_EXE_kinbase"))
+            .current_dir(&repo)
+            .args(["explain", "policy/missing", "--decision", "clock", "--json"])
+            .args(as_of)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env_remove("KINBASE_COMPANY_URL")
+            .output_alone()
+            .expect("run explain");
+        serde_json::from_slice(&output.stdout).expect("explain receipt is JSON")
+    };
+    let recorded = explain(&[]);
+    assert_eq!(recorded["as_of"], "2026-09-08T11:00:00.000Z", "{recorded}");
+    assert_eq!(recorded["as_of_source"], "recorded-proof-clock");
+    let snapshot = explain(&["--as-of", "snapshot"]);
+    assert_eq!(snapshot["as_of"], "2026-09-08T12:00:00.000Z", "{snapshot}");
+    assert_eq!(snapshot["as_of_source"], "authority-snapshot:issued_at");
+    // The snapshot never moves a later recorded clock back.
+    fs::write(&clock, "2026-09-08T13:00:00.000Z").expect("write a later recorded clock");
+    let later = explain(&["--as-of", "snapshot"]);
+    assert_eq!(later["as_of"], "2026-09-08T13:00:00.000Z", "{later}");
+    fs::remove_file(&clock).expect("remove the recorded clock");
+
     let clone = root.path().join("clone");
     let git = Command::new("git")
         .current_dir(root.path())

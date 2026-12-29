@@ -721,6 +721,16 @@ fn a_kindex_export_reaches_the_ledger_with_no_author_and_its_links() {
 }
 
 #[test]
+fn a_kindex_export_larger_than_one_source_file_is_read() {
+    let machine = Machine::new();
+    let repo = machine.repository("repo-a", REPO_A);
+    let export = format!("{KINDEX_EXPORT}{}", "\n".repeat(1024 * 1024));
+    fs::write(repo.join("export.jsonl"), export).unwrap();
+    let receipt = machine.ingest(&repo, "kindex", "export.jsonl");
+    assert_eq!(receipt["observation_count"], 4, "{receipt}");
+}
+
+#[test]
 fn a_kindex_database_is_refused_not_read() {
     let machine = Machine::new();
     let repo = machine.repository("repo-a", REPO_A);

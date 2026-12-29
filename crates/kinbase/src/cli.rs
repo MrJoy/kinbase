@@ -467,12 +467,13 @@ fn resolve_as_of(
     repo_path: &Path,
     explicit: Option<&str>,
 ) -> Result<crate::time::AsOf, ContractError> {
-    if let Some(text) = explicit {
+    let snapshot = explicit == Some("snapshot");
+    if let Some(text) = explicit.filter(|_| !snapshot) {
         return crate::time::AsOf::explicit(text).map_err(|message| {
             ContractError::new(
                 "CONFIG_INVARIANT",
                 message,
-                "Pass --as-of as RFC 3339 UTC with millisecond precision, e.g. 2026-09-07T12:00:00.000Z.",
+                "Pass --as-of as RFC 3339 UTC with millisecond precision, e.g. 2026-09-07T12:00:00.000Z, or as `snapshot`.",
                 false,
                 crate::error::ExitCode::Refused,
             )
@@ -506,8 +507,13 @@ fn resolve_as_of(
         }
     };
     // Omitted --as-of is the recorded proof clock (ruling R-1/C12). The
-    // projector and hook advance to the signed snapshot on their own.
-    Ok(recorded)
+    // projector and hook advance to the signed snapshot on their own, and
+    // `--as-of snapshot` asks for the same instant.
+    Ok(if snapshot {
+        crate::repository::advance_as_of(launcher, &recorded)
+    } else {
+        recorded
+    })
 }
 
 fn store_to_kind(store: Store) -> crate::StoreKind {

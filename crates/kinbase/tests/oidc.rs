@@ -173,6 +173,59 @@ fn login_then_request_refreshes_once_and_reaches_the_store() {
     assert!(diag.get("at").is_some_and(|at| !at.is_null()));
 }
 
+/// A machine that has signed in but where no `repo init` has run: the signed
+/// snapshot it holds is its proof of time, and nothing has to write a clock
+/// into the private store for it. Before that snapshot there is no such proof.
+#[test]
+fn a_signed_in_machine_takes_its_clock_from_the_store_it_verified() {
+    let rig = Rig::boot(Cfg::oidc().certified());
+    let store = rig.home.join("personal/kinbase-personal.sqlite3");
+    let _ = fs::remove_file(rig.repo.join(".kin/local/proof-clock"));
+    let clocks = |statement: &str| {
+        rusqlite::Connection::open(&store)
+            .expect("private store")
+            .execute(statement, [])
+            .expect("clock rows")
+    };
+    assert!(clocks("DELETE FROM meta WHERE key LIKE 'proof-clock:%'") > 0);
+    let project = || {
+        let repo = rig.repo.display().to_string();
+        rig.run(
+            &[
+                "project",
+                "--repo",
+                &repo,
+                "--task",
+                "t",
+                "--decision",
+                "d",
+                "--json",
+            ],
+            None,
+        )
+    };
+    let refused = project();
+    let why = stderr(&refused);
+    assert!(why.contains("no recorded proof clock"), "{why}");
+    ok(&rig.login(false));
+    let now = kinbase::time::proof_clock().as_of;
+    let repo = rig.repo.display().to_string();
+    ok(&rig.run(
+        &["--json", "status", "--repo", &repo, "--as-of", &now],
+        None,
+    ));
+    let projected = project();
+    ok(&projected);
+    assert_eq!(
+        body(&projected)["as_of_source"],
+        "authority-snapshot:issued_at"
+    );
+    // What an installer asks to learn whether the machine is ready.
+    let asked = rig.run(&["--json", "status", "--repo", &repo], None);
+    ok(&asked);
+    assert_eq!(body(&asked)["as_of_source"], "authority-snapshot:issued_at");
+}
+
 #[test]
 fn a_bad_callback_stores_nothing() {
     // mode, token-endpoint fault, login completes, marker in the callback response, error code

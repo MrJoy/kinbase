@@ -30,6 +30,10 @@ Notable changes to Kinbase. Dates are UTC.
   `recall` uses the repository's recorded proof clock again
   (`as_of_source=recorded-proof-clock`), not the cached authority snapshot's
   `issued_at`. `project` and SessionStart still advance to the snapshot.
+- A profile with no recorded proof clock uses the `issued_at` of the authority
+  snapshot it has verified (`as_of_source=authority-snapshot:issued_at`), so an
+  installer no longer has to write a clock into the private store. With neither,
+  a command that omits `--as-of` still refuses.
 - A git commit carrying an agent `Co-authored-by:` trailer is recorded as
   `ai_generated` whoever its author is, so its standing stays capped; existing
   repositories re-record such commits on their next ingest. Ingest output now

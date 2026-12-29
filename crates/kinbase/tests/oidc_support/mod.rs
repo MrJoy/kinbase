@@ -166,9 +166,9 @@ struct Inner {
 
 pub struct Rig {
     _tmp: TempDir,
-    home: PathBuf,
+    pub home: PathBuf,
     config_home: PathBuf,
-    repo: PathBuf,
+    pub repo: PathBuf,
     state_home: PathBuf,
     client_tmp: PathBuf,
     bin: PathBuf,

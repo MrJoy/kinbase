@@ -1417,3 +1417,352 @@ fn a_newest_json_array_is_skipped_not_refused() {
         1
     );
 }
+
+/// A shared note as Kindex writes one into `.kin/knowledge.json`.
+fn kin_note(id: &str, title: &str, content: &str) -> Value {
+    json!({
+        "id": id, "type": "decision", "title": title, "content": content,
+        "audience": "team", "status": "active", "connections": [], "domains": ["ops"],
+        "provenance": {"how": "manual"}, "updated_at": "2026-09-01T00:00:00",
+        "verification": {"invalid_at": null, "status": "unverified"}
+    })
+}
+
+fn kin_shared(repo: &Path, notes: &[Value]) {
+    let records: serde_json::Map<String, Value> = notes
+        .iter()
+        .enumerate()
+        .map(|(index, note)| (format!("digest-{index}"), note.clone()))
+        .collect();
+    fs::create_dir_all(repo.join(".kin")).unwrap();
+    fs::write(
+        repo.join(".kin/knowledge.json"),
+        json!({"schema": "kindex-evidence/1", "records": records}).to_string(),
+    )
+    .unwrap();
+}
+
+/// What each `.kin/` note is now, without the ones withdrawn.
+fn kin_rows(machine: &Machine) -> std::collections::BTreeMap<String, Value> {
+    let ledger = machine.ledger();
+    let mut statement = ledger
+        .prepare("SELECT native_id, record FROM observations WHERE lifecycle='observed'")
+        .unwrap();
+    statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .map(|row| {
+            let (id, record) = row.unwrap();
+            (id, serde_json::from_str(&record).unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn a_kin_directory_is_indexed_and_kept_without_guessing_an_author() {
+    let machine = Machine::new();
+    let repo = machine.repository("repo-a", REPO_A);
+    let mut replaced = kin_note("n2", "Retries", "Retry twice.");
+    replaced["connections"] = json!([{"target": "n1", "type": "supersedes"}]);
+    let mut ended = kin_note("n3", "Freeze", "Do not deploy on Friday.");
+    ended["verification"]["invalid_at"] = json!("2029-01-01T00:00:00+00:00");
+    let mut personal = kin_note("n4", "Mine", "PERSONAL-MARKER");
+    personal["audience"] = json!("private");
+    let mut archived = kin_note("n5", "Gone", "Old news.");
+    archived["status"] = json!("archived");
+    kin_shared(
+        &repo,
+        &[
+            kin_note("n1", "Retries", "Retry once."),
+            replaced,
+            ended,
+            personal,
+            archived,
+        ],
+    );
+    let kin = repo.join(".kin");
+    // By hand, so with no ID, and beside a file of another kind.
+    fs::write(
+        kin.join("rules.jsonl"),
+        "{\"title\":\"Wide logs\",\"content\":\"One log line a request.\",\"audience\":\"team\",\"type\":\"constraint\",\"tags\":\"a,b\"}\n",
+    )
+    .unwrap();
+    fs::write(kin.join("config"), "name: repo-a\naudience: team # ours\n").unwrap();
+    fs::write(kin.join("README.md"), "# How we work\n\nAsk first.\n").unwrap();
+    fs::write(
+        kin.join("index.json"),
+        json!({"nodes": [{"id": "a"}, {"id": "b"}]}).to_string(),
+    )
+    .unwrap();
+    fs::write(kin.join("picture.png"), "png").unwrap();
+    fs::create_dir_all(kin.join("local")).unwrap();
+    fs::write(kin.join("local/kindex.db"), "LOCAL-MARKER").unwrap();
+    git(&repo, &["add", "-A"]);
+    fs::write(kin.join("scratch.md"), "UNTRACKED-MARKER").unwrap();
+    let before = fs::read(kin.join("knowledge.json")).unwrap();
+
+    let first = machine.ingest(&repo, "kindex", ".kin");
+    assert_eq!(first["observation_count"], 6, "{first}");
+    let rows = kin_rows(&machine);
+    for (id, row) in &rows {
+        assert_eq!(row["provenance"], "unknown", "{id}: {row}");
+    }
+    assert_eq!(rows["n1"]["attributes"]["superseded_by"], "n2");
+    assert_eq!(rows["n2"]["parents"], json!(["n1"]));
+    assert_eq!(rows["n3"]["effective_until"], "2029-01-01T00:00:00.000Z");
+    assert!(rows.contains_key(".kin/rules.jsonl#Wide logs"), "{rows:?}");
+    assert!(rows.contains_key(".kin/README.md"));
+    assert!(rows.contains_key(".kin/index.json"));
+    let skipped = &first["skipped_source_records"];
+    assert_eq!(skipped["kindex: audience is not team or public"], 1);
+    assert_eq!(skipped["kindex: node is not active"], 1);
+    assert_eq!(skipped["kindex: file is not one this adapter reads"], 1);
+    assert_eq!(skipped["kindex: file is not in Git"], 1);
+    let kept = format!("{rows:?}{first}");
+    for marker in ["PERSONAL-MARKER", "LOCAL-MARKER", "UNTRACKED-MARKER"] {
+        assert!(!kept.contains(marker), "{marker}");
+    }
+    assert_eq!(fs::read(kin.join("knowledge.json")).unwrap(), before);
+
+    // Again finds nothing new, and a note taken out of the file is withdrawn.
+    let again = machine.ingest(&repo, "kindex", "./.kin/");
+    assert_eq!(again["observation_count"], 0, "{again}");
+    kin_shared(&repo, &[kin_note("n1", "Retries", "Retry once.")]);
+    machine.ingest(&repo, "kindex", ".kin");
+    let rows = kin_rows(&machine);
+    assert!(
+        rows.contains_key("n1") && !rows.contains_key("n2"),
+        "{rows:?}"
+    );
+}
+
+/// Git's empty blob, listed under the name of a file too large to read.
+const EMPTY_LARGE: &str = "100644,e69de29bb2d1d6434b8b29ae775ad8c2e48c5391,.kin/ large.jsonl";
+
+#[test]
+fn a_kin_file_that_cannot_be_read_withdraws_nothing() {
+    let machine = Machine::new();
+    let repo = machine.repository("repo-a", REPO_A);
+    kin_shared(&repo, &[kin_note("n1", "Retries", "Retry once.")]);
+    fs::write(repo.join(".kin/README.md"), "# How we work\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    machine.ingest(&repo, "kindex", ".kin");
+    // A merge left its markers in the shared file.
+    fs::write(repo.join(".kin/knowledge.json"), "<<<<<<< ours\n{").unwrap();
+    let broken = machine.ingest(&repo, "kindex", ".kin");
+    assert_eq!(
+        broken["skipped_source_records"]["kindex: .kin/knowledge.json cannot be read"],
+        1
+    );
+    assert!(kin_rows(&machine).contains_key("n1"));
+    let error = refusal(&machine, &repo, ".kin/README.md");
+    assert!(error.contains("Ingest the `.kin` directory"), "{error}");
+    // A file past the size bound does not stop the ones beside it.
+    kin_shared(&repo, &[kin_note("n2", "Logs", "Wide.")]);
+    let large = fs::File::create(repo.join(".kin/ large.jsonl")).unwrap();
+    large.set_len(1 << 40).unwrap();
+    git(
+        &repo,
+        &["update-index", "--add", "--cacheinfo", EMPTY_LARGE],
+    );
+    let beside = machine.ingest(&repo, "kindex", ".kin");
+    assert_eq!(
+        beside["skipped_source_records"]["kindex: .kin/ large.jsonl cannot be read"], 1,
+        "{beside}"
+    );
+    let rows = kin_rows(&machine);
+    assert!(
+        rows.contains_key("n1") && rows.contains_key("n2"),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn a_tracked_kin_file_out_of_reach_withdraws_nothing_until_git_drops_it() {
+    let machine = Machine::new();
+    let repo = machine.repository("repo-a", REPO_A);
+    let kin = repo.join(".kin");
+    kin_shared(&repo, &[kin_note("n1", "Retries", "Retry once.")]);
+    let rule = "{\"id\":\"n2\",\"title\":\"Logs\",\"content\":\"Wide.\",\"audience\":\"team\"}\n";
+    fs::write(kin.join("rules.jsonl"), rule).unwrap();
+    git(&repo, &["add", "-A"]);
+    machine.ingest(&repo, "kindex", ".kin");
+
+    let unread = "kindex: .kin/rules.jsonl cannot be read";
+    fs::remove_file(kin.join("rules.jsonl")).unwrap();
+    let missing = machine.ingest(&repo, "kindex", ".kin");
+    assert_eq!(missing["skipped_source_records"][unread], 1, "{missing}");
+    assert!(kin_rows(&machine).contains_key("n2"));
+    std::os::unix::fs::symlink("nowhere", kin.join("rules.jsonl")).unwrap();
+    let linked = machine.ingest(&repo, "kindex", ".kin");
+    assert_eq!(linked["skipped_source_records"][unread], 1, "{linked}");
+    assert!(kin_rows(&machine).contains_key("n2"));
+
+    git(&repo, &["rm", "-qf", "--cached", ".kin/rules.jsonl"]);
+    machine.ingest(&repo, "kindex", ".kin");
+    let rows = kin_rows(&machine);
+    assert!(
+        rows.contains_key("n1") && !rows.contains_key("n2"),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn a_kin_page_is_taken_only_when_a_tracked_config_shares_the_directory() {
+    let machine = Machine::new();
+    let repo = machine.repository("repo-a", REPO_A);
+    let kin = repo.join(".kin");
+    let page = ".kin/README.md";
+    kin_shared(&repo, &[kin_note("n1", "Retries", "Retry once.")]);
+    fs::write(kin.join("README.md"), "# How we work\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    fs::write(kin.join("config"), "audience: team\n").unwrap();
+    // The settings are not in Git, so they share nothing.
+    machine.ingest(&repo, "kindex", ".kin");
+    assert!(!kin_rows(&machine).contains_key(page));
+    fs::write(kin.join("config"), "name: repo-a\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    machine.ingest(&repo, "kindex", ".kin");
+    assert!(!kin_rows(&machine).contains_key(page));
+
+    fs::write(kin.join("config"), "audience: public\n").unwrap();
+    machine.ingest(&repo, "kindex", ".kin");
+    assert!(kin_rows(&machine).contains_key(page));
+    // Settings behind a link say nothing, so the page is neither read nor withdrawn.
+    fs::rename(kin.join("config"), repo.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink("../elsewhere", kin.join("config")).unwrap();
+    let linked = machine.ingest(&repo, "kindex", ".kin");
+    let unread = "kindex: .kin/config cannot be read";
+    assert_eq!(linked["skipped_source_records"][unread], 1, "{linked}");
+    assert!(kin_rows(&machine).contains_key(page));
+
+    fs::remove_file(kin.join("config")).unwrap();
+    fs::write(kin.join("config"), "audience: private\n").unwrap();
+    machine.ingest(&repo, "kindex", ".kin");
+    assert!(!kin_rows(&machine).contains_key(page));
+}
+
+#[test]
+fn versions_of_a_kin_note_that_cannot_be_ordered_are_both_kept() {
+    let machine = Machine::new();
+    let repo = machine.repository("repo-a", REPO_A);
+    let mut early = kin_note("n1", "Retries", "Retry once.");
+    early["updated_at"] = json!("2026-08-01T00:00:00");
+    kin_shared(
+        &repo,
+        &[
+            early,
+            kin_note("n1", "Retries", "Retry twice."),
+            kin_note("n1", "Retries", "Never retry."),
+        ],
+    );
+    git(&repo, &["add", "-A"]);
+    let receipt = machine.ingest(&repo, "kindex", ".kin");
+    assert_eq!(receipt["observation_count"], 2, "{receipt}");
+    assert_eq!(
+        receipt["skipped_source_records"]["kindex: an earlier version of a note"],
+        1
+    );
+    let rows = format!("{:?}", kin_rows(&machine));
+    assert!(rows.contains("Retry twice.") && rows.contains("Never retry."));
+    assert!(!rows.contains("Retry once."), "{rows}");
+}
+
+#[test]
+fn only_the_latest_version_of_a_kin_note_speaks() {
+    let machine = Machine::new();
+    let repo = machine.repository("repo-a", REPO_A);
+    let at = |id: &str, content: &str, time: &str| {
+        let mut note = kin_note(id, id, content);
+        note["updated_at"] = json!(time);
+        note
+    };
+    let mut archived = at("n1", "Closed.", "2026-09-02T00:00:00");
+    archived["status"] = json!("archived");
+    // Later on the clock, and earlier in fact.
+    let mut early = at("n2", "Early.", "2026-09-01T09:00:00+09:00");
+    early["connections"] = json!([{"target": "n3", "type": "supersedes"}]);
+    let mut undated = kin_note("n4", "n4", "Undated.");
+    undated.as_object_mut().unwrap().remove("updated_at");
+    kin_shared(
+        &repo,
+        &[
+            at("n1", "Open.", "2026-09-01T00:00:00"),
+            archived,
+            early,
+            at("n2", "Late.", "2026-09-01T03:00:00+00:00"),
+            at("n3", "Stands.", "2026-09-01T00:00:00"),
+            at("n4", "Dated.", "2026-09-01T00:00:00"),
+            undated,
+        ],
+    );
+    git(&repo, &["add", "-A"]);
+    machine.ingest(&repo, "kindex", ".kin");
+    let rows = kin_rows(&machine);
+    assert!(!rows.contains_key("n1"), "{rows:?}");
+    assert_eq!(rows["n2"]["statement"], "Late.");
+    assert!(
+        rows["n3"]["attributes"]["superseded_by"].is_null(),
+        "{rows:?}"
+    );
+    assert_eq!(
+        rows.keys().filter(|id| id.starts_with("n4")).count(),
+        2,
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn a_note_put_back_as_it_was_stands_again() {
+    let machine = Machine::new();
+    let repo = machine.repository("repo-a", REPO_A);
+    let once = kin_note("n1", "Retries", "Retry once.");
+    let twice = kin_note("n1", "Retries", "Retry twice.");
+    for note in [&once, &twice, &once, &twice] {
+        kin_shared(&repo, &[note.clone()]);
+        git(&repo, &["add", "-A"]);
+        let receipt = machine.ingest(&repo, "kindex", ".kin");
+        let ledger = machine.ledger();
+        let standing: Vec<String> = ledger
+            .prepare("SELECT record FROM observations WHERE lifecycle='observed'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(standing.len(), 1, "{standing:?}");
+        let expected = note["content"].as_str().unwrap();
+        assert!(standing[0].contains(expected), "{standing:?}");
+        assert_eq!(receipt["state_changed"], true, "{receipt}");
+    }
+}
+
+/// Two files can hold the same text, and that says nothing about which version
+/// of either one stands.
+#[test]
+fn a_file_put_back_stands_alone_beside_one_that_matches_its_edit() {
+    let machine = Machine::new();
+    let repo = machine.repository("repo-a", REPO_A);
+    let adr = |body: &str| format!("---\nadr: 1\ntitle: Retries\nstatus: accepted\n---\n{body}\n");
+    let (once, twice) = (adr("Retry once."), adr("Retry twice."));
+    fs::create_dir_all(repo.join("adr")).unwrap();
+    fs::write(repo.join("adr/0002-b.md"), &twice).unwrap();
+    for text in [&once, &twice, &once] {
+        fs::write(repo.join("adr/0001-a.md"), text).unwrap();
+        git(&repo, &["add", "-A"]);
+        machine.ingest(&repo, "docs_adr", "adr");
+    }
+    let ledger = machine.ledger();
+    let standing: Vec<(String, String)> = ledger
+        .prepare("SELECT native_id, record FROM observations WHERE lifecycle='observed'")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|(id, _): &(String, String)| id.contains("0001-a"))
+        .collect();
+    assert_eq!(standing.len(), 1, "{standing:?}");
+    assert!(standing[0].1.contains("Retry once."), "{standing:?}");
+}

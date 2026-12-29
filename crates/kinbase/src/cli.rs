@@ -84,17 +84,32 @@ fn dispatch(json: bool, command: Command, native_stop: &mut bool) -> Result<(), 
     }
     let launcher = crate::launcher::Launcher::load()?;
     match command {
-        Command::Auth(AuthCommand::Login) => {
+        Command::Auth(command) => {
             let config = launcher
                 .user
                 .as_ref()
                 .map_or(Ok(None), crate::config::UserConfig::oidc)?
                 .ok_or_else(|| ContractError::invariant("OIDC is not configured"))?;
-            let email = crate::oidc::login(&config, json)?;
-            if json {
-                crate::output::emit(&serde_json::json!({"signed_in_as": email}), true);
-            } else {
-                println!("signed in as {email}");
+            match command {
+                AuthCommand::Login => {
+                    let email = crate::oidc::login(&config, json)?;
+                    if json {
+                        crate::output::emit(&serde_json::json!({"signed_in_as": email}), true);
+                    } else {
+                        println!("signed in as {email}");
+                    }
+                }
+                // Without this, another program on the machine that has to
+                // know who is asking could only open the session file itself,
+                // and would miss the renewal that keeps the token good.
+                AuthCommand::Token => {
+                    let token = crate::oidc::fresh_id_token(&config)?;
+                    if json {
+                        crate::output::emit(&serde_json::json!({"id_token": token}), true);
+                    } else {
+                        println!("{token}");
+                    }
+                }
             }
         }
         Command::Company(CompanyCommand::Init { config }) => {

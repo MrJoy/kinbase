@@ -173,6 +173,63 @@ fn login_then_request_refreshes_once_and_reaches_the_store() {
     assert!(diag.get("at").is_some_and(|at| !at.is_null()));
 }
 
+/// Another program on the machine learns who is asking from this command, so
+/// it never opens the session file and never sees what renews the session.
+#[test]
+fn auth_token_prints_only_a_current_id_token() {
+    let rig = Rig::boot(Cfg::oidc());
+    let ask = |json: bool| {
+        let args: &[&str] = if json {
+            &["auth", "token", "--json"]
+        } else {
+            &["auth", "token"]
+        };
+        rig.run(args, None)
+    };
+    let id = || {
+        let value: Value =
+            serde_json::from_slice(&fs::read(rig.oidc_path()).expect("oidc.json")).unwrap();
+        value["id_token"].as_str().expect("id token").to_owned()
+    };
+    let signed_out = ask(false);
+    assert_code(&signed_out, DENIED);
+    has(&signed_out, LOGIN);
+
+    // Still good for a while: the one held, with no word to the provider.
+    rig.seed(SEEDED_REFRESH, 3600);
+    let held = id();
+    let plain = ask(false);
+    ok(&plain);
+    assert_eq!(stdout(&plain), format!("{held}\n"));
+    assert_eq!(body(&ask(true)), json!({"id_token": held}));
+    assert_eq!(rig.view().refresh_calls, 0);
+
+    // About to end: renewed first, and only the ID token is printed.
+    rig.seed(SEEDED_REFRESH, 60);
+    let ending = id();
+    let renewed = ask(false);
+    ok(&renewed);
+    assert_eq!(rig.view().refresh_calls, 1);
+    assert_ne!(id(), ending);
+    assert_eq!(stdout(&renewed), format!("{}\n", id()));
+    let said = stdout(&renewed) + &stderr(&renewed);
+    assert!(!said.contains(SEEDED_REFRESH) && !said.contains(&saved_refresh(&rig)));
+
+    // Can't be renewed: a failure, never the old token.
+    rig.seed(SEEDED_REFRESH, 60);
+    let ending = id();
+    rig.script_mut(|script| script.http_status = Some(502));
+    let down = ask(false);
+    assert_code(&down, DOWN);
+    assert!(!(stdout(&down) + &stderr(&down)).contains(&ending));
+}
+
+#[test]
+fn auth_token_needs_a_configured_provider() {
+    let rig = Rig::boot(Cfg::oidc().quiet().parts(false, false, false));
+    assert_code(&rig.run(&["auth", "token"], None), BAD);
+}
+
 /// A machine that has signed in but where no `repo init` has run: the signed
 /// snapshot it holds is its proof of time, and nothing has to write a clock
 /// into the private store for it. Before that snapshot there is no such proof.

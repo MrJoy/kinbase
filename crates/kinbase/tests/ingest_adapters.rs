@@ -882,6 +882,43 @@ fn a_note_kindex_says_is_withdrawn_is_retired() {
     assert_eq!(standing, ["0000000000a3", "0000000000a6"], "{receipt}");
 }
 
+#[test]
+fn a_kindex_note_that_does_not_say_where_it_stands_is_never_withdrawn() {
+    let machine = Machine::new();
+    let repo = machine.repository("repo-a", REPO_A);
+    let export = repo.join("export.jsonl");
+    fs::write(&export, KINDEX_EXPORT).unwrap();
+    machine.ingest(&repo, "kindex", "export.jsonl");
+    let before = kindex_rows(&machine);
+    // One field of a4 at a time: gone, empty, or not a value Kindex writes.
+    for (from, to) in [
+        (r#""status":"active","#, ""),
+        (r#""status":"active""#, r#""status":"""#),
+        (r#""status":"active""#, r#""status":null"#),
+        (r#""audience":"team","#, ""),
+        (r#""audience":"team""#, r#""audience":"everyone""#),
+    ] {
+        let whole = kindex_export_of(|record| record["id"] != "0000000000a4");
+        let a4 = kindex_export_of(|record| record["id"] == "0000000000a4");
+        assert!(a4.contains(from), "{a4}");
+        let damaged = whole + &a4.replacen(from, to, 1);
+        fs::write(&export, damaged).unwrap();
+        let text = refusal(&machine, &repo, "export.jsonl");
+        assert!(text.contains("has a record that cannot be read"), "{text}");
+        assert_eq!(kindex_rows(&machine), before, "{to}");
+    }
+    // A status from a later Kindex is not a withdrawal either, nor a new note.
+    let mut later = kindex_export_of(|record| record["id"] == "0000000000a4").replacen(
+        r#""status":"active""#,
+        r#""status":"paused""#,
+        1,
+    );
+    later += &kindex_export_of(|record| record["id"] == "0000000000a5");
+    fs::write(&export, later).unwrap();
+    machine.ingest(&repo, "kindex", "export.jsonl");
+    assert_eq!(kindex_rows(&machine), before);
+}
+
 fn refusal(machine: &Machine, repo: &Path, source: &str) -> String {
     let output = machine.kinbase(
         repo,

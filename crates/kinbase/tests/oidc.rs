@@ -204,12 +204,43 @@ fn a_signed_in_machine_takes_its_clock_from_the_store_it_verified() {
             None,
         )
     };
-    let refused = project();
-    let why = stderr(&refused);
-    assert!(why.contains("no recorded proof clock"), "{why}");
+    // The commands that write take the clock from the same place.
+    let repo = rig.repo.display().to_string();
+    let ticket = rig.repo.join("tickets.jsonl");
+    fs::write(
+        &ticket,
+        "{\"id\":\"ENG-1\",\"title\":\"Retries\",\"body\":\"The scheduler retries a failed job three times.\"}\n",
+    )
+    .expect("ticket");
+    let ticket = ticket.display().to_string();
+    let ingest = || {
+        rig.run(
+            &[
+                "ingest",
+                "issue_tracker",
+                &ticket,
+                "--repo",
+                &repo,
+                "--json",
+            ],
+            None,
+        )
+    };
+    let admit = || {
+        rig.run(
+            &[
+                "corpus", "admit", "--store", "codebase", "--repo", &repo, "--json",
+            ],
+            None,
+        )
+    };
+    for refused in [project(), ingest(), admit()] {
+        let why = stderr(&refused);
+        assert!(!refused.status.success(), "{}", stdout(&refused));
+        assert!(why.contains("no recorded proof clock"), "{why}");
+    }
     ok(&rig.login(false));
     let now = kinbase::time::proof_clock().as_of;
-    let repo = rig.repo.display().to_string();
     ok(&rig.run(
         &["--json", "status", "--repo", &repo, "--as-of", &now],
         None,
@@ -221,9 +252,30 @@ fn a_signed_in_machine_takes_its_clock_from_the_store_it_verified() {
         "authority-snapshot:issued_at"
     );
     // What an installer asks to learn whether the machine is ready.
-    let asked = rig.run(&["--json", "status", "--repo", &repo], None);
-    ok(&asked);
-    assert_eq!(body(&asked)["as_of_source"], "authority-snapshot:issued_at");
+    let signed_at = || {
+        let asked = rig.run(&["--json", "status", "--repo", &repo], None);
+        ok(&asked);
+        assert_eq!(body(&asked)["as_of_source"], "authority-snapshot:issued_at");
+        body(&asked)["as_of"].clone()
+    };
+    signed_at();
+    // A write may fetch a newer snapshot first, and is dated by that one.
+    let ingested = ingest();
+    ok(&ingested);
+    assert_eq!(
+        body(&ingested)["observations"][0]["observed_at"],
+        signed_at()
+    );
+    let admitted = admit();
+    ok(&admitted);
+    assert_eq!(body(&admitted)["admitted"], 1, "{}", stdout(&admitted));
+    let admitted = kinbase::store::read_events(&rig.repo.join(".kin")).expect("events");
+    let dated: Vec<Value> = admitted
+        .iter()
+        .filter(|event| event.statement.contains("scheduler retries"))
+        .map(|event| json!(event.asserted_at))
+        .collect();
+    assert_eq!(dated, [signed_at()]);
 }
 
 #[test]

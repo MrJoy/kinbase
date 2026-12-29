@@ -2610,7 +2610,8 @@ pub fn is_kindex_export_source(source: &Path) -> bool {
 /// The records of a `kin export` document (a JSON array, or one object a
 /// line); None when the bytes are some other document. One bad record refuses
 /// the whole export: what that record said is unknown, and it may have been a
-/// withdrawal.
+/// withdrawal. A record that does not say whether it stands and who it is for
+/// is a bad one.
 fn kindex_records(bytes: &[u8]) -> Result<Option<Vec<Map<String, Value>>>, ContractError> {
     let partial = || {
         ContractError::refused(
@@ -2645,7 +2646,19 @@ fn kindex_records(bytes: &[u8]) -> Result<Option<Vec<Map<String, Value>>>, Contr
     if values.first().is_some_and(|value| !is_node(value)) {
         return Ok(None);
     }
-    if !values.iter().all(is_node) {
+    let says_where_it_stands = |value: &Value| {
+        value["status"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty())
+            && matches!(
+                value["audience"].as_str(),
+                Some("private" | "team" | "org" | "public")
+            )
+    };
+    if !values
+        .iter()
+        .all(|value| is_node(value) && says_where_it_stands(value))
+    {
         return Err(partial());
     }
     Ok(Some(
@@ -2662,8 +2675,9 @@ fn kindex_records(bytes: &[u8]) -> Result<Option<Vec<Map<String, Value>>>, Contr
 /// Read one `kin export` document. Kindex says who a node is for and whether
 /// it stands. This adapter feeds the Codebase store, which ships with the
 /// repository, so it takes only standing nodes meant for the team or the public,
-/// not those marked for the organization. A node it does not take is withdrawn:
-/// Kindex says here that it no longer stands, or is no longer for this store.
+/// not those marked for the organization. A node is withdrawn only when Kindex
+/// says here that it no longer stands, or is no longer for this store. A status
+/// this adapter does not know says neither, so that node stays as it was.
 fn read_kindex_export(
     scan: &mut SourceScan,
     path: &Path,
@@ -2675,13 +2689,17 @@ fn read_kindex_export(
     for record in records {
         let text = |key: &str| record.get(key).and_then(Value::as_str).map(str::to_owned);
         let id = text("id").unwrap_or_default();
-        if !matches!(
-            text("status").as_deref(),
-            Some("active") | Some("open-question")
-        ) {
-            scan.skip("kindex: node is not active");
-            withdrawn.insert(id);
-            continue;
+        match text("status").as_deref() {
+            Some("active" | "open-question") => {}
+            Some("archived" | "deprecated" | "superseded") => {
+                scan.skip("kindex: node is not active");
+                withdrawn.insert(id);
+                continue;
+            }
+            _ => {
+                scan.skip("kindex: node status is not one this adapter knows");
+                continue;
+            }
         }
         if !matches!(text("audience").as_deref(), Some("team") | Some("public")) {
             scan.skip("kindex: audience is not team or public");

@@ -360,8 +360,7 @@ includes:
 - `github_export`: `gh` JSON output or recorded export for issues, PRs, reviews,
   merged/closed state; live access is optional but native JSON parsing is not;
 - `runtime_evidence`: canonical command/config/trace envelopes;
-- `kindex`: exported graph facts, and a repository's `.kin/`: its signed events,
-  its shared notes and its generated indexes, never `.kin/local/`;
+- `kindex`: exported SQLite graph facts and `.kin/` events/indexes;
 - `authority_answer`: signed responses to registered questions.
 
 Corpus builds are manifests over exact adapter receipts. A source-class count alone

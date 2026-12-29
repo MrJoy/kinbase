@@ -11,11 +11,11 @@ Notable changes to Kinbase. Dates are UTC.
   JSONL and Markdown notes beside them, and one observation each for `index.json`
   and `code-map.json`. Before, it left these files out without saying so. It takes
   only files Git tracks and notes marked `team` or `public`, never opens
-  `.kin/local/`, and changes nothing under `.kin/`. No note is given an author: its
+  `.kin/local/`, and rewrites none of these files. No note is given an author: its
   provenance is `unknown`. Markdown and the two snapshots carry no audience, so they are read only
   when a tracked `.kin/config` says `audience: team` or `public`. A note that leaves
   the files is withdrawn on the next ingest, and nothing is withdrawn while a file Git
-  still tracks cannot be read.
+  still tracks cannot be read. Of several versions of a note, the latest stands.
 - `kinbase session abandon-fanout --destination company:<id>`: settles this
   repository's fan-outs to a Company destination not expected to commit them (an
   event parked in the steward queue) as refused, so recovery stops posting them on
@@ -59,6 +59,9 @@ Notable changes to Kinbase. Dates are UTC.
 
 ### Fixed
 
+- A record its source puts back as it was stands again on the next ingest, and the
+  version that had replaced it becomes history. The replaced version used to stay
+  current.
 - `ingest kindex` reads what `kin export --format jsonl` (or `json`) writes and
   refuses Kindex's own database, naming the command to run. It used to open the
   database and guess: any note whose `prov_source` or `prov_who` held other text

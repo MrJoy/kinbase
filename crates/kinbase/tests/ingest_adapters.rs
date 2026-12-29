@@ -1538,6 +1538,9 @@ fn a_kin_directory_is_indexed_and_kept_without_guessing_an_author() {
     );
 }
 
+/// Git's empty blob, listed under the name of a file too large to read.
+const EMPTY_LARGE: &str = "100644,e69de29bb2d1d6434b8b29ae775ad8c2e48c5391,.kin/ large.jsonl";
+
 #[test]
 fn a_kin_file_that_cannot_be_read_withdraws_nothing() {
     let machine = Machine::new();
@@ -1556,6 +1559,24 @@ fn a_kin_file_that_cannot_be_read_withdraws_nothing() {
     assert!(kin_rows(&machine).contains_key("n1"));
     let error = refusal(&machine, &repo, ".kin/README.md");
     assert!(error.contains("Ingest the `.kin` directory"), "{error}");
+    // A file past the size bound does not stop the ones beside it.
+    kin_shared(&repo, &[kin_note("n2", "Logs", "Wide.")]);
+    let large = fs::File::create(repo.join(".kin/ large.jsonl")).unwrap();
+    large.set_len(1 << 40).unwrap();
+    git(
+        &repo,
+        &["update-index", "--add", "--cacheinfo", EMPTY_LARGE],
+    );
+    let beside = machine.ingest(&repo, "kindex", ".kin");
+    assert_eq!(
+        beside["skipped_source_records"]["kindex: .kin/ large.jsonl cannot be read"], 1,
+        "{beside}"
+    );
+    let rows = kin_rows(&machine);
+    assert!(
+        rows.contains_key("n1") && rows.contains_key("n2"),
+        "{rows:?}"
+    );
 }
 
 #[test]
@@ -1647,4 +1668,73 @@ fn versions_of_a_kin_note_that_cannot_be_ordered_are_both_kept() {
     let rows = format!("{:?}", kin_rows(&machine));
     assert!(rows.contains("Retry twice.") && rows.contains("Never retry."));
     assert!(!rows.contains("Retry once."), "{rows}");
+}
+
+#[test]
+fn only_the_latest_version_of_a_kin_note_speaks() {
+    let machine = Machine::new();
+    let repo = machine.repository("repo-a", REPO_A);
+    let at = |id: &str, content: &str, time: &str| {
+        let mut note = kin_note(id, id, content);
+        note["updated_at"] = json!(time);
+        note
+    };
+    let mut archived = at("n1", "Closed.", "2026-09-02T00:00:00");
+    archived["status"] = json!("archived");
+    // Later on the clock, and earlier in fact.
+    let mut early = at("n2", "Early.", "2026-09-01T09:00:00+09:00");
+    early["connections"] = json!([{"target": "n3", "type": "supersedes"}]);
+    let mut undated = kin_note("n4", "n4", "Undated.");
+    undated.as_object_mut().unwrap().remove("updated_at");
+    kin_shared(
+        &repo,
+        &[
+            at("n1", "Open.", "2026-09-01T00:00:00"),
+            archived,
+            early,
+            at("n2", "Late.", "2026-09-01T03:00:00+00:00"),
+            at("n3", "Stands.", "2026-09-01T00:00:00"),
+            at("n4", "Dated.", "2026-09-01T00:00:00"),
+            undated,
+        ],
+    );
+    git(&repo, &["add", "-A"]);
+    machine.ingest(&repo, "kindex", ".kin");
+    let rows = kin_rows(&machine);
+    assert!(!rows.contains_key("n1"), "{rows:?}");
+    assert_eq!(rows["n2"]["statement"], "Late.");
+    assert!(
+        rows["n3"]["attributes"]["superseded_by"].is_null(),
+        "{rows:?}"
+    );
+    assert_eq!(
+        rows.keys().filter(|id| id.starts_with("n4")).count(),
+        2,
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn a_note_put_back_as_it_was_stands_again() {
+    let machine = Machine::new();
+    let repo = machine.repository("repo-a", REPO_A);
+    let once = kin_note("n1", "Retries", "Retry once.");
+    let twice = kin_note("n1", "Retries", "Retry twice.");
+    for note in [&once, &twice, &once, &twice] {
+        kin_shared(&repo, &[note.clone()]);
+        git(&repo, &["add", "-A"]);
+        let receipt = machine.ingest(&repo, "kindex", ".kin");
+        let ledger = machine.ledger();
+        let standing: Vec<String> = ledger
+            .prepare("SELECT record FROM observations WHERE lifecycle='observed'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(standing.len(), 1, "{standing:?}");
+        let expected = note["content"].as_str().unwrap();
+        assert!(standing[0].contains(expected), "{standing:?}");
+        assert_eq!(receipt["state_changed"], true, "{receipt}");
+    }
 }

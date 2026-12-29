@@ -612,6 +612,33 @@ pub fn ingest(
                 merged.lifecycle = "observed".to_owned();
                 merged.observed_at = now.clone();
             }
+            // The source went back to an earlier version of this record, so that
+            // version stands again and the one that had replaced it is history.
+            let same_native = || prior_by_native.get(&record.native_id).into_iter().flatten();
+            if record.present
+                && merged.lifecycle == "superseded"
+                && !same_native()
+                    .any(|row| row.lifecycle == "observed" && row.content_digest == digest)
+            {
+                merged.lifecycle = "observed".to_owned();
+                merged.observed_at = now.clone();
+                for displaced in same_native().filter(|row| {
+                    row.lifecycle == "observed" && !present_digests.contains(&row.content_digest)
+                }) {
+                    let mut retired = displaced.clone();
+                    retired.lifecycle = "superseded".to_owned();
+                    private.update_observation(&retired)?;
+                    let change = json!({
+                        "observation_id": displaced.observation_id,
+                        "new_observation_id": merged.observation_id,
+                        "from_disposition": displaced.disposition,
+                        "to_disposition": "amended_new_observation",
+                        "observed_at": now
+                    });
+                    private.audit("disposition-change", &change)?;
+                    changed_dispositions.push(change);
+                }
+            }
             if merged != *existing {
                 private.update_observation(&merged)?;
                 if merged.lifecycle != existing.lifecycle {
@@ -815,21 +842,25 @@ pub fn ingest(
             })
         })
         .collect();
-    if derived_facts.is_empty() {
-        // Reducer-owned events (`.kin/events`) derive through the reducer;
-        // report their fact bindings from the event itself.
-        for observation in &reported {
-            if observation.reducer_owned == Some(true) {
-                derived_facts.push(json!({
-                    "fact_id": format!("fact_{:x}", Sha256::digest(format!("{}\0{}", observation.scope.clone().unwrap_or_default(), observation.statement.clone().unwrap_or_default()).as_bytes())),
-                    "logical_key": observation.logical_key,
-                    "logical_scope": observation.scope,
-                    "atom_kind": "claim",
-                    "disposition": observation.disposition,
-                    "admitted": observation.lifecycle == "observed",
-                    "reducer_owned": true
-                }));
-            }
+    // Reducer-owned events (`.kin/events`) derive through the reducer; report
+    // their fact bindings from the event itself, beside any note's facts.
+    let bound: std::collections::BTreeSet<String> = derived_facts
+        .iter()
+        .filter_map(|fact| fact["evidence_refs"].as_array())
+        .flatten()
+        .filter_map(|id| id.as_str().map(str::to_owned))
+        .collect();
+    for observation in &reported {
+        if observation.reducer_owned == Some(true) && !bound.contains(&observation.observation_id) {
+            derived_facts.push(json!({
+                "fact_id": format!("fact_{:x}", Sha256::digest(format!("{}\0{}", observation.scope.clone().unwrap_or_default(), observation.statement.clone().unwrap_or_default()).as_bytes())),
+                "logical_key": observation.logical_key,
+                "logical_scope": observation.scope,
+                "atom_kind": "claim",
+                "disposition": observation.disposition,
+                "admitted": observation.lifecycle == "observed",
+                "reducer_owned": true
+            }));
         }
     }
     let fact_count = derived_facts.len();

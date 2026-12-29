@@ -2828,13 +2828,30 @@ fn kin_records(path: &Path, bytes: &[u8]) -> Option<Vec<Map<String, Value>>> {
     objects(document["records"].as_object()?.values().cloned().collect())
 }
 
-/// One note in a `.kin/` file, or why this adapter does not take it. A note a
-/// person or an agent wrote by hand may have no ID, so its file and title name it.
-fn kin_note(
-    unit: &str,
-    record: Map<String, Value>,
-    edges: &mut Vec<(String, String, String)>,
-) -> Result<KindexNode, &'static str> {
+/// One version of a note, as one line or record of a `.kin/` file states it.
+struct KinNote {
+    file: PathBuf,
+    node: KindexNode,
+    links: Vec<(String, String)>,
+    /// Why this version is not to be taken, when it is the one that stands.
+    closed: Option<&'static str>,
+}
+
+impl KinNote {
+    /// When this version was written, and whether that time states its offset.
+    /// Kindex states none, so only times of the same sort can be ordered.
+    fn written(&self) -> Option<(bool, chrono::NaiveDateTime)> {
+        let text = self.node.metadata.get("updated_at")?.as_str()?;
+        if let Ok(time) = chrono::DateTime::parse_from_rfc3339(text) {
+            return Some((true, time.naive_utc()));
+        }
+        Some((false, text.parse().ok()?))
+    }
+}
+
+/// One note in a `.kin/` file, or why it is not one. A note a person or an agent
+/// wrote by hand may have no ID, so its file and title name it.
+fn kin_note(file: &Path, unit: &str, record: Map<String, Value>) -> Result<KinNote, &'static str> {
     let text = |key: &str| {
         record
             .get(key)
@@ -2846,20 +2863,20 @@ fn kin_note(
     if title.is_none() && text("content").is_none() {
         return Err("kindex: record is not a note");
     }
-    if !matches!(text("audience").as_deref(), Some("team" | "public")) {
-        return Err("kindex: audience is not team or public");
-    }
-    if !matches!(
-        text("status").as_deref(),
-        None | Some("active" | "open-question")
-    ) {
-        return Err("kindex: node is not active");
-    }
     let id = match (text("id"), &title) {
         (Some(id), _) => id,
         (None, Some(title)) => format!("{unit}#{title}"),
         (None, None) => return Err("kindex: note has neither an ID nor a title"),
     };
+    let mut closed = None;
+    if !matches!(text("audience").as_deref(), Some("team" | "public")) {
+        closed = Some("kindex: audience is not team or public");
+    } else if !matches!(
+        text("status").as_deref(),
+        None | Some("active" | "open-question")
+    ) {
+        closed = Some("kindex: node is not active");
+    }
     let mut metadata = record.clone();
     for key in ["id", "type", "title", "content"] {
         metadata.remove(key);
@@ -2868,28 +2885,39 @@ fn kin_note(
         .get("verification")
         .and_then(|value| value["invalid_at"].as_str())
     {
-        let end = crate::time::normalize_foreign_time(end)
-            .ok_or("kindex: note stopped holding at a time that cannot be read")?;
-        metadata.insert("effective_until".to_owned(), json!(end));
+        if let Some(end) = crate::time::normalize_foreign_time(end) {
+            metadata.insert("effective_until".to_owned(), json!(end));
+        } else {
+            closed = closed.or(Some(
+                "kindex: note stopped holding at a time that cannot be read",
+            ));
+        }
     }
-    for edge in record
+    let links = record
         .get("connections")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-    {
-        if let (Some(to), Some(kind)) = (edge["target"].as_str(), edge["type"].as_str()) {
-            edges.push((id.clone(), to.to_owned(), kind.to_owned()));
-        }
-    }
-    Ok(KindexNode {
-        node_type: text("type"),
-        title,
-        content: text("content"),
-        metadata,
-        asserted_at: text("updated_at")
-            .and_then(|value| crate::time::normalize_foreign_time(&value)),
-        id,
+        .filter_map(|edge| {
+            Some((
+                edge["target"].as_str()?.to_owned(),
+                edge["type"].as_str()?.to_owned(),
+            ))
+        })
+        .collect();
+    Ok(KinNote {
+        file: file.to_path_buf(),
+        node: KindexNode {
+            node_type: text("type"),
+            title,
+            content: text("content"),
+            metadata,
+            asserted_at: text("updated_at")
+                .and_then(|value| crate::time::normalize_foreign_time(&value)),
+            id,
+        },
+        links,
+        closed,
     })
 }
 
@@ -2900,13 +2928,19 @@ fn kin_note(
 /// directories stays unread, and no file is changed.
 fn scan_kin_directory(source: &Path, repo: &Repository) -> Result<SourceScan, ContractError> {
     let mut scan = SourceScan::default();
-    let tracked = crate::codebase::git(source, &["ls-files", "-z", "--", "."])?;
+    // `-s` puts each name after a tab, so no name loses its own spaces, and a
+    // file in an unfinished merge is listed more than once.
+    let listed = crate::codebase::git(source, &["ls-files", "-s", "-z", "--", "."])?;
+    let tracked: BTreeSet<&str> = listed
+        .split('\0')
+        .filter_map(|entry| Some(entry.split_once('\t')?.1))
+        .collect();
     let regular =
         |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file());
     // Markdown and snapshots carry no audience of their own, so they are taken
     // only when the directory's settings, themselves in Git, name one.
     let mut shared = false;
-    if tracked.split('\0').any(|name| name == "config") {
+    if tracked.contains("config") {
         let path = source.join("config");
         let settings = regular(&path)
             .then(|| read_bounded(&path).ok())
@@ -2927,12 +2961,11 @@ fn scan_kin_directory(source: &Path, repo: &Repository) -> Result<SourceScan, Co
             scan.withdrawn = Some(BTreeSet::new());
         }
     }
-    let mut notes: Vec<(PathBuf, KindexNode)> = Vec::new();
-    let mut edges: Vec<(String, String, String)> = Vec::new();
-    for name in tracked.split('\0').filter(|name| !name.contains('/')) {
+    let mut notes: Vec<KinNote> = Vec::new();
+    for name in tracked.into_iter().filter(|name| !name.contains('/')) {
         let path = source.join(name);
         // `config` and `kinbase.toml` are settings, and dotfiles are Git's.
-        if name.is_empty() || name.starts_with('.') || matches!(name, "config" | "kinbase.toml") {
+        if name.starts_with('.') || matches!(name, "config" | "kinbase.toml") {
             continue;
         }
         let snapshot = matches!(name, "index.json" | "code-map.json");
@@ -2943,13 +2976,13 @@ fn scan_kin_directory(source: &Path, repo: &Repository) -> Result<SourceScan, Co
         }
         let unit = relative_to(&repo.root, &path);
         // Git still lists it, so its notes were not removed: they are only out
-        // of reach, behind a link or missing from this working tree.
-        if !regular(&path) {
+        // of reach, behind a link, missing from this working tree or unreadable.
+        let read = regular(&path).then(|| read_bounded(&path).ok()).flatten();
+        let Some(bytes) = read else {
             scan.skip(format!("kindex: {unit} cannot be read"));
             scan.withdrawn = Some(BTreeSet::new());
             continue;
-        }
-        let bytes = read_bounded(&path)?;
+        };
         check_budget(&mut scan, bytes.len())?;
         if snapshot || markdown {
             if !shared {
@@ -2980,9 +3013,9 @@ fn scan_kin_directory(source: &Path, repo: &Repository) -> Result<SourceScan, Co
             };
             scan.unit_ids.insert(unit.clone());
             let digest = json!({"sha256": sha256_bytes(&bytes)});
-            notes.push((
-                path,
-                KindexNode {
+            notes.push(KinNote {
+                file: path,
+                node: KindexNode {
                     id: unit,
                     node_type: None,
                     title: Some(title),
@@ -2990,7 +3023,9 @@ fn scan_kin_directory(source: &Path, repo: &Repository) -> Result<SourceScan, Co
                     metadata: digest.as_object().cloned().unwrap_or_default(),
                     asserted_at: None,
                 },
-            ));
+                links: Vec::new(),
+                closed: None,
+            });
             continue;
         }
         scan.unit_ids.insert(unit.clone());
@@ -3002,8 +3037,8 @@ fn scan_kin_directory(source: &Path, repo: &Repository) -> Result<SourceScan, Co
             continue;
         };
         for record in records {
-            match kin_note(&unit, record, &mut edges) {
-                Ok(note) => notes.push((path.clone(), note)),
+            match kin_note(&path, &unit, record) {
+                Ok(note) => notes.push(note),
                 Err(reason) => scan.skip(reason),
             }
         }
@@ -3019,36 +3054,47 @@ fn scan_kin_directory(source: &Path, repo: &Repository) -> Result<SourceScan, Co
         scan.skip("kindex: file is not in Git");
     }
     // A shared file keeps every version of a note that was published to it.
-    // The latest stands. Two that cannot be ordered disagree, and are both kept.
-    let written = |note: &KindexNode| {
-        note.metadata
-            .get("updated_at")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned()
-    };
-    let mut latest: BTreeMap<String, String> = BTreeMap::new();
-    for (_, note) in &notes {
-        let known = latest.entry(note.id.clone()).or_default();
-        *known = written(note).max(known.clone());
+    // The latest stands, even when it says that the note is closed. Two that
+    // cannot be ordered disagree, and are both kept.
+    let mut latest: BTreeMap<(String, bool), chrono::NaiveDateTime> = BTreeMap::new();
+    for note in &notes {
+        if let Some((zoned, time)) = note.written() {
+            let known = latest.entry((note.node.id.clone(), zoned)).or_insert(time);
+            *known = time.max(*known);
+        }
     }
+    let mut versions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut kept: Vec<(PathBuf, KindexNode)> = Vec::new();
-    for (path, mut note) in notes {
-        if written(&note) != latest[&note.id] {
+    let mut edges: Vec<(String, String, String)> = Vec::new();
+    for note in notes {
+        if note
+            .written()
+            .is_some_and(|(zoned, time)| time < latest[&(note.node.id.clone(), zoned)])
+        {
             scan.skip("kindex: an earlier version of a note");
             continue;
         }
-        if let Some((_, first)) = kept.iter().find(|(_, other)| other.id == note.id) {
-            if *first == note {
-                continue;
-            }
-            let body = json!([note.title, note.content, note.metadata]);
-            let digest = sha256_bytes(&crate::json::canonical_bytes(&body));
-            let first = std::mem::take(&mut note.id);
-            note.id = format!("{first}#{}", &digest[..12]);
-            edges.push((note.id.clone(), first, "contradicts".to_owned()));
+        if let Some(reason) = note.closed {
+            scan.skip(reason);
+            continue;
         }
-        kept.push((path, note));
+        let mut node = note.node;
+        let body = json!([node.node_type, node.title, node.content, node.metadata]);
+        let digest = sha256_bytes(&crate::json::canonical_bytes(&body));
+        let known = versions.entry(node.id.clone()).or_default();
+        let another = !known.is_empty();
+        if !known.insert(digest.clone()) {
+            continue;
+        }
+        if another {
+            let first = std::mem::take(&mut node.id);
+            node.id = format!("{first}#{}", &digest[..12]);
+            edges.push((node.id.clone(), first, "contradicts".to_owned()));
+        }
+        for (to, kind) in note.links {
+            edges.push((node.id.clone(), to, kind));
+        }
+        kept.push((note.file, node));
     }
     record_kindex_nodes(&mut scan, repo, kept, &edges);
     Ok(scan)

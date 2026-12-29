@@ -1140,6 +1140,17 @@ fn signed_events_and_kindex_notes_in_one_kin_directory_are_both_taken() {
     assert_eq!(receipt["observation_count"], 2, "{receipt}");
     assert_eq!(receipt["quarantined_count"], 0, "{receipt}");
     assert!(receipt["manifest_publication"].is_object(), "{receipt}");
+    // The receipt binds the signed event's fact beside the note's.
+    let facts = receipt["derived_facts"].as_array().expect("facts");
+    assert_eq!(facts.len(), 2, "{receipt}");
+    assert_eq!(
+        facts
+            .iter()
+            .filter(|fact| fact["reducer_owned"] == true)
+            .count(),
+        1,
+        "{receipt}"
+    );
     // A change to a note alone publishes no new manifest of the signed events.
     let mut notes = fs::read(kin.join("notes.jsonl")).expect("notes");
     notes.extend_from_slice(b"{\"id\":\"n2\",\"title\":\"Retries\",\"audience\":\"team\"}\n");

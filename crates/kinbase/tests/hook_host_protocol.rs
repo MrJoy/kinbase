@@ -798,6 +798,58 @@ fn a_hook_of_grok_build_that_comes_late_does_not_queue_the_prompt_again() {
 }
 
 #[test]
+fn a_settled_prompt_is_not_worked_again_when_its_removal_was_cut_short() {
+    let temp = TempDir::new().expect("tempdir");
+    let world = world(&temp);
+    let session = "host-session-23";
+    let queue = |name: &str| {
+        let event = queue_entry(
+            &world,
+            name,
+            session,
+            &prompt_record("We chose to keep three retries."),
+            121,
+            121,
+        );
+        fs::write(event.with_file_name(format!("{name}.done")), "").expect("receipt");
+        event
+    };
+    let left = || {
+        let mut names: Vec<_> = fs::read_dir(pending_dir(&world))
+            .expect("pending")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    // The process ended before it removed the prompt a worker had, or one
+    // still in the queue: the sweep ends the removal.
+    let worked = queue("worked");
+    fs::rename(&worked, worked.with_file_name("worked.working.jsonl")).expect("taken");
+    queue("waiting");
+    let stop = json!({"session_id": session, "cwd": world.repo.display().to_string(),
+                      "hook_event_name": "Stop"});
+    kinbase(
+        &world,
+        &["hooks", "dispatch", "claude", "Stop", "--json"],
+        &[],
+        stop.to_string().as_bytes(),
+    );
+    assert_eq!(left(), ["waiting.done", "worked.done"]);
+    // A worker that was started for it takes nothing.
+    let claimed = queue("claimed").display().to_string();
+    let output = kinbase(
+        &world,
+        &["session", "observe", session, "--consume", "--json", "--event", &claimed],
+        &[],
+        b"",
+    );
+    assert!(output.status.success());
+    assert_eq!(left(), ["claimed.done", "waiting.done", "worked.done"]);
+    assert!(!world.personal.join("observations.jsonl").exists());
+}
+
+#[test]
 fn a_failed_worker_keeps_the_prompt_for_a_bounded_retry() {
     let temp = TempDir::new().expect("tempdir");
     let world = world(&temp);

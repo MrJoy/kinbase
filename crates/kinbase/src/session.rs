@@ -133,12 +133,24 @@ fn remove_pending(directory: &Path, token: &str) {
 }
 
 /// The prompt is dealt with: recorded, or given up. The receipt, which holds
-/// nothing, comes first, so no hook finds neither it nor the prompt.
+/// nothing, comes first, so no hook finds neither it nor the prompt. Without
+/// it the prompt stays, for a later sweep to settle.
 fn settle_prompt(directory: &Path, token: &str, once: bool) {
-    if once {
-        let _ = write_new_private_file(&done_path(directory, token), b"");
+    let done = done_path(directory, token);
+    if once && write_new_private_file(&done, b"").is_err() && !done.exists() {
+        return;
     }
     remove_pending(directory, token);
+}
+
+/// Whether the prompt was dealt with by a process that ended before it had
+/// removed all of it; what is left goes now.
+fn already_settled(directory: &Path, token: &str) -> bool {
+    let settled = done_path(directory, token).exists();
+    if settled {
+        remove_pending(directory, token);
+    }
+    settled
 }
 
 fn process_alive(pid: u32) -> bool {
@@ -262,10 +274,13 @@ pub fn queue_hook_observation(
     if spawn_observe_worker(session, &event, repo) {
         return Ok(Some(event_id));
     }
-    settle_prompt(&directory, &token, host == "grok");
+    // The prompt stays queued until this is recorded.
     let mut fallback = map.clone();
     fallback.insert("id".to_owned(), Value::String(event_id));
-    record_hook_observation_as(host, &fallback, Some(session), repo)
+    let recorded = record_hook_observation_as(host, &fallback, Some(session), repo)?;
+    let _queue_lock = lock_queue(&directory);
+    settle_prompt(&directory, &token, host == "grok");
+    Ok(recorded)
 }
 
 fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<(), ContractError> {
@@ -337,6 +352,9 @@ pub fn claim_pending(event: &Path) -> Option<PendingClaim> {
     }
     let directory = event.parent()?.to_path_buf();
     let _queue_lock = lock_queue(&directory).ok()?;
+    if already_settled(&directory, &token) {
+        return None;
+    }
     std::fs::rename(event, working_path(&directory, &token)).ok()?;
     if let Some(mut meta) = read_meta(&directory, &token) {
         meta.worker_pid = Some(std::process::id());
@@ -430,6 +448,9 @@ fn sweep_pending(directory: &Path) {
         let Ok(queue_lock) = lock_queue(directory) else {
             return;
         };
+        if already_settled(directory, &token) {
+            continue;
+        }
         let Some(mut meta) = read_meta(directory, &token) else {
             continue;
         };

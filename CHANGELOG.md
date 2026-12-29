@@ -37,8 +37,8 @@ Notable changes to Kinbase. Dates are UTC.
   Unknown, relaxation, version, event or withdrawal in a scope the token cannot read is
   now absent, and asking for one by id answers like one that was never made. Refusals
   carry `talk_to`, the registry's authority for the scope. `denied_count` is gone from
-  `/facts` and `/snapshot`; `metrics` in `/status` goes only to a token that reads every
-  scope. A question is stored under an id derived from its client key and the id it
+  `/facts` and `/snapshot`; `metrics` moved from `/status` to `GET /steward-queue`, which
+  needs `admin:issue`. A question is stored under an id derived from its client key and the id it
   posted; the posted id still finds it for its asker and for the authority answering it.
   Fact versions are numbered among those the reader may read. A relaxation from a scope
   the reader cannot read shows what it does to the fact and not its text. What is kept

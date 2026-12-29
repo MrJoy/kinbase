@@ -1114,7 +1114,15 @@ fn a_scope_nobody_owns_is_the_stewards_to_hear_of() {
         "/unknowns",
     ] {
         let told = read("a third person", path).to_string();
-        for hidden in [UNOWNED, "Foo", "foo", "unowned", "_theirs", "_own"] {
+        for hidden in [
+            "facts_admitted",
+            UNOWNED,
+            "Foo",
+            "foo",
+            "unowned",
+            "_theirs",
+            "_own",
+        ] {
             assert!(!told.contains(hidden), "{path} tells {hidden}: {told}");
         }
     }
@@ -1132,6 +1140,10 @@ fn a_scope_nobody_owns_is_the_stewards_to_hear_of() {
         .register_token("steward", "issuer", &["admin:issue"], &[], "steward")
         .unwrap();
     let queue = company.expect(200, "steward", "GET", "/steward-queue", &[], None);
+    assert!(
+        queue["body"]["metrics"]["facts_admitted"].is_u64(),
+        "{queue}"
+    );
     let named =
         |id: &str| json!({"unknown_id": id, "scope": UNOWNED, "status": "open", "kind": "client"});
     assert_eq!(

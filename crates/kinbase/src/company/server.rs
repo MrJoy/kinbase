@@ -655,7 +655,10 @@ fn handle_authenticated(
                 200,
                 json!({
                     "queue": db.steward_queue().map_err(|error| refuse(500, error))?,
-                    "unregistered": unregistered
+                    "unregistered": unregistered,
+                    // Service-wide counters move with every scope's activity,
+                    // so no reader is given them.
+                    "metrics": db.metrics().map_err(|error| refuse(500, error))?
                 }),
             ))
         }
@@ -944,13 +947,6 @@ fn readable_scopes(auth: &AuthContext, trust_state: &TrustState) -> BTreeSet<Str
             .collect();
     }
     BTreeSet::new()
-}
-
-/// Whether a reader's token was issued without a list of scopes, and so reads
-/// every scope Company has registered. It is no steward for that: what is kept
-/// under a scope nobody has registered is hidden from it like any other.
-fn reads_everything(auth: &AuthContext) -> bool {
-    auth.token.authority_scopes.is_empty() && auth.token.role == "facts"
 }
 
 /// A question is visible to readers of its scope, and always to whoever asked
@@ -1425,13 +1421,6 @@ fn status(
         })
         .collect();
     let open_unknowns = visible_unknowns(db, auth, &readable, Some("open"))?;
-    // Service-wide counters move with every scope's activity, so they are for
-    // a reader of every scope.
-    let metrics = if reads_everything(auth) {
-        db.metrics().map_err(|error| refuse(500, error))?
-    } else {
-        Value::Null
-    };
     Ok((
         200,
         json!({
@@ -1450,8 +1439,7 @@ fn status(
             "client_key_bound": false,
             "client_keys_seen": db.token_client_key_count(&auth.token.digest).map_err(|error| refuse(500, error))?,
             "registry_entries": trust_state.registry.len(),
-            "started_at": state.started_at,
-            "metrics": metrics
+            "started_at": state.started_at
         }),
     ))
 }

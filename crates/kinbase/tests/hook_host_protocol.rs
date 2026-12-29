@@ -285,6 +285,23 @@ fn a_prompt_reaches_the_sessions_checkpoint() {
 
     let mut stop = base.clone();
     stop["hook_event_name"] = json!("Stop");
+    // With work waiting, a Stop the host fired again still leaves it alone.
+    for (host, flag) in [("claude", "stop_hook_active"), ("grok", "stopHookActive")] {
+        let mut again = stop.clone();
+        again[flag] = json!(true);
+        let output = kinbase(
+            &world,
+            &["hooks", "dispatch", host, "Stop", "--json"],
+            &[],
+            again.to_string().as_bytes(),
+        );
+        assert!(output.status.success(), "{host}");
+        assert!(
+            output.stdout.is_empty(),
+            "{host}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
     let receipt = ok(&kinbase(
         &world,
         &["hooks", "dispatch", "claude", "Stop", "--json"],

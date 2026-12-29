@@ -2584,6 +2584,22 @@ struct KindexNode {
     asserted_at: Option<String>,
 }
 
+/// The one table of the file `kin kinbase submit` hands over, in order.
+const KINDEX_SUBMISSION_COLUMNS: [&str; 9] = [
+    "id",
+    "type",
+    "title",
+    "content",
+    "extra",
+    "created_at",
+    "prov_source",
+    "status",
+    "audience",
+];
+
+/// What Kindex writes in `prov_source` for an observation an agent submits.
+const KINDEX_SUBMISSION_SOURCE: &str = "agent:kindex-submit";
+
 fn sqlite_files(source: &Path) -> Result<Vec<PathBuf>, ContractError> {
     Ok(source_files(source)?
         .into_iter()
@@ -2745,10 +2761,52 @@ fn read_kindex_export(
     scan.withdrawn = Some(withdrawn);
 }
 
+/// Read the observation `kin kinbase submit` wrote for Kinbase, or None when
+/// the file is something else. Kindex makes this file to hand it over, with that
+/// one row and nothing from its own database, which has many more tables.
+fn read_kindex_submission(
+    connection: &rusqlite::Connection,
+) -> rusqlite::Result<Option<(KindexNode, String, String)>> {
+    let names = |sql: &str| -> rusqlite::Result<Vec<String>> {
+        connection
+            .prepare(sql)?
+            .query_map([], |row| row.get(0))?
+            .collect()
+    };
+    if names("SELECT name FROM sqlite_schema WHERE type != 'index'")? != ["nodes"]
+        || names("SELECT name FROM pragma_table_info('nodes') ORDER BY cid")?
+            != KINDEX_SUBMISSION_COLUMNS
+    {
+        return Ok(None);
+    }
+    let mut statement = connection.prepare(
+        "SELECT id, type, title, content, extra, prov_source, status, audience FROM nodes",
+    )?;
+    let mut rows = statement.query([])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    if row.get::<_, Option<String>>(5)?.as_deref() != Some(KINDEX_SUBMISSION_SOURCE) {
+        return Ok(None);
+    }
+    let node = KindexNode {
+        id: row.get(0)?,
+        node_type: row.get(1)?,
+        title: row.get(2)?,
+        content: row.get(3)?,
+        metadata: serde_json::from_slice(&row.get::<_, Vec<u8>>(4)?).unwrap_or_default(),
+        asserted_at: None,
+    };
+    let (status, audience) = (row.get(6)?, row.get(7)?);
+    Ok(rows.next()?.is_none().then_some((node, status, audience)))
+}
+
 /// Read one SQLite export: `nodes(id, node_type, title, content, payload,
-/// created_at)` and `edges(src, dst, relationship, reason)`. Anything else is
-/// a Kindex database, which belongs to Kindex and is refused.
+/// created_at)` and `edges(src, dst, relationship, reason)`, or one submitted
+/// observation. Anything else is a Kindex database, which belongs to Kindex and
+/// is refused.
 fn read_kindex_sqlite(
+    scan: &mut SourceScan,
     path: &Path,
     nodes: &mut Vec<KindexNode>,
     edges: &mut Vec<(String, String, String)>,
@@ -2772,6 +2830,18 @@ fn read_kindex_sqlite(
     let unreadable = |error: rusqlite::Error| {
         ContractError::invariant(format!("Kindex export cannot be read: {error}"))
     };
+    if let Some((node, status, audience)) =
+        read_kindex_submission(&connection).map_err(not_an_export)?
+    {
+        if !matches!(status.as_str(), "active" | "open-question") {
+            scan.skip("kindex: node is not active");
+        } else if !matches!(audience.as_str(), "team" | "public") {
+            scan.skip("kindex: audience is not team or public");
+        } else {
+            nodes.push(node);
+        }
+        return Ok(());
+    }
     let mut statement = connection
         .prepare("SELECT id, node_type, title, content, payload, created_at FROM nodes")
         .map_err(not_an_export)?;
@@ -3124,7 +3194,7 @@ fn scan_kindex(source: &Path, repo: &Repository) -> Result<SourceScan, ContractE
     let mut export = source.to_path_buf();
     for path in &sqlite {
         let (known, linked) = (exported.len(), edges.len());
-        read_kindex_sqlite(path, &mut exported, &mut edges)?;
+        read_kindex_sqlite(&mut scan, path, &mut exported, &mut edges)?;
         scan.unit_ids.insert(relative_to(&repo.root, path));
         // A backup copy says the same thing twice, so it is the same export.
         let copy = exports == 1

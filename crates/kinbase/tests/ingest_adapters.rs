@@ -757,6 +757,68 @@ fn a_kindex_sqlite_export_still_reaches_the_ledger() {
     assert_eq!(rows["n2"]["effective_until"], "2029-01-01T00:00:00.000Z");
 }
 
+/// The file Kindex 0.54.3 wrote for `kin kinbase submit --type decision` with
+/// "Retry failed webhooks three times."
+const KINDEX_SUBMISSION: &[u8] = include_bytes!("fixtures/kindex/submission.sqlite");
+
+#[test]
+fn an_observation_submitted_through_kindex_reaches_the_ledger() {
+    let machine = Machine::new();
+    let repo = machine.repository("repo-a", REPO_A);
+    // Where Kindex puts it: beside its own database, which stays unread.
+    let submissions = ".kin/local/kindex/kinbase-submissions";
+    fs::create_dir_all(repo.join(submissions)).unwrap();
+    let source = format!("{submissions}/observation.sqlite");
+    fs::write(repo.join(&source), KINDEX_SUBMISSION).unwrap();
+    let receipt = machine.ingest(&repo, "kindex", &source);
+    assert_eq!(receipt["observation_count"], 1, "{receipt}");
+    let rows = kindex_rows(&machine);
+    let row = rows.values().next().expect("the observation");
+    assert_eq!(row["provenance"], "unknown", "{row}");
+    assert_eq!(row["attributes"]["node_type"], "decision", "{row}");
+    let again = machine.ingest(&repo, "kindex", &source);
+    assert_eq!(again["idempotent_count"], 1, "{again}");
+}
+
+#[test]
+fn a_file_that_only_resembles_a_submitted_observation_is_refused() {
+    for (change, reason) in [
+        (
+            "UPDATE nodes SET prov_source = 'a person';",
+            "not a Kindex export",
+        ),
+        (
+            "INSERT INTO nodes SELECT 'another', type, title, content, extra, created_at,
+                 prov_source, status, audience FROM nodes;",
+            "not a Kindex export",
+        ),
+        (
+            "CREATE TABLE edges (from_id TEXT, to_id TEXT);",
+            "not a Kindex export",
+        ),
+        (
+            "ALTER TABLE nodes ADD COLUMN prov_who TEXT;",
+            "not a Kindex export",
+        ),
+        (
+            "UPDATE nodes SET audience = 'private';",
+            "contains no nodes this repository can take",
+        ),
+    ] {
+        let machine = Machine::new();
+        let repo = machine.repository("repo-a", REPO_A);
+        let path = repo.join("observation.sqlite");
+        fs::write(&path, KINDEX_SUBMISSION).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(change)
+            .unwrap();
+        let error = refusal(&machine, &repo, "observation.sqlite");
+        assert!(error.contains(reason), "{change}: {error}");
+        assert!(kindex_rows(&machine).is_empty(), "{change}");
+    }
+}
+
 #[test]
 fn a_partial_kindex_export_is_refused_and_retires_nothing() {
     let machine = Machine::new();

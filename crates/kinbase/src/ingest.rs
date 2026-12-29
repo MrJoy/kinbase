@@ -402,10 +402,11 @@ pub fn ingest(
         }
     }
     let mut noncanonical_count = 0usize;
-    let mut present_digests: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut present_versions: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
     for record in &scan.records {
         present_native_ids.insert(record.native_id.clone());
-        present_digests.insert(record.content_digest());
+        present_versions.insert((record.native_id.clone(), record.content_digest()));
     }
     // A source that does not say what it left out also drops the links to it.
     // Those links stand: without them a replaced or disputed note would look
@@ -623,7 +624,9 @@ pub fn ingest(
                 merged.lifecycle = "observed".to_owned();
                 merged.observed_at = now.clone();
                 for displaced in same_native().filter(|row| {
-                    row.lifecycle == "observed" && !present_digests.contains(&row.content_digest)
+                    row.lifecycle == "observed"
+                        && !present_versions
+                            .contains(&(row.native_id.clone(), row.content_digest.clone()))
                 }) {
                     let mut retired = displaced.clone();
                     retired.lifecycle = "superseded".to_owned();

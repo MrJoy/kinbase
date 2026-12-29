@@ -1738,3 +1738,31 @@ fn a_note_put_back_as_it_was_stands_again() {
         assert_eq!(receipt["state_changed"], true, "{receipt}");
     }
 }
+
+/// Two files can hold the same text, and that says nothing about which version
+/// of either one stands.
+#[test]
+fn a_file_put_back_stands_alone_beside_one_that_matches_its_edit() {
+    let machine = Machine::new();
+    let repo = machine.repository("repo-a", REPO_A);
+    let adr = |body: &str| format!("---\nadr: 1\ntitle: Retries\nstatus: accepted\n---\n{body}\n");
+    let (once, twice) = (adr("Retry once."), adr("Retry twice."));
+    fs::create_dir_all(repo.join("adr")).unwrap();
+    fs::write(repo.join("adr/0002-b.md"), &twice).unwrap();
+    for text in [&once, &twice, &once] {
+        fs::write(repo.join("adr/0001-a.md"), text).unwrap();
+        git(&repo, &["add", "-A"]);
+        machine.ingest(&repo, "docs_adr", "adr");
+    }
+    let ledger = machine.ledger();
+    let standing: Vec<(String, String)> = ledger
+        .prepare("SELECT native_id, record FROM observations WHERE lifecycle='observed'")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|(id, _): &(String, String)| id.contains("0001-a"))
+        .collect();
+    assert_eq!(standing.len(), 1, "{standing:?}");
+    assert!(standing[0].1.contains("Retry once."), "{standing:?}");
+}

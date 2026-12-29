@@ -78,9 +78,11 @@ person who can settle it. Telling them more would tell them the ruling exists.
    > versions are numbered among those the reader may read, and one Unknown id in
    > two scopes is two Unknowns.
    >
-   > A token issued without a scope list reads every registered scope. It is also
-   > told, by metadata alone, that a record exists under a scope nobody has
-   > registered, because it is the reader who can have one registered.
+   > A token issued without a scope list reads every registered scope, and is told
+   > nothing of a record under a scope nobody has registered: reading widely is not
+   > stewardship. A steward's token is told, in the steward queue, which
+   > unregistered scopes have an Unknown waiting under them, by its id, kind and
+   > status and never by what it says.
 
 3. In the same paragraph, after "Authentication/authorization failures return the
    same bounded body and typed refusal.", add:

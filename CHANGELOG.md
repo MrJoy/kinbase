@@ -41,7 +41,9 @@ Notable changes to Kinbase. Dates are UTC.
   scope. A question is stored under an id derived from its client key and the id it
   posted; the posted id still finds it for its asker and for the authority answering it.
   Fact versions are numbered among those the reader may read. A relaxation from a scope
-  the reader cannot read shows what it does to the fact and not its text.
+  the reader cannot read shows what it does to the fact and not its text. What is kept
+  under a scope nobody has registered is hidden from a token without a scope list too;
+  `GET /steward-queue` lists those scopes and their Unknowns' ids under `unregistered`.
   (candidate amendment 009)
 - A contribution waits for a steward only when its approval is signed by the
   contribution's own signer over its exact event id and digest, and none of its fields

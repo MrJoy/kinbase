@@ -559,7 +559,7 @@ fn handle_authenticated(
                 .map_err(|error| refuse(500, error))?
                 .into_iter()
                 .filter(|(question, asked_by)| {
-                    question_visible(auth, &readable, question, asked_by)
+                    question_visible(&auth.client_key, &readable, question, asked_by)
                 })
                 .map(|(question, _)| question)
                 .collect();
@@ -629,9 +629,34 @@ fn handle_authenticated(
         ("POST", "/tokens") => issue_token(db, auth, parsed_body, now),
         ("GET", "/steward-queue") => {
             require_scope(auth, "admin:issue")?;
+            // Whoever can have a scope registered is told which ones records
+            // wait under, and not what the records say.
+            let unregistered: Vec<Value> = db
+                .unknowns(None)
+                .map_err(|error| refuse(500, error))?
+                .iter()
+                .filter(|unknown| {
+                    let scope = super::db::unknown_scope(unknown);
+                    !trust_state
+                        .registry
+                        .iter()
+                        .any(|entry| crate::json::get_str(entry, "scope") == Some(scope))
+                })
+                .map(|unknown| {
+                    json!({
+                        "unknown_id": unknown["unknown_id"],
+                        "scope": super::db::unknown_scope(unknown),
+                        "status": unknown["status"],
+                        "kind": unknown["kind"]
+                    })
+                })
+                .collect();
             Ok((
                 200,
-                json!({"queue": db.steward_queue().map_err(|error| refuse(500, error))?}),
+                json!({
+                    "queue": db.steward_queue().map_err(|error| refuse(500, error))?,
+                    "unregistered": unregistered
+                }),
             ))
         }
         ("GET", path) if path.starts_with("/questions/") => {
@@ -922,32 +947,23 @@ fn readable_scopes(auth: &AuthContext, trust_state: &TrustState) -> BTreeSet<Str
 }
 
 /// Whether a reader's token was issued without a list of scopes, and so reads
-/// everything Company has registered.
+/// every scope Company has registered. It is no steward for that: what is kept
+/// under a scope nobody has registered is hidden from it like any other.
 fn reads_everything(auth: &AuthContext) -> bool {
     auth.token.authority_scopes.is_empty() && auth.token.role == "facts"
-}
-
-/// Whether a reader may be told that a record kept under `scope` exists. A
-/// record it may not be told about is answered exactly as one that was never
-/// made: absent from every list, count and refusal.
-fn sees(auth: &AuthContext, readable: &BTreeSet<String>, scope: &str) -> bool {
-    readable.contains(scope) || reads_everything(auth)
 }
 
 /// A question is visible to readers of its scope, and always to whoever asked
 /// it: asking is theirs, and so is what they were told.
 fn question_visible(
-    auth: &AuthContext,
+    client_key: &str,
     readable: &BTreeSet<String>,
     question: &Value,
     asked_by: &str,
 ) -> bool {
-    asked_by == auth.client_key
-        || sees(
-            auth,
-            readable,
-            crate::json::get_str(question, "authority_scope").unwrap_or_default(),
-        )
+    asked_by == client_key
+        || crate::json::get_str(question, "authority_scope")
+            .is_some_and(|scope| readable.contains(scope))
 }
 
 /// The id a question is stored under: the client's own name for it, bound to
@@ -995,7 +1011,9 @@ fn visible_question(
     Ok(db
         .question(id)
         .map_err(|error| refuse(500, error))?
-        .filter(|(question, asked_by)| question_visible(auth, &readable, question, asked_by))
+        .filter(|(question, asked_by)| {
+            question_visible(&auth.client_key, &readable, question, asked_by)
+        })
         .map(|(question, _)| (id.to_owned(), question)))
 }
 
@@ -1053,7 +1071,7 @@ fn visible_unknowns(
     readable: &BTreeSet<String>,
     status: Option<&str>,
 ) -> Result<Vec<Value>, (u16, ContractError)> {
-    let hidden = |unknown: &Value| !sees(auth, readable, super::db::unknown_scope(unknown));
+    let hidden = |unknown: &Value| !readable.contains(super::db::unknown_scope(unknown));
     let mut unknowns = db.unknowns(status).map_err(|error| refuse(500, error))?;
     unknowns.retain(|unknown| !hidden(unknown));
     let raised = db
@@ -1189,13 +1207,12 @@ fn carries_hard_block(document: &Value) -> bool {
 /// is what it takes to apply it. What the relaxation says, why, and what it
 /// answers stay with the scope it was made in.
 fn shown_relaxation(
-    auth: &AuthContext,
     readable: &BTreeSet<String>,
     view: &crate::reducer::CurrentView,
     relaxation: Value,
 ) -> Option<Value> {
     let field = |key| crate::json::get_str(&relaxation, key).unwrap_or_default();
-    if sees(auth, readable, field("authority_scope")) {
+    if readable.contains(field("authority_scope")) {
         return Some(relaxation);
     }
     if !view
@@ -1391,11 +1408,8 @@ fn status(
         .filter(|(_, document, _)| {
             crate::json::get_str(document, "disposition")
                 .is_some_and(|disposition| crate::model::ACTION_DISPOSITIONS.contains(&disposition))
-                && sees(
-                    auth,
-                    &readable,
-                    crate::json::get_str(document, "authority_scope").unwrap_or_default(),
-                )
+                && crate::json::get_str(document, "authority_scope")
+                    .is_some_and(|scope| readable.contains(scope))
         })
         .map(|(cursor, document, _)| {
             json!({
@@ -1932,9 +1946,9 @@ fn admit_fact(
             // A statement in a scope neither the submitter's token nor its key
             // reaches is answered as one that was never made: it does not
             // refuse the withdrawal of the others, and it stays as it is.
-            let not_theirs = targets.iter().find(|target| {
-                !target.authorized && sees(auth, &readable, &target.authority_scope)
-            });
+            let not_theirs = targets
+                .iter()
+                .find(|target| !target.authorized && readable.contains(&target.authority_scope));
             let authorized = withdraws_anything(trust_state, &event, action)
                 || (not_theirs.is_none() && targets.iter().any(|target| target.authorized));
             if !authorized {
@@ -2595,7 +2609,7 @@ fn snapshot(
         .relaxations()
         .map_err(|error| refuse(500, error))?
         .into_iter()
-        .filter_map(|relaxation| shown_relaxation(auth, &readable, view, relaxation))
+        .filter_map(|relaxation| shown_relaxation(&readable, view, relaxation))
         .collect();
     let contributions = contributions(db, auth, trust_state, &readable, view, "", "")?;
     let lifecycle_admissions = lifecycle_admissions(db, &cached.lifecycle_rows, &readable);
@@ -3046,7 +3060,7 @@ fn events(
     };
     // Filtered where it is read, so a page is short only at the end of the log
     // and what a reader may not be told of costs it nothing it could measure.
-    let told_of = (reads_facts && !reads_everything(auth)).then_some(&readable);
+    let told_of = reads_facts.then_some(&readable);
     let mut rows = db
         .events_for(since, limit, told_of)
         .map_err(|error| refuse(500, error))?;
@@ -3995,11 +4009,7 @@ fn post_unknown(
     // An Unknown's id is derived from its statement, so a guess can name one that
     // is already open in a scope the poster cannot read. That one stays as it
     // is, and the poster is answered as if there were none.
-    let hidden = !sees(
-        auth,
-        &readable_scopes(auth, trust_state),
-        super::db::unknown_scope(&document),
-    );
+    let hidden = !readable_scopes(auth, trust_state).contains(super::db::unknown_scope(&document));
     let held = db
         .holds_unknown(&unknown.fact_id, super::db::unknown_scope(&document))
         .map_err(|error| refuse(500, error))?;

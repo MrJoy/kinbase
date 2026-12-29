@@ -1036,7 +1036,7 @@ impl CompanyDb {
     }
 
     /// The Unknowns one client raised, as it posted them. A later post of the
-    /// same Unknown replaces the earlier one.
+    /// same Unknown in the same scope replaces the earlier one.
     pub fn unknowns_raised_by(&self, client_key: &str) -> Result<Vec<Value>, ContractError> {
         let mut statement = self
             .connection
@@ -1045,7 +1045,7 @@ impl CompanyDb {
         let rows = statement
             .query_map(params![client_key], |row| row.get::<_, String>(0))
             .map_err(sqlite_error("query"))?;
-        let mut raised: BTreeMap<String, Value> = BTreeMap::new();
+        let mut raised: BTreeMap<(String, String), Value> = BTreeMap::new();
         for row in rows {
             let text = row.map_err(sqlite_error("rows"))?;
             let mut document: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
@@ -1059,7 +1059,7 @@ impl CompanyDb {
             if document.get("kind").is_none() {
                 document["kind"] = Value::String("client".to_owned());
             }
-            raised.insert(id, document);
+            raised.insert((id, unknown_scope(&document).to_owned()), document);
         }
         Ok(raised.into_values().collect())
     }

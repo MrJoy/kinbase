@@ -1020,6 +1020,126 @@ fn an_unknown_is_kept_for_each_scope_that_has_it() {
     assert_eq!(owners("reads-product"), ["raised-by-two"]);
 }
 
+/// A token issued without a scope list reads what is registered. Nothing kept
+/// under a scope nobody owns is told to it, unless it said it itself; the
+/// steward, who can have the scope registered, is told which scope it is.
+#[test]
+fn a_scope_nobody_owns_is_the_stewards_to_hear_of() {
+    const UNOWNED: &str = "company:unowned";
+    let keys = Keys::new();
+    let company = company_that_holds(&keys, Holds::Nothing);
+    company.issue("reads-registered", &[]);
+    let stated = |event_id: &str, changes: Value| {
+        fact(
+            &keys.root,
+            &Statement {
+                event_id,
+                authority: "company-root",
+                scope: UNOWNED,
+                logical_key: "product/foo",
+                text: IDEA,
+            },
+            changes,
+        )
+    };
+    let withdrawal = stated(
+        "evt_unowned",
+        json!({"disposition": "never_true", "parents": ["evt_gone"]}),
+    );
+    company
+        .db
+        .append_event(
+            "evt_unowned",
+            "fact-event",
+            "fact-event",
+            &withdrawal,
+            &keys.root.public().to_hex(),
+            "verified",
+            None,
+        )
+        .unwrap();
+    let relaxation = stated("evt_unowned_relaxation", json!({}));
+    company.db.insert_relaxation(&relaxation, 5).unwrap();
+    let question = |id: &str| {
+        json!({"question_id": id, "authority_scope": UNOWNED, "authority_id": "nobody",
+               "question": "Will the product be renamed Foo?"})
+    };
+    for (id, asked_by) in [("question_theirs", "someone"), ("question_own", "reader")] {
+        let asked_by = crate::hash::sha256_text(asked_by);
+        company
+            .db
+            .insert_question(&question(id), &asked_by, &json!({}))
+            .unwrap();
+    }
+    let raise = |client: &str, id: &str| {
+        let mut unknown = stated(&format!("evt_{id}"), json!({}));
+        unknown["schema"] = json!(crate::model::UNKNOWN_SCHEMA);
+        unknown["fact_id"] = json!(id);
+        unknown["atom_kind"] = json!("unknown");
+        unknown["disposition"] = json!("unknown");
+        for (key, value) in [
+            ("question", json!("Will the product be renamed Foo?")),
+            ("decision_blocked", json!("naming")),
+            ("closure_evidence", json!([])),
+            ("owner_identity", json!(client)),
+            ("owner_role", json!("owner")),
+            ("status", json!("open")),
+            ("response_due_at", json!("2027-01-01T00:00:00.000Z")),
+            ("expiry_policy", json!("block_dependent_decision")),
+        ] {
+            unknown[key] = value;
+        }
+        let unknown = keys
+            .prober
+            .sign_document("unknown-event", &unknown)
+            .unwrap();
+        let sent = company.ask_as(client, "facts-a", "POST", "/unknowns", &[], Some(unknown));
+        assert_eq!(sent["status"], 201, "{sent}");
+    };
+    raise("reader", "unknown_own");
+    raise("someone", "unknown_theirs");
+
+    let read = |client: &str, path: &str| {
+        let query = [("nonce", "n")];
+        let answer = company.ask_as(client, "reads-registered", "GET", path, &query, None);
+        assert_eq!(answer["status"], 200, "{path}: {answer}");
+        answer["body"].clone()
+    };
+    for path in [
+        "/status",
+        "/facts",
+        "/snapshot",
+        "/events",
+        "/questions",
+        "/unknowns",
+    ] {
+        let told = read("a third person", path).to_string();
+        for hidden in [UNOWNED, "Foo", "foo", "unowned", "_theirs", "_own"] {
+            assert!(!told.contains(hidden), "{path} tells {hidden}: {told}");
+        }
+    }
+    let unknowns = read("reader", "/unknowns")["unknowns"].clone();
+    assert_eq!(unknowns.as_array().unwrap().len(), 1, "{unknowns}");
+    assert_eq!(unknowns[0]["fact_id"], "unknown_own");
+    let questions = read("reader", "/questions");
+    assert_eq!(questions["count"], 1);
+    assert_eq!(questions["questions"][0]["question_id"], "question_own");
+
+    let refused = company.ask("reads-registered", "GET", "/steward-queue", &[], None);
+    assert_eq!(refused["status"], 403, "{refused}");
+    company
+        .db
+        .register_token("steward", "issuer", &["admin:issue"], &[], "steward")
+        .unwrap();
+    let queue = company.expect(200, "steward", "GET", "/steward-queue", &[], None);
+    let named =
+        |id: &str| json!({"unknown_id": id, "scope": UNOWNED, "status": "open", "kind": "client"});
+    assert_eq!(
+        queue["body"]["unregistered"],
+        json!([named("unknown_own"), named("unknown_theirs")])
+    );
+}
+
 /// A reader of a fact is told that it was relaxed and how far, and nothing of
 /// what the relaxation says when it was made in a scope the reader cannot read.
 #[test]

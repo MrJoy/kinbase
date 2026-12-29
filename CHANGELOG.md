@@ -23,8 +23,9 @@ Notable changes to Kinbase. Dates are UTC.
   authority scope. `kinbase project` lists up to five that bear on the question under
   `said_not_settled`, apart from trusted facts, with a fixed `when_challenged`
   instruction: report it as something someone said, and send a user who disputes or
-  presses to the named authority. A contribution carrying a secret is refused before
-  it can wait for a steward. (candidate amendment 009)
+  presses to the named authority. They come only from a snapshot the Company root signed
+  that is still inside its clocks. `/facts` pages them with `contributions_after`, and
+  they count against the hourly read ceiling. (candidate amendment 009)
 
 ### Changed
 
@@ -37,9 +38,17 @@ Notable changes to Kinbase. Dates are UTC.
   now absent, and asking for one by id answers like one that was never made. Refusals
   carry `talk_to`, the registry's authority for the scope. `denied_count` is gone from
   `/facts` and `/snapshot`; `metrics` in `/status` goes only to a token that reads every
-  scope. A question from a token that reads some scopes is stored under an id derived
-  from its client key and the id it posted; the posted id still finds it.
+  scope. A question is stored under an id derived from its client key and the id it
+  posted; the posted id still finds it for its asker and for the authority answering it.
+  Fact versions are numbered among those the reader may read. A relaxation from a scope
+  the reader cannot read shows what it does to the fact and not its text.
   (candidate amendment 009)
+- A contribution waits for a steward only when its approval is signed by the
+  contribution's own signer over its exact event id and digest, and none of its fields
+  carries a secret. Before this, Company queued it without checking either.
+- A withdrawal or misextraction notice that names several statements is judged for each
+  one by the authority over that statement's scope. Before this, authority over the first
+  one named decided for all of them.
 - A statement goes to the Company only when it claims organization-wide
   ownership. A phrase such as "company-wide", "organization-wide" or "all
   teams" counts on its own, matched as whole words. A topic word (`policy`,

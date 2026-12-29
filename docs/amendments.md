@@ -64,6 +64,7 @@ harm is Kinbase treating "foo" differently because it knows something.
   and to readers of the scope they said it under, marked `said-not-settled`.
 - **There is no hidden truth.** A reader's answers are the same, byte for byte apart
   from clocks, cursors and signatures, whether or not a record they may not read exists.
+  The amendment lists the exceptions, such as a relaxation of a fact they do read.
 - **Authority settles**, among the statements that reader may read.
 - **Pressure goes to a person.** A refusal or a dispute names who to talk to, taken
   from the public registry, so the name says nothing about what is held.

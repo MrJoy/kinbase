@@ -4,7 +4,7 @@
 //! wrong Host/Origin/content type, and internal errors.
 
 use super::db::CompanyDb;
-use super::reduction::{lifecycle_authorized, lifecycle_targets};
+use super::reduction::{LifecycleTarget, lifecycle_rows, lifecycle_targets, withdraws_anything};
 use super::trust::{self, TrustState};
 use crate::config::ServiceConfig;
 use crate::crypto::{PrivateKey, PublicKey};
@@ -950,23 +950,34 @@ fn question_visible(
         )
 }
 
-/// The id a question is stored under. A reader that sees every scope chooses
-/// its own, and so does the token that submits the authorities' answers, which
-/// name the question they answer. Anyone else gets one bound to its client key,
-/// so that offering an id already used in a scope it cannot read answers like
-/// any other id.
-fn stored_question_id(auth: &AuthContext, trust_state: &TrustState, posted: &str) -> String {
-    let readable = readable_scopes(auth, trust_state);
-    let every_scope = trust_state.registry.iter().all(|entry| {
-        crate::json::get_str(entry, "scope").is_none_or(|scope| sees(auth, &readable, scope))
-    });
-    if every_scope || auth.token.has_scope("answers:write") {
-        return posted.to_owned();
-    }
+/// The id a question is stored under: the client's own name for it, bound to
+/// its client key. Two clients that choose one id ask two questions, so an id
+/// already used in a scope the client cannot read answers like any other, and
+/// neither the registry nor the token's scopes enter into it, so a retry names
+/// the same question whatever has changed since.
+fn stored_question_id(client_key: &str, posted: &str) -> String {
     format!(
         "question_{}",
-        &crate::hash::sha256_text(&format!("{}\0{posted}", auth.client_key))[..24]
+        &crate::hash::sha256_text(&format!("{client_key}\0{posted}"))[..24]
     )
+}
+
+/// The question a client asked under the id it posted, with the id it is stored
+/// under. Questions recorded before ids were bound keep the posted one.
+fn own_question(
+    db: &CompanyDb,
+    client_key: &str,
+    posted: &str,
+) -> Result<Option<(String, Value)>, (u16, ContractError)> {
+    for id in [stored_question_id(client_key, posted), posted.to_owned()] {
+        let found = db.question(&id).map_err(|error| refuse(500, error))?;
+        if let Some((question, asked_by)) = found
+            && asked_by == client_key
+        {
+            return Ok(Some((id, question)));
+        }
+    }
+    Ok(None)
 }
 
 /// The question a reader means by `id`, with the id it is stored under: its
@@ -977,42 +988,79 @@ fn visible_question(
     trust_state: &TrustState,
     id: &str,
 ) -> Result<Option<(String, Value)>, (u16, ContractError)> {
-    let readable = readable_scopes(auth, trust_state);
-    for candidate in [stored_question_id(auth, trust_state, id), id.to_owned()] {
-        let found = db
-            .question(&candidate)
-            .map_err(|error| refuse(500, error))?;
-        if let Some((question, asked_by)) = found
-            && question_visible(auth, &readable, &question, &asked_by)
-        {
-            return Ok(Some((candidate, question)));
-        }
+    if let Some(own) = own_question(db, &auth.client_key, id)? {
+        return Ok(Some(own));
     }
-    Ok(None)
+    let readable = readable_scopes(auth, trust_state);
+    Ok(db
+        .question(id)
+        .map_err(|error| refuse(500, error))?
+        .filter(|(question, asked_by)| question_visible(auth, &readable, question, asked_by))
+        .map(|(question, _)| (id.to_owned(), question)))
+}
+
+/// The question an answer signed by `signer` is about, with the id it is stored
+/// under. An answer may name the stored id, or the one its asker chose. Askers
+/// choose alone, so the latter means the question so named that is the signer's
+/// to answer; when several are, the signer is told which to choose from.
+fn answered_question(
+    db: &CompanyDb,
+    trust_state: &TrustState,
+    named: &str,
+    signer: Option<&PublicKey>,
+) -> Result<Option<(String, Value)>, (u16, ContractError)> {
+    let signer = signer.map(PublicKey::to_hex);
+    let theirs = |question: &Value| {
+        let scope = crate::json::get_str(question, "authority_scope").unwrap_or_default();
+        matches!(trust_state.authority_for_scope(scope), Ok(Some(authority))
+            if signer.is_some()
+                && crate::json::get_str(&authority, "public_key") == signer.as_deref())
+    };
+    let stored = db
+        .question(named)
+        .map_err(|error| refuse(500, error))?
+        .map(|(question, _)| (named.to_owned(), question));
+    if stored
+        .as_ref()
+        .is_some_and(|(_, question)| theirs(question))
+    {
+        return Ok(stored);
+    }
+    let mut asked = db
+        .questions_asked_as(named)
+        .map_err(|error| refuse(500, error))?;
+    asked.retain(|(_, question)| theirs(question));
+    match asked.as_slice() {
+        [] => Ok(stored),
+        [one] => Ok(Some(one.clone())),
+        several => Err(refuse(
+            409,
+            ContractError::invariant(
+                "several askers gave their question this id; answer each by the id it is stored under",
+            )
+            .with_detail(json!({
+                "question_ids": several.iter().map(|(id, _)| id).collect::<Vec<_>>()
+            })),
+        )),
+    }
 }
 
 /// The Unknowns a reader may see: those of scopes it reads, and those it
-/// raised itself. The latter are read from what it posted, not from the shared
-/// row, which another client may have written first.
+/// raised itself, which are read from what it posted.
 fn visible_unknowns(
     db: &CompanyDb,
     auth: &AuthContext,
     readable: &BTreeSet<String>,
     status: Option<&str>,
 ) -> Result<Vec<Value>, (u16, ContractError)> {
-    let scope_of = |unknown: &Value| {
-        crate::json::get_str(unknown, "authority_scope")
-            .or(crate::json::get_str(unknown, "scope"))
-            .unwrap_or_default()
-            .to_owned()
-    };
+    let hidden = |unknown: &Value| !sees(auth, readable, super::db::unknown_scope(unknown));
     let mut unknowns = db.unknowns(status).map_err(|error| refuse(500, error))?;
-    unknowns.retain(|unknown| sees(auth, readable, &scope_of(unknown)));
+    unknowns.retain(|unknown| !hidden(unknown));
     let raised = db
         .unknowns_raised_by(&auth.client_key)
         .map_err(|error| refuse(500, error))?;
     unknowns.extend(raised.into_iter().filter(|unknown| {
-        !sees(auth, readable, &scope_of(unknown))
+        hidden(unknown)
             && status.is_none_or(|wanted| crate::json::get_str(unknown, "status") == Some(wanted))
     }));
     Ok(unknowns)
@@ -1020,6 +1068,15 @@ fn visible_unknowns(
 
 /// Contributions one read returns at most, newest first; the rest are counted.
 const MAX_CONTRIBUTIONS: usize = 200;
+
+/// One page of what people have said that no authority has settled.
+struct Contributions {
+    rows: Vec<Value>,
+    /// How many older ones this reader has yet to be shown.
+    omitted: usize,
+    /// Pass back as `?contributions_after=` for the next page; empty at the end.
+    next_after: String,
+}
 
 /// What people have said that no authority has settled yet, for the readers of
 /// the scope they said it under and, always, for whoever said it.
@@ -1029,7 +1086,8 @@ const MAX_CONTRIBUTIONS: usize = 200;
 /// dropping it there would tell the reader that something does. Where this
 /// reader's own view already settles the key, the ruling is named beside it,
 /// and either way it names who can settle it. `only` narrows the answer to one
-/// scope; empty means every scope.
+/// scope; empty means every scope. `after` is the event id of the last one the
+/// reader was shown; empty means the newest.
 fn contributions(
     db: &CompanyDb,
     auth: &AuthContext,
@@ -1037,37 +1095,55 @@ fn contributions(
     readable: &BTreeSet<String>,
     view: &crate::reducer::CurrentView,
     only: &str,
-) -> Result<(Vec<Value>, usize), (u16, ContractError)> {
+    after: &str,
+) -> Result<Contributions, (u16, ContractError)> {
     let current: BTreeMap<&str, &CurrentFact> = view
         .facts
         .iter()
         .map(|fact| (fact.logical_key.as_str(), fact))
         .collect();
-    let settled_ids: BTreeSet<&str> = view
-        .facts
-        .iter()
-        .map(|fact| fact.fact_id.as_str())
-        .collect();
+    let audience = super::db::ContributionAudience {
+        client_key: &auth.client_key,
+        readable,
+        only,
+        settled: view
+            .facts
+            .iter()
+            .map(|fact| fact.fact_id.as_str())
+            .collect(),
+    };
+    let before = if after.is_empty() {
+        i64::MAX
+    } else {
+        // One the reader may not see is answered as one that was never said.
+        db.contribution_position(&audience, after)
+            .map_err(|error| refuse(500, error))?
+            .ok_or_else(|| {
+                refuse(
+                    400,
+                    ContractError::invariant(
+                        "contributions_after names no contribution this reader was shown",
+                    ),
+                )
+            })?
+    };
+    let (pending, omitted) = db
+        .pending_contributions(&audience, before, MAX_CONTRIBUTIONS)
+        .map_err(|error| refuse(500, error))?;
+    let next_after = pending
+        .last()
+        .filter(|_| omitted > 0)
+        .and_then(|last| crate::json::get_str(&last.document, "event_id"))
+        .unwrap_or_default()
+        .to_owned();
     let mut rows = Vec::new();
-    let mut omitted = 0;
-    for pending in db
-        .pending_contributions()
-        .map_err(|error| refuse(500, error))?
-    {
+    for pending in &pending {
         let field = |key| crate::json::get_str(&pending.document, key).unwrap_or_default();
+        // One that was queued before the scan covered it is not handed out.
+        if carries_hard_block(&pending.document) {
+            continue;
+        }
         let scope = field("authority_scope");
-        let yours = pending.submitted_by == auth.client_key;
-        if !(yours || readable.contains(scope))
-            || !(only.is_empty() || only == scope)
-            || settled_ids.contains(field("fact_id"))
-            || crate::scanner::hard_blocked(field("statement"))
-        {
-            continue;
-        }
-        if rows.len() == MAX_CONTRIBUTIONS {
-            omitted += 1;
-            continue;
-        }
         rows.push(json!({
             "fact_id": field("fact_id"),
             "event_id": field("event_id"),
@@ -1077,7 +1153,7 @@ fn contributions(
             "scope": field("scope"),
             "authority_scope": scope,
             "said_at": pending.queued_at,
-            "yours": yours,
+            "yours": pending.submitted_by == auth.client_key,
             "status": "said-not-settled",
             "settled_as": current.get(field("logical_key")).map(|fact| json!({
                 "fact_id": fact.fact_id,
@@ -1087,7 +1163,74 @@ fn contributions(
             "talk_to": trust_state.talk_to(scope)
         }));
     }
-    Ok((rows, omitted))
+    Ok(Contributions {
+        rows,
+        omitted,
+        next_after,
+    })
+}
+
+/// Whether any text in a signed document is hard-blocking material. The keys
+/// and signatures that sign it are not text anyone wrote.
+fn carries_hard_block(document: &Value) -> bool {
+    match document {
+        Value::String(text) => crate::scanner::hard_blocked(text),
+        Value::Array(items) => items.iter().any(carries_hard_block),
+        Value::Object(fields) => fields.iter().any(|(name, value)| {
+            !matches!(name.as_str(), "signer" | "signature") && carries_hard_block(value)
+        }),
+        _ => false,
+    }
+}
+
+/// A relaxation as this reader may see it: whole when it reads the relaxation's
+/// own scope. A reader held to the relaxed fact and no more is told that it was
+/// relaxed, for which repository, to what level, until when and by whom, which
+/// is what it takes to apply it. What the relaxation says, why, and what it
+/// answers stay with the scope it was made in.
+fn shown_relaxation(
+    auth: &AuthContext,
+    readable: &BTreeSet<String>,
+    view: &crate::reducer::CurrentView,
+    relaxation: Value,
+) -> Option<Value> {
+    let field = |key| crate::json::get_str(&relaxation, key).unwrap_or_default();
+    if sees(auth, readable, field("authority_scope")) {
+        return Some(relaxation);
+    }
+    if !view
+        .facts
+        .iter()
+        .any(|fact| fact.fact_id == field("relaxed_fact_id"))
+    {
+        return None;
+    }
+    let mut shown = json!({"withheld": true});
+    for key in [
+        "schema",
+        "event_id",
+        "authority_id",
+        "relaxed_fact_id",
+        "relaxed_fact_version",
+        "relaxed_class",
+        "repository_id",
+        "repository_uuid",
+        "effective_from",
+        "effective_until",
+        "expires_at",
+        "status",
+    ] {
+        if let Some(value) = relaxation.get(key) {
+            shown[key] = value.clone();
+        }
+    }
+    if let Some(level) = relaxation
+        .get("distortion")
+        .and_then(|distortion| distortion.get("loss_if_absent"))
+    {
+        shown["distortion"] = json!({"loss_if_absent": level});
+    }
+    Some(shown)
 }
 
 /// Whether a reader may see a derived Unknown: every authority scope whose
@@ -1131,7 +1274,8 @@ fn charge_read(
 /// withdrawal events (with the authority outcome the reducer applied) plus
 /// audited refusals, so a client can report who was allowed to withdraw what.
 /// A reader sees a row when it may read the withdrawing event's scope or the
-/// scope of the fact it withdrew.
+/// scope of a statement it named, and each row names only the statements that
+/// reader may read.
 fn lifecycle_admissions(
     db: &CompanyDb,
     event_rows: &[Value],
@@ -1139,36 +1283,72 @@ fn lifecycle_admissions(
 ) -> Vec<Value> {
     let mut rows = event_rows.to_vec();
     for record in db.audit_records("lifecycle-refusal").unwrap_or_default() {
-        let reads =
-            |key| crate::json::get_str(&record, key).is_some_and(|scope| readable.contains(scope));
-        let (own_scope, target_scope) = (reads("authority_scope"), reads("target_scope"));
-        if !own_scope && !target_scope {
-            continue;
+        let own_scope = crate::json::get_str(&record, "authority_scope")
+            .is_some_and(|scope| readable.contains(scope));
+        let mut base = json!({});
+        for field in [
+            "action",
+            "event_id",
+            "authority_id",
+            "asserted_at",
+            "recorded_at",
+        ] {
+            base[field] = record[field].clone();
         }
-        let mut row = record.clone();
-        // A reader who may not read what the withdrawal named sees a refusal
-        // whose target was never found, which is what an absent target leaves.
-        if !target_scope {
-            row["target_scope"] = Value::Null;
-            row["target_event_ids"] = json!([]);
-            row["logical_key"] = record
-                .get("event_logical_key")
-                .cloned()
-                .unwrap_or(Value::Null);
-        }
-        if !own_scope {
-            row["authority_scope"] = Value::Null;
-        }
-        if let Value::Object(map) = &mut row {
-            map.remove("event_logical_key");
-        }
-        row["accepted"] = Value::Bool(false);
-        if row.get("refusal_code").is_none() {
-            row["refusal_code"] = Value::String("AUTHORITY_WRONG_SCOPE".to_owned());
-        }
-        rows.push(row);
+        base["authority_scope"] = json!(own_scope.then(|| record["authority_scope"].clone()));
+        // Everything in the submission was refused. A reader is shown the
+        // statements that were not the signer's to withdraw; one who may read
+        // only statements that were is shown nothing, because the reason is
+        // something it may not read.
+        rows.extend(
+            lifecycle_rows(
+                &base,
+                &record["event_logical_key"],
+                &refused_targets(&record),
+                readable,
+                own_scope,
+                false,
+            )
+            .into_iter()
+            .filter(|row| row["accepted"] == false),
+        );
     }
     rows
+}
+
+/// The statements a refused lifecycle action named. A record made before each
+/// was kept says only the scope of the first, so only that one is known.
+fn refused_targets(record: &Value) -> Vec<LifecycleTarget> {
+    let field = |value: &Value, key| {
+        crate::json::get_str(value, key)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    if let Some(targets) = crate::json::get_array(record, "targets") {
+        return targets
+            .iter()
+            .map(|target| LifecycleTarget {
+                event_id: field(target, "event_id"),
+                logical_key: field(target, "logical_key"),
+                authority_scope: field(target, "authority_scope"),
+                authorized: target["authorized"] == true,
+                named_by_event_id: true,
+            })
+            .collect();
+    }
+    crate::json::get_str(record, "target_scope")
+        .map(|scope| LifecycleTarget {
+            event_id: record["target_event_ids"][0]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            logical_key: field(record, "logical_key"),
+            authority_scope: scope.to_owned(),
+            authorized: false,
+            named_by_event_id: true,
+        })
+        .into_iter()
+        .collect()
 }
 
 /// Parent bindings of every current fact sent, resolved to the parent's
@@ -1404,6 +1584,16 @@ fn facts(
             .cmp(crate::json::get_str(right, "logical_key").unwrap_or_default())
     });
     let after = request.query.get("after").cloned().unwrap_or_default();
+    // Contributions are paged on their own, by `contributions_after`: a page of
+    // them carries no facts, so a reader of one list is not charged for both.
+    let contributions_after = request
+        .query
+        .get("contributions_after")
+        .cloned()
+        .unwrap_or_default();
+    if !contributions_after.is_empty() {
+        selected.clear();
+    }
     if !after.is_empty() {
         let start = selected
             .iter()
@@ -1417,20 +1607,38 @@ fn facts(
     let remaining = selected.len().saturating_sub(MAX_READ_ITEMS);
     let facts: Vec<Value> = selected.into_iter().take(MAX_READ_ITEMS).collect();
     // With the first page only, so a reader paging the facts meets them once.
-    let (contributions, contributions_omitted_count) = if after.is_empty() {
-        contributions(db, auth, trust_state, &readable, view, &scope)?
+    let contributions = if after.is_empty() || !contributions_after.is_empty() {
+        contributions(
+            db,
+            auth,
+            trust_state,
+            &readable,
+            view,
+            &scope,
+            &contributions_after,
+        )?
     } else {
-        (Vec::new(), 0)
+        Contributions {
+            rows: Vec::new(),
+            omitted: 0,
+            next_after: String::new(),
+        }
     };
     // Charge the page served, as /events does. Charging the whole selection on
     // every page made one full read of the 10k-fact corpus cost ~20x its size
     // and exhaust the hourly budget mid-read.
     let bytes: usize = facts
         .iter()
-        .chain(contributions.iter())
+        .chain(contributions.rows.iter())
         .map(|item| crate::json::canonical_bytes(item).len())
         .sum();
-    charge_read(db, state, auth, facts.len().max(1), bytes)?;
+    charge_read(
+        db,
+        state,
+        auth,
+        (facts.len() + contributions.rows.len()).max(1),
+        bytes,
+    )?;
     let next_after = if truncated {
         facts
             .last()
@@ -1444,8 +1652,10 @@ fn facts(
         200,
         json!({
             "facts": facts,
-            "contributions": contributions,
-            "contributions_omitted_count": contributions_omitted_count,
+            "contributions": contributions.rows,
+            "contributions_omitted_count": contributions.omitted,
+            // As `next_after`, for `?contributions_after=`.
+            "contributions_next_after": contributions.next_after,
             "omitted_count": remaining,
             // Present and non-empty exactly when more pages remain; pass it back
             // as `?after=` to continue.
@@ -1540,6 +1750,35 @@ fn fact_detail(
         200,
         json!({"fact": value, "versions": db.fact_versions(fact_id, &readable).map_err(|error| refuse(500, error))?}),
     ))
+}
+
+/// An approval lets a statement wait for a steward when the key that signed the
+/// statement signed the approval of those exact bytes.
+fn verify_approval(
+    approval: &Value,
+    document: &Value,
+    event: &FactEvent,
+) -> Result<(), ContractError> {
+    let signed_by_author = PublicKey::verify_document("approval-token", approval)
+        .is_some_and(|key| key.to_hex() == event.signer);
+    let field = |key| crate::json::get_str(approval, key);
+    if !signed_by_author || field("schema") != Some("kinbase-approval/1") {
+        return Err(ContractError::integrity(
+            "SIGNATURE_INVALID",
+            "the approval is not signed by the key that signed the statement",
+            "Approve the statement again; an approval is never written by hand.",
+        ));
+    }
+    if field("event_id") != Some(event.event_id.as_str())
+        || field("event_digest") != Some(crate::json::digest(document).as_str())
+    {
+        return Err(ContractError::integrity(
+            "DIGEST_MISMATCH",
+            "the approval is for another statement",
+            "Approve the exact bytes that are sent.",
+        ));
+    }
+    Ok(())
 }
 
 /// Admit a fact event (architecture §2 admission order): parse once; verify
@@ -1686,21 +1925,28 @@ fn admit_fact(
     // outcome, never a silent drop.
     if verification == Verification::Verified {
         if let Some(action) = crate::model::action_of(&event) {
-            let targets = lifecycle_targets(db, &event);
-            let (authorized, target_scope) =
-                lifecycle_authorized(trust_state, &event, action, &targets);
+            let log = db
+                .events_of_kind("fact-event")
+                .map_err(|error| refuse(500, error))?;
+            let targets = lifecycle_targets(&log, trust_state, &event, action);
+            // A statement in a scope neither the submitter's token nor its key
+            // reaches is answered as one that was never made: it does not
+            // refuse the withdrawal of the others, and it stays as it is.
+            let not_theirs = targets.iter().find(|target| {
+                !target.authorized && sees(auth, &readable, &target.authority_scope)
+            });
+            let authorized = withdraws_anything(trust_state, &event, action)
+                || (not_theirs.is_none() && targets.iter().any(|target| target.authorized));
             if !authorized {
                 // The submitter is told the scope it may read, and otherwise
                 // the same words whether its target is hidden or absent.
-                let named_scope = target_scope
-                    .as_deref()
-                    .filter(|scope| sees(auth, &readable, scope))
-                    .unwrap_or("unresolved scope");
                 let refusal = ContractError::refused(
                     "AUTHORITY_WRONG_SCOPE",
                     format!(
                         "a {action} withdrawal must be signed by the subject-matter authority of the withdrawn fact ({}); {} owns only {}",
-                        named_scope, event.authority_id, event.authority_scope
+                        not_theirs.map_or("unresolved scope", |target| &target.authority_scope),
+                        event.authority_id,
+                        event.authority_scope
                     ),
                     "Ask the registered authority for the fact's exact scope (or the Company steward) to sign the withdrawal; an approver may only issue a misextraction notice.",
                 );
@@ -1711,10 +1957,13 @@ fn admit_fact(
                         "event_id": event.event_id,
                         "authority_id": event.authority_id,
                         "authority_scope": event.authority_scope,
-                        "logical_key": targets.first().map(|(_, key, _)| key.clone()).unwrap_or_else(|| event.logical_key.clone()),
                         "event_logical_key": event.logical_key,
-                        "target_event_ids": targets.iter().map(|(id, _, _)| id.clone()).collect::<Vec<_>>(),
-                        "target_scope": target_scope,
+                        "targets": targets.iter().map(|target| json!({
+                            "event_id": target.event_id,
+                            "logical_key": target.logical_key,
+                            "authority_scope": target.authority_scope,
+                            "authorized": target.authorized
+                        })).collect::<Vec<_>>(),
                         "refusal_code": "AUTHORITY_WRONG_SCOPE",
                         "asserted_at": event.asserted_at,
                         "recorded_at": now
@@ -1807,10 +2056,14 @@ fn admit_fact(
         }
         Verification::WrongScope | Verification::Unverified | Verification::Foreign => {
             // Approved contribution from a non-steward: steward review queue.
-            if approval.is_some() && auth.token.has_scope("questions:write") {
+            if let Some(approval) = &approval
+                && auth.token.has_scope("questions:write")
+            {
                 // What waits for a steward is also returned to readers of its
-                // scope, so a secret is stopped here as it is in an answer.
-                if crate::scanner::hard_blocked(&event.statement) {
+                // scope, so it is only what its author approved, word for word,
+                // and a secret in any part of it is stopped here.
+                verify_approval(approval, &document, &event).map_err(|error| refuse(403, error))?;
+                if carries_hard_block(&document) {
                     return Err(refuse(
                         403,
                         ContractError::integrity(
@@ -2335,20 +2588,16 @@ fn snapshot(
     // already names. Relaxations are replaced in place, and contributions, fact
     // versions and lifecycle refusals land without an event, so they are read,
     // not assumed.
-    let mut relaxations = db.relaxations().map_err(|error| refuse(500, error))?;
     // Like a withdrawal, a relaxation follows the fact it acts on: a reader
     // held to a fact is told when it was relaxed, and no other reader is told
     // that there was something to relax.
-    relaxations.retain(|relaxation| {
-        let field = |key| crate::json::get_str(relaxation, key).unwrap_or_default();
-        sees(auth, &readable, field("authority_scope"))
-            || view
-                .facts
-                .iter()
-                .any(|fact| fact.fact_id == field("relaxed_fact_id"))
-    });
-    let (contributions, contributions_omitted_count) =
-        contributions(db, auth, trust_state, &readable, view, "")?;
+    let relaxations: Vec<Value> = db
+        .relaxations()
+        .map_err(|error| refuse(500, error))?
+        .into_iter()
+        .filter_map(|relaxation| shown_relaxation(auth, &readable, view, relaxation))
+        .collect();
+    let contributions = contributions(db, auth, trust_state, &readable, view, "", "")?;
     let lifecycle_admissions = lifecycle_admissions(db, &cached.lifecycle_rows, &readable);
     let certificates = db.all_certificates().map_err(|error| refuse(500, error))?;
     let content_key = crate::hash::sha256_bytes(&crate::json::canonical_bytes(&json!({
@@ -2356,8 +2605,8 @@ fn snapshot(
         "repository": repository,
         "events_since": events_since,
         "relaxations": relaxations,
-        "contributions": contributions,
-        "contributions_omitted_count": contributions_omitted_count,
+        "contributions": contributions.rows,
+        "contributions_omitted_count": contributions.omitted,
         "certificates": certificates,
         "fact_versions": db.fact_versions_mark().map_err(|error| refuse(500, error))?,
         "lifecycle_refusals": db.audit_mark("lifecycle-refusal").map_err(|error| refuse(500, error))?,
@@ -2468,7 +2717,7 @@ fn snapshot(
     let bytes: usize = facts
         .iter()
         .chain(events.iter())
-        .chain(contributions.iter())
+        .chain(contributions.rows.iter())
         .map(|item| crate::json::canonical_bytes(item).len())
         .sum();
     let mut snapshot = json!({
@@ -2483,8 +2732,8 @@ fn snapshot(
         "events_omitted_count": events_omitted_count,
         "events_since": events_since,
         "events_sealed_cursor": events_sealed_cursor,
-        "contributions": contributions,
-        "contributions_omitted_count": contributions_omitted_count,
+        "contributions": contributions.rows,
+        "contributions_omitted_count": contributions.omitted,
         "unknowns": unknowns,
         "registry": trust_state.public_registry(),
         "revocations": trust_state.revocations,
@@ -2540,7 +2789,13 @@ fn snapshot(
             now,
         );
     }
-    charge_read(db, state, auth, facts.len().max(1), bytes)?;
+    charge_read(
+        db,
+        state,
+        auth,
+        (facts.len() + contributions.rows.len()).max(1),
+        bytes,
+    )?;
     if let Value::Object(map) = &mut snapshot {
         map.extend(snapshot_freshness(
             db,
@@ -2789,28 +3044,12 @@ fn events(
             .unwrap_or_default()
             .to_owned()
     };
-    // Omitted rows must not end a page early: a page shorter than its limit
-    // means the end of the log, so the log is read on until the page is full.
-    let mut rows: Vec<Value> = Vec::new();
-    let mut read_to = since;
-    while (rows.len() as i64) < limit {
-        let page = db
-            .all_events(read_to, limit)
-            .map_err(|error| refuse(500, error))?;
-        let Some(last) = page.last() else { break };
-        read_to = crate::json::get_str(last, "cursor")
-            .and_then(|cursor| cursor.parse::<i64>().ok())
-            .ok_or_else(|| refuse(500, ContractError::internal("event row without a cursor")))?;
-        let ended = (page.len() as i64) < limit;
-        rows.extend(page.into_iter().filter(|row| {
-            let scope = scope_of(row);
-            !reads_facts || scope.is_empty() || sees(auth, &readable, &scope)
-        }));
-        if ended {
-            break;
-        }
-    }
-    rows.truncate(limit as usize);
+    // Filtered where it is read, so a page is short only at the end of the log
+    // and what a reader may not be told of costs it nothing it could measure.
+    let told_of = (reads_facts && !reads_everything(auth)).then_some(&readable);
+    let mut rows = db
+        .events_for(since, limit, told_of)
+        .map_err(|error| refuse(500, error))?;
     for row in &mut rows {
         let scope = scope_of(row);
         if readable.contains(&scope) {
@@ -3327,6 +3566,16 @@ fn post_question(
             ContractError::invariant("a question requires authority_scope and question"),
         ));
     }
+    // A question already asked is answered for as it stands, before the registry
+    // is read: who owns the scope now is not part of whether it was asked.
+    if let Some(posted) = crate::json::get_str(&document, "question_id")
+        && let Some((_, existing)) = own_question(db, &auth.client_key, posted)?
+    {
+        return Ok((
+            200,
+            json!({"status": "already-queued", "question": existing}),
+        ));
+    }
     let authority = trust_state
         .authority_for_scope(&scope)
         .map_err(|error| refuse(409, error))?
@@ -3382,13 +3631,16 @@ fn post_question(
                 &crate::hash::sha256_text(&format!("{scope}\0{question_text}\0{now}"))[..24]
             )
         });
-    let question_id = stored_question_id(auth, trust_state, &question_id);
+    let asked_as = question_id;
+    let question_id = stored_question_id(&auth.client_key, &asked_as);
     let due = crate::json::get_str(&document, "response_due_at")
         .map(str::to_owned)
         .unwrap_or_else(|| crate::time::plus_seconds(now, 24 * 3600).unwrap_or_default());
     let stored = json!({
         "schema": crate::model::QUESTION_SCHEMA,
         "question_id": question_id,
+        // What the client called it, so an answer that names that finds it.
+        "asked_as": asked_as,
         "unknown_id": document.get("unknown_id").cloned().unwrap_or(Value::Null),
         "authority_id": authority_id,
         "authority_scope": scope,
@@ -3406,23 +3658,14 @@ fn post_question(
     let delivery = json!({"channel": authority.get("channel").cloned().unwrap_or(Value::Null), "status": "queued", "queued_at": now});
     let _ = state;
     with_immediate_transaction(db, || {
-        let inserted = db
-            .insert_question(&stored, &auth.client_key, &delivery)
-            .map_err(|error| refuse(500, error))?;
-        if !inserted {
-            let existing = db
-                .question(&question_id)
-                .map_err(|error| refuse(500, error))?
-                .filter(|(question, asked_by)| {
-                    let readable = readable_scopes(auth, trust_state);
-                    question_visible(auth, &readable, question, asked_by)
-                })
-                .map(|(question, _)| question);
+        if let Some((_, existing)) = own_question(db, &auth.client_key, &asked_as)? {
             return Ok((
                 200,
                 json!({"status": "already-queued", "question": existing}),
             ));
         }
+        db.insert_question(&stored, &auth.client_key, &delivery)
+            .map_err(|error| refuse(500, error))?;
         db.append_event(
             &format!("question_event_{question_id}"),
             "question",
@@ -3467,12 +3710,9 @@ fn post_answer(
             ContractError::invariant("an answer document is required"),
         )
     })?;
-    let question_id = crate::json::get_str(&document, "question_id")
-        .unwrap_or_default()
-        .to_owned();
-    let (question, _) = db
-        .question(&question_id)
-        .map_err(|error| refuse(500, error))?
+    let signer = PublicKey::verify_document("answer", &document);
+    let named = crate::json::get_str(&document, "question_id").unwrap_or_default();
+    let (question_id, question) = answered_question(db, trust_state, named, signer.as_ref())?
         .ok_or_else(|| refuse(404, ContractError::invariant("question not found")))?;
     let scope = crate::json::get_str(&question, "authority_scope")
         .unwrap_or_default()
@@ -3493,7 +3733,7 @@ fn post_answer(
     let expected_key = crate::json::get_str(&authority, "public_key").unwrap_or_default();
     let expected_id = crate::json::get_str(&authority, "authority_id").unwrap_or_default();
     // The registry signer must have produced the signature (C26: key file is informational).
-    let key = PublicKey::verify_document("answer", &document).ok_or_else(|| {
+    let key = signer.ok_or_else(|| {
         refuse(
             400,
             ContractError::integrity(
@@ -3608,7 +3848,7 @@ fn post_answer(
             )
             .map_err(|error| refuse(500, error))?
             .unwrap_or(0);
-        db.insert_answer(&stored, cursor, supersedes.as_deref())
+        db.insert_answer(&question_id, &stored, cursor, supersedes.as_deref())
             .map_err(|error| refuse(500, error))?;
         // The admitted answer is a Company observation and fact event closing the Unknown.
         let rationale = crate::json::get_str(&document, "rationale").unwrap_or_default();
@@ -3678,7 +3918,10 @@ fn post_answer(
         db.set_question_status(&question_id, status)
             .map_err(|error| refuse(500, error))?;
         if let Some(unknown_id) = crate::json::get_str(&question, "unknown_id") {
-            if let Some(mut unknown) = db.unknown(unknown_id).map_err(|error| refuse(500, error))? {
+            if let Some(mut unknown) = db
+                .unknown(unknown_id, &scope)
+                .map_err(|error| refuse(500, error))?
+            {
                 unknown["status"] = Value::String(if conflict {
                     "open".to_owned()
                 } else {
@@ -3749,19 +3992,17 @@ fn post_unknown(
             ),
         )
     })?;
-    // An Unknown's id is derived from its statement, so a guess can name one
-    // held in a scope the poster cannot read. That row stays as it is, and the
-    // poster is answered as if there were none.
-    let readable = readable_scopes(auth, trust_state);
-    let held_elsewhere = db
-        .unknown(&unknown.fact_id)
-        .map_err(|error| refuse(500, error))?
-        .is_some_and(|held| {
-            let scope = crate::json::get_str(&held, "authority_scope")
-                .or(crate::json::get_str(&held, "scope"))
-                .unwrap_or_default();
-            !sees(auth, &readable, scope)
-        });
+    // An Unknown's id is derived from its statement, so a guess can name one that
+    // is already open in a scope the poster cannot read. That one stays as it
+    // is, and the poster is answered as if there were none.
+    let hidden = !sees(
+        auth,
+        &readable_scopes(auth, trust_state),
+        super::db::unknown_scope(&document),
+    );
+    let held = db
+        .holds_unknown(&unknown.fact_id, super::db::unknown_scope(&document))
+        .map_err(|error| refuse(500, error))?;
     db.append_event(
         &unknown.event_id,
         "unknown-event",
@@ -3774,7 +4015,7 @@ fn post_unknown(
     .map_err(|error| refuse(500, error))?;
     let mut record = document.clone();
     record["unknown_id"] = Value::String(unknown.fact_id.clone());
-    if !held_elsewhere {
+    if !(hidden && held) {
         db.upsert_unknown(
             &record,
             crate::json::get_str(&document, "kind").unwrap_or("client"),
@@ -5849,8 +6090,14 @@ nonce_retention_seconds = 1300
             "company:root",
             "Refunds settle within two days.",
         );
-        let submission =
-            json!({"event": document, "approval_token": {"schema": "kinbase-approval/1"}});
+        let approval = proposer
+            .sign_document(
+                "approval-token",
+                &json!({"schema": "kinbase-approval/1", "event_id": document["event_id"],
+                        "event_digest": crate::json::digest(&document)}),
+            )
+            .unwrap();
+        let submission = json!({"event": document, "approval_token": approval});
         let trust = trust::load(&service.db, &service.root.public()).unwrap();
         let (status, receipt) = admit_fact(
             &service.db,

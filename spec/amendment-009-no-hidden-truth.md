@@ -46,8 +46,11 @@ person who can settle it. Telling them more would tell them the ruling exists.
    > `said-not-settled` and the authority to talk to. It is never a fact, never
    > enters reduction, and never marks, delays or drops itself because a scope the
    > reader cannot read already settles its key. Where the reader's own view settles
-   > the key, that ruling is named beside it. A contribution carrying hard-blocked
-   > material is refused before it enters the queue.
+   > the key, that ruling is named beside it. A contribution is refused before it
+   > enters the queue when any of its fields carries hard-blocked material, or when
+   > its approval is not signed by the contribution's own signer over its exact
+   > event id and digest. Contributions are returned a page at a time, count against
+   > the read ceiling like facts, and state how many more there are.
 
 2. In §6, "Company / Kinbase", replace "a fact is readable iff its authority scope
    is a member by byte equality." with:
@@ -64,8 +67,20 @@ person who can settle it. Telling them more would tell them the ruling exists.
    > Three things cross scopes. A client always reads back what it submitted, and an
    > answer to its own question. A withdrawal or relaxation reaches the readers of
    > the statement it acts on, whatever scope it was issued under, carrying who
-   > issued it and not why. An event that belongs to no scope, such as a registry
-   > change, is metadata for every facts reader.
+   > issued it, what it does to that statement and until when, and never its text,
+   > scope or reason. An event that belongs to no scope, such as a registry change,
+   > is metadata for every facts reader.
+   >
+   > An event that acts on several statements is judged for each one by the
+   > authority over that statement's own scope, and each reader is told only of the
+   > ones it may read. No decision or name depends on which were left out: a
+   > question's identity comes from the asking client and the id it gave, fact
+   > versions are numbered among those the reader may read, and one Unknown id in
+   > two scopes is two Unknowns.
+   >
+   > A token issued without a scope list reads every registered scope. It is also
+   > told, by metadata alone, that a record exists under a scope nobody has
+   > registered, because it is the reader who can have one registered.
 
 3. In the same paragraph, after "Authentication/authorization failures return the
    same bounded body and typed refusal.", add:
@@ -87,8 +102,10 @@ person who can settle it. Telling them more would tell them the ruling exists.
    omitted/refused counts.", add:
 
    > `project` lists, apart from trusted facts, up to five statements people have
-   > made about the question that no authority has settled, each with its scope and
-   > who to talk to. Its fixed `when_challenged` instruction tells the agent to
+   > made about the question that no authority has settled, each with its scope,
+   > status and who to talk to. They come only from a snapshot signed by the Company
+   > root and inside both of its clocks; otherwise the brief says they are withheld.
+   > Its fixed `when_challenged` instruction tells the agent to
    > report them as something someone said, to send a user who disputes or presses to
    > the named authority, and never to guess at what Company holds. The instruction
    > is the same bytes in every projection.
@@ -109,6 +126,11 @@ These are not closed, and a claim about this amendment must say so:
 - The service cursor is shared, so a reader can tell that something was recorded
   somewhere, and not what, by whom, or under which scope.
 - Response time is not equalized.
+- A reader of a fact can tell that it was relaxed from outside the scopes they read,
+  for which repository, how far and until when. The relaxation changes what they may do.
+- The hard block recognizes secrets by their format. Company keeps no registry of
+  canaries or forbidden identifiers, so those are caught before a contribution leaves
+  the contributor's machine and not again on arrival.
 - A client that may publish events and reuses the exact event id of one it cannot
   read is refused for the reuse. Ids are high-entropy and are never listed to it.
 - A token holding `answers:write`, which submits the authorities' answers, can tell

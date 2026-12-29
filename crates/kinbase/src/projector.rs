@@ -887,16 +887,15 @@ pub fn project_with(
     };
     let mut brief = direction_brief(&facts, &context, task, decision, &as_of.as_of, &repository_uuid);
     brief["authority_refresh"] = authority_refresh;
-    let snapshot = launcher
+    let said = launcher
         .company_cache()?
-        .and_then(|(cache, _)| cache.snapshot().ok().flatten());
+        .and_then(|(cache, root)| contributions_in_force(&cache, &root, &as_of.as_of));
     brief["said_not_settled"] = said_not_settled(
-        snapshot
-            .as_ref()
-            .and_then(|snapshot| crate::json::get_array(snapshot, "contributions"))
-            .map_or(&[][..], Vec::as_slice),
+        said.as_deref().unwrap_or_default(),
         &format!("{task}\n{decision}"),
     );
+    // Stated, never silent: no rows is not the same as nothing said.
+    brief["said_not_settled_withheld"] = Value::Bool(said.is_none());
     brief["when_challenged"] = Value::String(WHEN_CHALLENGED.to_owned());
     let result = json!({
         "decision": decision,
@@ -2192,6 +2191,25 @@ const WHEN_CHALLENGED: &str = "Report a row in said_not_settled as something som
 /// Unsettled statements one brief carries at most.
 const SAID_ROWS: usize = 5;
 
+/// The contributions in the cached snapshot, held to what a cached ruling is:
+/// signed by the company root, and inside both of its clocks. `None` when they
+/// are not to be shown.
+fn contributions_in_force(
+    cache: &crate::company::cache::Cache,
+    root: &crate::crypto::PublicKey,
+    now: &str,
+) -> Option<Vec<Value>> {
+    let clocks = cache.freshness(now);
+    let snapshot = cache.snapshot().ok().flatten()?;
+    let signed = crate::crypto::PublicKey::verify_document("receipt", &snapshot)
+        .is_some_and(|signer| signer == *root);
+    (signed && clocks.revocation_fresh && clocks.fact_fresh).then(|| {
+        crate::json::get_array(&snapshot, "contributions")
+            .cloned()
+            .unwrap_or_default()
+    })
+}
+
 /// What people have said about this task that no authority has settled, the
 /// closest matches first, each with who can settle it. These are never
 /// selected facts: nobody with authority has ruled on them.
@@ -2210,6 +2228,9 @@ fn said_not_settled(contributions: &[Value], question: &str) -> Value {
                     json!({
                         "statement": field("statement"),
                         "logical_key": field("logical_key"),
+                        "scope": field("scope"),
+                        "authority_scope": field("authority_scope"),
+                        "status": "said-not-settled",
                         "said_at": field("said_at"),
                         "yours": said["yours"],
                         "settled_as": said["settled_as"],
@@ -2472,6 +2493,7 @@ mod brief_tests {
     fn what_others_said_reaches_a_brief_with_who_to_talk_to() {
         let said = |statement: &str, key: &str| {
             json!({"statement": statement, "logical_key": key, "said_at": "2026-09-13T00:00:00.000Z",
+                   "scope": "company:product", "authority_scope": "company:naming",
                    "yours": false, "status": "said-not-settled", "settled_as": null,
                    "talk_to": {"authority_id": "naming-lead", "channel": "chat:naming"}})
         };
@@ -2493,11 +2515,56 @@ mod brief_tests {
             "closest first, and nothing about another subject"
         );
         assert_eq!(rows[0]["talk_to"]["authority_id"], "naming-lead");
+        assert_eq!(rows[0]["scope"], "company:product");
+        assert_eq!(rows[0]["authority_scope"], "company:naming");
+        assert_eq!(rows[0]["status"], "said-not-settled");
 
         contributions.extend((0..20).map(|n| said(&format!("Foo {n}."), "product/name")));
         let rows = said_not_settled(&contributions, "Foo");
         assert_eq!(rows.as_array().unwrap().len(), SAID_ROWS);
         assert_eq!(said_not_settled(&contributions, "Tidy the logs"), json!([]));
+    }
+
+    #[test]
+    fn what_others_said_is_shown_only_while_its_snapshot_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::crypto::PrivateKey::generate();
+        let mut cache = crate::company::cache::Cache::open(dir.path()).unwrap();
+        let (now, soon, later) = (
+            "2026-09-13T00:00:00.000Z",
+            "2026-09-14T00:00:00.000Z",
+            "2026-09-20T00:00:00.000Z",
+        );
+        let mut store = |cursor: &str, revocation: &str, fact: &str| {
+            let snapshot = root
+                .sign_document(
+                    "receipt",
+                    &json!({"cursor": cursor, "company_id": "acme", "contributions": [{"statement": "Foo."}],
+                            "revocation_valid_until": revocation, "fact_valid_until": fact}),
+                )
+                .unwrap();
+            cache
+                .store_snapshot(&snapshot, &root.public(), now)
+                .unwrap();
+            let shown = |key, at| contributions_in_force(&cache, key, at).map(|said| said.len());
+            let other = crate::crypto::PrivateKey::generate().public();
+            (
+                shown(&root.public(), now),
+                shown(&root.public(), "2026-09-15T00:00:00.000Z"),
+                shown(&other, now),
+            )
+        };
+        assert_eq!(store("1", later, later), (Some(1), Some(1), None));
+        assert_eq!(
+            store("2", soon, later),
+            (Some(1), None, None),
+            "revocations stale"
+        );
+        assert_eq!(
+            store("3", later, soon),
+            (Some(1), None, None),
+            "facts stale"
+        );
     }
 
     #[test]

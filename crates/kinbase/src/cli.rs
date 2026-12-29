@@ -395,10 +395,10 @@ fn dispatch(json: bool, command: Command, native_stop: &mut bool) -> Result<(), 
                 &event,
                 json,
             );
-            if let Some(claim) = claim {
-                crate::session::finish_pending(claim, observed.as_ref().err());
-            }
-            observed.map_err(internal)?;
+            let settled = claim.map_or(Ok(()), |claim| {
+                crate::session::finish_pending(claim, observed.as_ref().err())
+            });
+            observed.and(settled).map_err(internal)?;
         }
         Command::Session(SessionCommand::Checkpoint { session }) => {
             crate::session::checkpoint(&session, json).map_err(internal)?;

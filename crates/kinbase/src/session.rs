@@ -133,14 +133,24 @@ fn remove_pending(directory: &Path, token: &str) {
 }
 
 /// The prompt is dealt with: recorded, or given up. The receipt, which holds
-/// nothing, comes first, so no hook finds neither it nor the prompt. Without
-/// it the prompt stays, for a later sweep to settle.
-fn settle_prompt(directory: &Path, token: &str, once: bool) {
+/// nothing, comes first, so no hook finds neither it nor the prompt. It only
+/// ever appears whole, and the prompt goes once it is on disk; until then the
+/// prompt stays, for a later sweep to settle. Called with the queue held.
+fn settle_prompt(directory: &Path, token: &str, once: bool) -> Result<(), ContractError> {
     let done = done_path(directory, token);
-    if once && write_new_private_file(&done, b"").is_err() && !done.exists() {
-        return;
+    if once {
+        if !done.exists() {
+            let staged = directory.join(format!("{token}.done.tmp"));
+            let _ = std::fs::remove_file(&staged);
+            write_new_private_file(&staged, b"")?;
+            std::fs::rename(&staged, &done).map_err(io_error)?;
+        }
+        std::fs::File::open(directory)
+            .and_then(|directory| directory.sync_all())
+            .map_err(io_error)?;
     }
     remove_pending(directory, token);
+    Ok(())
 }
 
 /// Whether the prompt was dealt with by a process that ended before it had
@@ -148,7 +158,7 @@ fn settle_prompt(directory: &Path, token: &str, once: bool) {
 fn already_settled(directory: &Path, token: &str) -> bool {
     let settled = done_path(directory, token).exists();
     if settled {
-        remove_pending(directory, token);
+        let _ = settle_prompt(directory, token, true);
     }
     settled
 }
@@ -274,12 +284,13 @@ pub fn queue_hook_observation(
     if spawn_observe_worker(session, &event, repo) {
         return Ok(Some(event_id));
     }
-    // The prompt stays queued until this is recorded.
+    // The prompt stays queued until this is recorded, and after it if it
+    // can't be settled: worked again, it is not recorded twice.
     let mut fallback = map.clone();
     fallback.insert("id".to_owned(), Value::String(event_id));
     let recorded = record_hook_observation_as(host, &fallback, Some(session), repo)?;
-    let _queue_lock = lock_queue(&directory);
-    settle_prompt(&directory, &token, host == "grok");
+    let _ = lock_queue(&directory)
+        .and_then(|_queue_lock| settle_prompt(&directory, &token, host == "grok"));
     Ok(recorded)
 }
 
@@ -365,16 +376,24 @@ pub fn claim_pending(event: &Path) -> Option<PendingClaim> {
 
 /// Settle a claimed prompt: removed once its observation is recorded; after
 /// a failure it is queued again for a later attempt, up to the bound, then
-/// dropped with an audit record (which never carries the prompt).
-pub fn finish_pending(claim: PendingClaim, failure: Option<&ContractError>) {
+/// dropped with an audit record (which never carries the prompt). If the
+/// queue can't be held or the receipt written, the prompt is left as it is:
+/// this worker ends, and a later sweep takes the prompt for a lost worker's.
+pub fn finish_pending(
+    claim: PendingClaim,
+    failure: Option<&ContractError>,
+) -> Result<(), ContractError> {
     let PendingClaim { directory, token } = claim;
-    let _queue_lock = lock_queue(&directory);
+    let _queue_lock = lock_queue(&directory)?;
     match failure {
         None => {
-            let once = read_meta(&directory, &token).is_some_and(|meta| meta.once);
-            settle_prompt(&directory, &token, once);
+            let once = read_meta(&directory, &token).is_none_or(|meta| meta.once);
+            settle_prompt(&directory, &token, once)
         }
-        Some(error) => record_failed_attempt(&directory, &token, &error.code),
+        Some(error) => {
+            record_failed_attempt(&directory, &token, &error.code);
+            Ok(())
+        }
     }
 }
 
@@ -386,7 +405,9 @@ fn record_failed_attempt(directory: &Path, token: &str, code: &str) {
     meta.attempts += 1;
     meta.worker_pid = None;
     if meta.attempts >= PENDING_MAX_ATTEMPTS {
-        settle_prompt(directory, token, meta.once);
+        if settle_prompt(directory, token, meta.once).is_err() {
+            return;
+        }
         if let Ok(private) = crate::private::PrivateStore::open_core() {
             let _ = private.audit(
                 "pending-observation-dropped",
@@ -470,7 +491,7 @@ fn sweep_pending(directory: &Path) {
             continue;
         }
         if seconds_since(&meta.queued_at) > PENDING_RETENTION_SECONDS {
-            settle_prompt(directory, &token, meta.once);
+            let _ = settle_prompt(directory, &token, meta.once);
             continue;
         }
         if working {
@@ -2756,6 +2777,49 @@ mod tests {
             (String::new(), 1)
         );
         assert_eq!(deidentify_statement(""), (String::new(), 0));
+    }
+}
+
+#[cfg(test)]
+mod pending_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn a_prompt_that_cannot_be_settled_stays() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let directory = temp.path().join("pending");
+        std::fs::create_dir(&directory).expect("pending");
+        let working = working_path(&directory, "prompt");
+        std::fs::write(&working, "{}").expect("prompt");
+        let meta = PendingMeta {
+            session: "host-session".into(),
+            repo: String::new(),
+            queued_at: now_rfc3339_millis(),
+            spawned_at: now_rfc3339_millis(),
+            attempts: 0,
+            worker_pid: Some(std::process::id()),
+            once: true,
+        };
+        write_meta(&directory, "prompt", &meta).expect("meta");
+        let finish = || {
+            let (directory, token) = (directory.clone(), "prompt".to_owned());
+            finish_pending(PendingClaim { directory, token }, None)
+        };
+        let done = done_path(&directory, "prompt");
+        // A directory where the lock or the receipt goes: neither opens.
+        for blocked in [
+            temp.path().join(".queue.lock"),
+            directory.join("prompt.done.tmp"),
+        ] {
+            let _ = std::fs::remove_file(&blocked);
+            std::fs::create_dir(&blocked).expect("block");
+            assert!(finish().is_err(), "{blocked:?}");
+            assert!(working.exists() && !done.exists(), "{blocked:?}");
+            assert!(read_meta(&directory, "prompt").is_some(), "{blocked:?}");
+            std::fs::remove_dir(&blocked).expect("unblock");
+        }
+        finish().expect("settled");
+        assert!(!working.exists() && done.exists());
     }
 }
 

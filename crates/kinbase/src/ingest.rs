@@ -172,7 +172,7 @@ pub fn ingest(
     // reducer owns; every other source is an adapter scan into native units.
     let kin_events_intake = source_kind == "kindex"
         && source_available
-        && !crate::lifecycle::is_kindex_sqlite_source(source)
+        && !crate::lifecycle::is_kindex_export_source(source)
         && (source.join("events").is_dir() || source.is_file());
     let mut quarantine_records: Vec<NativeRecord> = Vec::new();
     let mut scan = if !source_available {

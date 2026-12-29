@@ -45,6 +45,15 @@ Notable changes to Kinbase. Dates are UTC.
 
 ### Fixed
 
+- `ingest kindex` reads what `kin export --format jsonl` (or `json`) writes and
+  refuses Kindex's own database, naming the command to run. It used to open the
+  database and guess: any note whose `prov_source` or `prov_who` held other text
+  than an agent's name was recorded as written by a person, so an agent's note
+  could carry a person's standing, and its supersedes, contradicts and expiry
+  data were lost. A Kindex note's `provenance` is now always `unknown`, for rows
+  recorded earlier too. Facts already admitted to a store keep the label they
+  were signed with. Two exports in one source, or one with an unreadable record,
+  are refused. The 0.36 SQLite export still works.
 - A user turn the host's harness wrote is no longer recorded as the person's
   prompt. Claude Code delivers background-task notifications, subagent and
   peer hand-backs (with or without their `<agent-message>` envelope),

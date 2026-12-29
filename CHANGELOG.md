@@ -17,8 +17,29 @@ Notable changes to Kinbase. Dates are UTC.
   its receipt carries `company_outcome`, which is `unknown` until a late answer shows
   Company committed the event, and then `committed` with Company's receipt.
 
+- What people say to a Company comes back. A contribution waiting for a steward is
+  returned by `GET /facts` and `GET /snapshot` as `contributions`, with status
+  `said-not-settled` and who to talk to, for its submitter and for readers of its
+  authority scope. `kinbase project` lists up to five that bear on the question under
+  `said_not_settled`, apart from trusted facts, with a fixed `when_challenged`
+  instruction: report it as something someone said, and send a user who disputes or
+  presses to the named authority. A contribution carrying a secret is refused before
+  it can wait for a steward. (candidate amendment 009)
+
 ### Changed
 
+- A Company reader can no longer find an idea it may not read by saying it and asking
+  about it. Every answer is worked out only from the scopes the token reads, the public
+  registry, and what the same client submitted. Before this, any `facts:read` token
+  could read every question and answer in full, and every open Unknown and relaxation;
+  counts, event rows, versions and refusals showed the rest existed. A question, answer,
+  Unknown, relaxation, version, event or withdrawal in a scope the token cannot read is
+  now absent, and asking for one by id answers like one that was never made. Refusals
+  carry `talk_to`, the registry's authority for the scope. `denied_count` is gone from
+  `/facts` and `/snapshot`; `metrics` in `/status` goes only to a token that reads every
+  scope. A question from a token that reads some scopes is stored under an id derived
+  from its client key and the id it posted; the posted id still finds it.
+  (candidate amendment 009)
 - A statement goes to the Company only when it claims organization-wide
   ownership. A phrase such as "company-wide", "organization-wide" or "all
   teams" counts on its own, matched as whole words. A topic word (`policy`,

@@ -553,9 +553,16 @@ fn handle_authenticated(
         ("POST", "/questions") => post_question(db, state, auth, &trust_state, parsed_body, now),
         ("GET", "/questions") => {
             require_scope(auth, "facts:read")?;
-            let questions = db
+            let readable = readable_scopes(auth, &trust_state);
+            let questions: Vec<Value> = db
                 .questions(request.query.get("authority_id").map(String::as_str))
-                .map_err(|error| refuse(500, error))?;
+                .map_err(|error| refuse(500, error))?
+                .into_iter()
+                .filter(|(question, asked_by)| {
+                    question_visible(auth, &readable, question, asked_by)
+                })
+                .map(|(question, _)| question)
+                .collect();
             Ok((
                 200,
                 json!({"questions": questions, "count": questions.len()}),
@@ -569,17 +576,20 @@ fn handle_authenticated(
                 .get("question_id")
                 .cloned()
                 .unwrap_or_default();
-            let answers = db
-                .answers_for_question(&question_id)
-                .map_err(|error| refuse(500, error))?;
+            let answers = match visible_question(db, auth, &trust_state, &question_id)? {
+                Some((id, _)) => db
+                    .answers_for_question(&id)
+                    .map_err(|error| refuse(500, error))?,
+                None => Vec::new(),
+            };
             Ok((200, json!({"answers": answers})))
         }
         ("POST", "/unknowns") => post_unknown(db, auth, &trust_state, parsed_body, now),
         ("GET", "/unknowns") => {
             require_scope(auth, "facts:read")?;
-            let unknowns = db
-                .unknowns(request.query.get("status").map(String::as_str))
-                .map_err(|error| refuse(500, error))?;
+            let readable = readable_scopes(auth, &trust_state);
+            let status = request.query.get("status").map(String::as_str);
+            let unknowns = visible_unknowns(db, auth, &readable, status)?;
             Ok((200, json!({"unknowns": unknowns})))
         }
         ("POST", "/certificates") => {
@@ -627,15 +637,19 @@ fn handle_authenticated(
         ("GET", path) if path.starts_with("/questions/") => {
             require_scope(auth, "facts:read")?;
             let id = path.trim_start_matches("/questions/");
-            match db.question(id).map_err(|error| refuse(500, error))? {
-                Some(mut question) => {
+            match visible_question(db, auth, &trust_state, id)? {
+                Some((id, mut question)) => {
                     question["answers"] = Value::Array(
-                        db.answers_for_question(id)
+                        db.answers_for_question(&id)
                             .map_err(|error| refuse(500, error))?,
                     );
                     Ok((200, question))
                 }
-                None => Err(refuse(404, ContractError::invariant("question not found"))),
+                None => Err(refuse(
+                    404,
+                    ContractError::invariant("question not found")
+                        .with_detail(json!({"talk_to": trust_state.talk_to("company:root")})),
+                )),
             }
         }
         ("GET", path) if path.starts_with("/directory/") => {
@@ -907,6 +921,175 @@ fn readable_scopes(auth: &AuthContext, trust_state: &TrustState) -> BTreeSet<Str
     BTreeSet::new()
 }
 
+/// Whether a reader's token was issued without a list of scopes, and so reads
+/// everything Company has registered.
+fn reads_everything(auth: &AuthContext) -> bool {
+    auth.token.authority_scopes.is_empty() && auth.token.role == "facts"
+}
+
+/// Whether a reader may be told that a record kept under `scope` exists. A
+/// record it may not be told about is answered exactly as one that was never
+/// made: absent from every list, count and refusal.
+fn sees(auth: &AuthContext, readable: &BTreeSet<String>, scope: &str) -> bool {
+    readable.contains(scope) || reads_everything(auth)
+}
+
+/// A question is visible to readers of its scope, and always to whoever asked
+/// it: asking is theirs, and so is what they were told.
+fn question_visible(
+    auth: &AuthContext,
+    readable: &BTreeSet<String>,
+    question: &Value,
+    asked_by: &str,
+) -> bool {
+    asked_by == auth.client_key
+        || sees(
+            auth,
+            readable,
+            crate::json::get_str(question, "authority_scope").unwrap_or_default(),
+        )
+}
+
+/// The id a question is stored under. A reader that sees every scope chooses
+/// its own, and so does the token that submits the authorities' answers, which
+/// name the question they answer. Anyone else gets one bound to its client key,
+/// so that offering an id already used in a scope it cannot read answers like
+/// any other id.
+fn stored_question_id(auth: &AuthContext, trust_state: &TrustState, posted: &str) -> String {
+    let readable = readable_scopes(auth, trust_state);
+    let every_scope = trust_state.registry.iter().all(|entry| {
+        crate::json::get_str(entry, "scope").is_none_or(|scope| sees(auth, &readable, scope))
+    });
+    if every_scope || auth.token.has_scope("answers:write") {
+        return posted.to_owned();
+    }
+    format!(
+        "question_{}",
+        &crate::hash::sha256_text(&format!("{}\0{posted}", auth.client_key))[..24]
+    )
+}
+
+/// The question a reader means by `id`, with the id it is stored under: its
+/// own question if it asked one under that id, else one it may see.
+fn visible_question(
+    db: &CompanyDb,
+    auth: &AuthContext,
+    trust_state: &TrustState,
+    id: &str,
+) -> Result<Option<(String, Value)>, (u16, ContractError)> {
+    let readable = readable_scopes(auth, trust_state);
+    for candidate in [stored_question_id(auth, trust_state, id), id.to_owned()] {
+        let found = db
+            .question(&candidate)
+            .map_err(|error| refuse(500, error))?;
+        if let Some((question, asked_by)) = found
+            && question_visible(auth, &readable, &question, &asked_by)
+        {
+            return Ok(Some((candidate, question)));
+        }
+    }
+    Ok(None)
+}
+
+/// The Unknowns a reader may see: those of scopes it reads, and those it
+/// raised itself. The latter are read from what it posted, not from the shared
+/// row, which another client may have written first.
+fn visible_unknowns(
+    db: &CompanyDb,
+    auth: &AuthContext,
+    readable: &BTreeSet<String>,
+    status: Option<&str>,
+) -> Result<Vec<Value>, (u16, ContractError)> {
+    let scope_of = |unknown: &Value| {
+        crate::json::get_str(unknown, "authority_scope")
+            .or(crate::json::get_str(unknown, "scope"))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut unknowns = db.unknowns(status).map_err(|error| refuse(500, error))?;
+    unknowns.retain(|unknown| sees(auth, readable, &scope_of(unknown)));
+    let raised = db
+        .unknowns_raised_by(&auth.client_key)
+        .map_err(|error| refuse(500, error))?;
+    unknowns.extend(raised.into_iter().filter(|unknown| {
+        !sees(auth, readable, &scope_of(unknown))
+            && status.is_none_or(|wanted| crate::json::get_str(unknown, "status") == Some(wanted))
+    }));
+    Ok(unknowns)
+}
+
+/// Contributions one read returns at most, newest first; the rest are counted.
+const MAX_CONTRIBUTIONS: usize = 200;
+
+/// What people have said that no authority has settled yet, for the readers of
+/// the scope they said it under and, always, for whoever said it.
+///
+/// A statement is returned as said. Nothing about it depends on whether a
+/// scope the reader cannot read settles the same thing: marking, delaying or
+/// dropping it there would tell the reader that something does. Where this
+/// reader's own view already settles the key, the ruling is named beside it,
+/// and either way it names who can settle it. `only` narrows the answer to one
+/// scope; empty means every scope.
+fn contributions(
+    db: &CompanyDb,
+    auth: &AuthContext,
+    trust_state: &TrustState,
+    readable: &BTreeSet<String>,
+    view: &crate::reducer::CurrentView,
+    only: &str,
+) -> Result<(Vec<Value>, usize), (u16, ContractError)> {
+    let current: BTreeMap<&str, &CurrentFact> = view
+        .facts
+        .iter()
+        .map(|fact| (fact.logical_key.as_str(), fact))
+        .collect();
+    let settled_ids: BTreeSet<&str> = view
+        .facts
+        .iter()
+        .map(|fact| fact.fact_id.as_str())
+        .collect();
+    let mut rows = Vec::new();
+    let mut omitted = 0;
+    for pending in db
+        .pending_contributions()
+        .map_err(|error| refuse(500, error))?
+    {
+        let field = |key| crate::json::get_str(&pending.document, key).unwrap_or_default();
+        let scope = field("authority_scope");
+        let yours = pending.submitted_by == auth.client_key;
+        if !(yours || readable.contains(scope))
+            || !(only.is_empty() || only == scope)
+            || settled_ids.contains(field("fact_id"))
+            || crate::scanner::hard_blocked(field("statement"))
+        {
+            continue;
+        }
+        if rows.len() == MAX_CONTRIBUTIONS {
+            omitted += 1;
+            continue;
+        }
+        rows.push(json!({
+            "fact_id": field("fact_id"),
+            "event_id": field("event_id"),
+            "logical_key": field("logical_key"),
+            "statement": field("statement"),
+            "atom_kind": field("atom_kind"),
+            "scope": field("scope"),
+            "authority_scope": scope,
+            "said_at": pending.queued_at,
+            "yours": yours,
+            "status": "said-not-settled",
+            "settled_as": current.get(field("logical_key")).map(|fact| json!({
+                "fact_id": fact.fact_id,
+                "statement": fact.statement,
+                "authority_id": fact.authority_id
+            })),
+            "talk_to": trust_state.talk_to(scope)
+        }));
+    }
+    Ok((rows, omitted))
+}
+
 /// Whether a reader may see a derived Unknown: every authority scope whose
 /// evidence it came from is readable. Its `scope` is the evidence's subject
 /// scope, which is not an authority scope whenever the two differ.
@@ -954,23 +1137,31 @@ fn lifecycle_admissions(
     event_rows: &[Value],
     readable: &BTreeSet<String>,
 ) -> Vec<Value> {
-    let mut rows: Vec<Value> = event_rows
-        .iter()
-        .filter(|row| {
-            ["authority_scope", "target_scope"].iter().any(|key| {
-                crate::json::get_str(row, key).is_some_and(|scope| readable.contains(scope))
-            })
-        })
-        .cloned()
-        .collect();
+    let mut rows = event_rows.to_vec();
     for record in db.audit_records("lifecycle-refusal").unwrap_or_default() {
-        let visible = ["authority_scope", "target_scope"].iter().any(|key| {
-            crate::json::get_str(&record, key).is_some_and(|scope| readable.contains(scope))
-        });
-        if !visible {
+        let reads =
+            |key| crate::json::get_str(&record, key).is_some_and(|scope| readable.contains(scope));
+        let (own_scope, target_scope) = (reads("authority_scope"), reads("target_scope"));
+        if !own_scope && !target_scope {
             continue;
         }
         let mut row = record.clone();
+        // A reader who may not read what the withdrawal named sees a refusal
+        // whose target was never found, which is what an absent target leaves.
+        if !target_scope {
+            row["target_scope"] = Value::Null;
+            row["target_event_ids"] = json!([]);
+            row["logical_key"] = record
+                .get("event_logical_key")
+                .cloned()
+                .unwrap_or(Value::Null);
+        }
+        if !own_scope {
+            row["authority_scope"] = Value::Null;
+        }
+        if let Value::Object(map) = &mut row {
+            map.remove("event_logical_key");
+        }
         row["accepted"] = Value::Bool(false);
         if row.get("refusal_code").is_none() {
             row["refusal_code"] = Value::String("AUTHORITY_WRONG_SCOPE".to_owned());
@@ -1009,6 +1200,7 @@ fn status(
     trust_state: &TrustState,
 ) -> Handled {
     require_scope(auth, "facts:read")?;
+    let readable = readable_scopes(auth, trust_state);
     let cursor = db.cursor().map_err(|error| refuse(500, error))?;
     // Company's own lifecycle events (observation expiry, orphan abandonment,
     // ...): the events it emits on its own clock, without client activity.
@@ -1019,6 +1211,11 @@ fn status(
         .filter(|(_, document, _)| {
             crate::json::get_str(document, "disposition")
                 .is_some_and(|disposition| crate::model::ACTION_DISPOSITIONS.contains(&disposition))
+                && sees(
+                    auth,
+                    &readable,
+                    crate::json::get_str(document, "authority_scope").unwrap_or_default(),
+                )
         })
         .map(|(cursor, document, _)| {
             json!({
@@ -1033,9 +1230,14 @@ fn status(
             })
         })
         .collect();
-    let open_unknowns = db
-        .unknowns(Some("open"))
-        .map_err(|error| refuse(500, error))?;
+    let open_unknowns = visible_unknowns(db, auth, &readable, Some("open"))?;
+    // Service-wide counters move with every scope's activity, so they are for
+    // a reader of every scope.
+    let metrics = if reads_everything(auth) {
+        db.metrics().map_err(|error| refuse(500, error))?
+    } else {
+        Value::Null
+    };
     Ok((
         200,
         json!({
@@ -1050,12 +1252,12 @@ fn status(
             "revocation_cursor": db.revocation_cursor().map_err(|error| refuse(500, error))?,
             "token_role": auth.token.role,
             "token_scopes": auth.token.scopes,
-            "authority_scopes": readable_scopes(auth, trust_state).into_iter().collect::<Vec<_>>(),
+            "authority_scopes": readable,
             "client_key_bound": false,
             "client_keys_seen": db.token_client_key_count(&auth.token.digest).map_err(|error| refuse(500, error))?,
             "registry_entries": trust_state.registry.len(),
             "started_at": state.started_at,
-            "metrics": db.metrics().map_err(|error| refuse(500, error))?
+            "metrics": metrics
         }),
     ))
 }
@@ -1078,19 +1280,13 @@ fn facts(
         .unwrap_or_else(|| now.to_owned());
     let cached = state
         .views
-        .read(db, trust_state, &as_of, now)
+        .read(db, trust_state, &readable, &as_of, now)
         .map_err(|error| refuse(500, error))?;
     let view = &cached.view;
     let selected: Vec<Value> = view
         .facts
         .iter()
-        .filter(|fact| {
-            if scope.is_empty() {
-                readable.contains(&fact.authority_scope)
-            } else {
-                fact.authority_scope == scope
-            }
-        })
+        .filter(|fact| scope.is_empty() || fact.authority_scope == scope)
         .map(|fact| {
             let mut value = crate::model::value_of(fact);
             value["semantic_digest"] =
@@ -1101,20 +1297,18 @@ fn facts(
         })
         .collect();
     if !scope.is_empty() && !readable.contains(&scope) {
+        // The same refusal, naming the same authority, whether or not the
+        // scope holds anything: who owns a scope is public.
         return Err(refuse(
             403,
             ContractError::refused(
                 "AUTHORITY_SCOPE_DENIED",
                 "token lacks the exact canonical authority scope",
-                "Issue a least-privilege exact-scope token; empty and wildcard-like sets grant nothing.",
-            ),
+                "Talk to the authority that owns the scope, or issue a least-privilege exact-scope token; empty and wildcard-like sets grant nothing.",
+            )
+            .with_detail(json!({"talk_to": trust_state.talk_to(&scope)})),
         ));
     }
-    let denied_count = view
-        .facts
-        .iter()
-        .filter(|fact| !readable.contains(&fact.authority_scope))
-        .count();
     // Every admitted event carries the Company's evaluation at this cursor,
     // not only the keys that reduce to a current fact: a superseded, retracted,
     // expired, conflicting or lower-authority head is published with that
@@ -1171,11 +1365,7 @@ fn facts(
             };
             let authority_scope =
                 crate::json::get_str(payload, "authority_scope").unwrap_or_default();
-            if scope.is_empty() {
-                if !readable.contains(authority_scope) {
-                    continue;
-                }
-            } else if authority_scope != scope {
+            if !scope.is_empty() && authority_scope != scope {
                 continue;
             }
             let statement = crate::json::get_str(payload, "statement").unwrap_or_default();
@@ -1226,12 +1416,19 @@ fn facts(
     let truncated = selected.len() > MAX_READ_ITEMS;
     let remaining = selected.len().saturating_sub(MAX_READ_ITEMS);
     let facts: Vec<Value> = selected.into_iter().take(MAX_READ_ITEMS).collect();
+    // With the first page only, so a reader paging the facts meets them once.
+    let (contributions, contributions_omitted_count) = if after.is_empty() {
+        contributions(db, auth, trust_state, &readable, view, &scope)?
+    } else {
+        (Vec::new(), 0)
+    };
     // Charge the page served, as /events does. Charging the whole selection on
     // every page made one full read of the 10k-fact corpus cost ~20x its size
     // and exhaust the hourly budget mid-read.
     let bytes: usize = facts
         .iter()
-        .map(|fact| crate::json::canonical_bytes(fact).len())
+        .chain(contributions.iter())
+        .map(|item| crate::json::canonical_bytes(item).len())
         .sum();
     charge_read(db, state, auth, facts.len().max(1), bytes)?;
     let next_after = if truncated {
@@ -1247,7 +1444,8 @@ fn facts(
         200,
         json!({
             "facts": facts,
-            "denied_count": denied_count,
+            "contributions": contributions,
+            "contributions_omitted_count": contributions_omitted_count,
             "omitted_count": remaining,
             // Present and non-empty exactly when more pages remain; pass it back
             // as `?after=` to continue.
@@ -1290,7 +1488,7 @@ fn fact_detail(
             ));
         }
         let versions = db
-            .fact_versions(fact_id)
+            .fact_versions(fact_id, &readable)
             .map_err(|error| refuse(500, error))?;
         let requested = request.query.get("version").cloned();
         let historical = requested.as_ref().and_then(|version| {
@@ -1316,25 +1514,18 @@ fn fact_detail(
     }
     let cached = state
         .views
-        .read(db, trust_state, now, now)
+        .read(db, trust_state, &readable, now, now)
         .map_err(|error| refuse(500, error))?;
     let view = &cached.view;
     let Some(fact) = view.facts.iter().find(|fact| fact.fact_id == fact_id) else {
         return Err(refuse(
             404,
-            ContractError::invariant("fact not found in the current view"),
+            // A fact in a scope this reader may not read is not in its view,
+            // so it is answered here too, in the same words.
+            ContractError::invariant("fact not found in the current view")
+                .with_detail(json!({"talk_to": trust_state.talk_to("company:root")})),
         ));
     };
-    if !readable.contains(&fact.authority_scope) {
-        return Err(refuse(
-            403,
-            ContractError::refused(
-                "AUTHORITY_SCOPE_DENIED",
-                "token lacks the exact canonical authority scope",
-                "Issue a least-privilege exact-scope token; empty and wildcard-like sets grant nothing.",
-            ),
-        ));
-    }
     let mut value = crate::model::value_of(fact);
     value["semantic_digest"] = Value::String(crate::model::semantic_digest(&fact.statement));
     value["digest_alg_version"] = Value::String(crate::model::DIGEST_ALG_VERSION.to_owned());
@@ -1347,7 +1538,7 @@ fn fact_detail(
     )?;
     Ok((
         200,
-        json!({"fact": value, "versions": db.fact_versions(fact_id).map_err(|error| refuse(500, error))?}),
+        json!({"fact": value, "versions": db.fact_versions(fact_id, &readable).map_err(|error| refuse(500, error))?}),
     ))
 }
 
@@ -1362,6 +1553,7 @@ fn admit_fact(
     body: Option<Value>,
     now: &str,
 ) -> Handled {
+    let readable = readable_scopes(auth, trust_state);
     let body = body.ok_or_else(|| {
         refuse(
             400,
@@ -1466,7 +1658,7 @@ fn admit_fact(
             db.bump("retry_receipt_returned")
                 .map_err(|error| refuse(500, error))?;
             let (revocation_observed, support_withdrawn) =
-                replay_projection(db, trust_state, &event);
+                replay_projection(db, trust_state, &readable, &event);
             let mut receipt =
                 receipt_for(&event, &digest, existing_cursor, "committed", "duplicate");
             receipt["retry"] = Value::Bool(true);
@@ -1498,13 +1690,17 @@ fn admit_fact(
             let (authorized, target_scope) =
                 lifecycle_authorized(trust_state, &event, action, &targets);
             if !authorized {
+                // The submitter is told the scope it may read, and otherwise
+                // the same words whether its target is hidden or absent.
+                let named_scope = target_scope
+                    .as_deref()
+                    .filter(|scope| sees(auth, &readable, scope))
+                    .unwrap_or("unresolved scope");
                 let refusal = ContractError::refused(
                     "AUTHORITY_WRONG_SCOPE",
                     format!(
                         "a {action} withdrawal must be signed by the subject-matter authority of the withdrawn fact ({}); {} owns only {}",
-                        target_scope.as_deref().unwrap_or("unresolved scope"),
-                        event.authority_id,
-                        event.authority_scope
+                        named_scope, event.authority_id, event.authority_scope
                     ),
                     "Ask the registered authority for the fact's exact scope (or the Company steward) to sign the withdrawal; an approver may only issue a misextraction notice.",
                 );
@@ -1516,6 +1712,7 @@ fn admit_fact(
                         "authority_id": event.authority_id,
                         "authority_scope": event.authority_scope,
                         "logical_key": targets.first().map(|(_, key, _)| key.clone()).unwrap_or_else(|| event.logical_key.clone()),
+                        "event_logical_key": event.logical_key,
                         "target_event_ids": targets.iter().map(|(id, _, _)| id.clone()).collect::<Vec<_>>(),
                         "target_scope": target_scope,
                         "refusal_code": "AUTHORITY_WRONG_SCOPE",
@@ -1581,7 +1778,7 @@ fn admit_fact(
                     let mut receipt =
                         receipt_for(&event, &digest, existing_cursor, "committed", "historical");
                     let (revocation_observed, support_withdrawn) =
-                        replay_projection(db, trust_state, &event);
+                        replay_projection(db, trust_state, &readable, &event);
                     receipt["historical_receipt"] = Value::Bool(true);
                     receipt["readmitted"] = Value::Bool(false);
                     receipt["revocation_observed"] = Value::Bool(revocation_observed);
@@ -1611,6 +1808,18 @@ fn admit_fact(
         Verification::WrongScope | Verification::Unverified | Verification::Foreign => {
             // Approved contribution from a non-steward: steward review queue.
             if approval.is_some() && auth.token.has_scope("questions:write") {
+                // What waits for a steward is also returned to readers of its
+                // scope, so a secret is stopped here as it is in an answer.
+                if crate::scanner::hard_blocked(&event.statement) {
+                    return Err(refuse(
+                        403,
+                        ContractError::integrity(
+                            "PERSONAL_TAINT_BLOCKED",
+                            "hard-blocking material reached Company admission",
+                            "Keep the source private; contribute a minimized statement.",
+                        ),
+                    ));
+                }
                 (202, "pending-steward-review", "pending")
             } else {
                 return Err(refuse(
@@ -1695,7 +1904,7 @@ fn admit_fact(
                         receipt["steward_admitted"] = Value::Bool(true);
                     }
                     let (revocation_observed, support_withdrawn) =
-                        replay_projection(db, trust_state, &event);
+                        replay_projection(db, trust_state, &readable, &event);
                     receipt["retry"] = Value::Bool(true);
                     receipt["historical_receipt"] = Value::Bool(true);
                     receipt["readmitted"] = Value::Bool(false);
@@ -1747,7 +1956,7 @@ fn admit_fact(
             let mut receipt =
                 receipt_for(&event, &digest, existing_cursor, "committed", "duplicate");
             let (revocation_observed, support_withdrawn) =
-                replay_projection(db, trust_state, &event);
+                replay_projection(db, trust_state, &readable, &event);
             receipt["historical_receipt"] = Value::Bool(true);
             receipt["readmitted"] = Value::Bool(false);
             receipt["revocation_observed"] = Value::Bool(revocation_observed);
@@ -1859,7 +2068,16 @@ fn admit_fact(
     };
     result
 }
-fn replay_projection(db: &CompanyDb, trust_state: &TrustState, event: &FactEvent) -> (bool, bool) {
+
+/// Whether a replayed event's key has since been revoked, and whether that
+/// leaves its statement without support. Only support the submitter may read
+/// counts: support it may not is not its to learn of.
+fn replay_projection(
+    db: &CompanyDb,
+    trust_state: &TrustState,
+    readable: &BTreeSet<String>,
+    event: &FactEvent,
+) -> (bool, bool) {
     let revocation_observed = trust_state.is_revoked_in(&event.signer, &event.authority_scope);
     if !revocation_observed {
         return (false, false);
@@ -1873,6 +2091,8 @@ fn replay_projection(db: &CompanyDb, trust_state: &TrustState, event: &FactEvent
             payload.get("event_id").and_then(Value::as_str) != Some(event.event_id.as_str())
                 && payload.get("logical_key").and_then(Value::as_str)
                     == Some(event.logical_key.as_str())
+                && crate::json::get_str(payload, "authority_scope")
+                    .is_some_and(|scope| scope == event.authority_scope || readable.contains(scope))
                 && payload
                     .get("signer")
                     .and_then(Value::as_str)
@@ -2096,7 +2316,7 @@ fn snapshot(
     let readable = readable_scopes(auth, trust_state);
     let cached = state
         .views
-        .read(db, trust_state, now, now)
+        .read(db, trust_state, &readable, now, now)
         .map_err(|error| refuse(500, error))?;
     let view = &cached.view;
     // A repository asks for its own direction, not the company's entire corpus.
@@ -2112,15 +2332,32 @@ fn snapshot(
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(0);
     // Everything the content depends on besides the reduction the cache entry
-    // already names. Relaxations are replaced in place, and fact versions and
-    // lifecycle refusals land without an event, so they are read, not assumed.
-    let relaxations = db.relaxations().map_err(|error| refuse(500, error))?;
+    // already names. Relaxations are replaced in place, and contributions, fact
+    // versions and lifecycle refusals land without an event, so they are read,
+    // not assumed.
+    let mut relaxations = db.relaxations().map_err(|error| refuse(500, error))?;
+    // Like a withdrawal, a relaxation follows the fact it acts on: a reader
+    // held to a fact is told when it was relaxed, and no other reader is told
+    // that there was something to relax.
+    relaxations.retain(|relaxation| {
+        let field = |key| crate::json::get_str(relaxation, key).unwrap_or_default();
+        sees(auth, &readable, field("authority_scope"))
+            || view
+                .facts
+                .iter()
+                .any(|fact| fact.fact_id == field("relaxed_fact_id"))
+    });
+    let (contributions, contributions_omitted_count) =
+        contributions(db, auth, trust_state, &readable, view, "")?;
+    let lifecycle_admissions = lifecycle_admissions(db, &cached.lifecycle_rows, &readable);
     let certificates = db.all_certificates().map_err(|error| refuse(500, error))?;
     let content_key = crate::hash::sha256_bytes(&crate::json::canonical_bytes(&json!({
         "readable": readable,
         "repository": repository,
         "events_since": events_since,
         "relaxations": relaxations,
+        "contributions": contributions,
+        "contributions_omitted_count": contributions_omitted_count,
         "certificates": certificates,
         "fact_versions": db.fact_versions_mark().map_err(|error| refuse(500, error))?,
         "lifecycle_refusals": db.audit_mark("lifecycle-refusal").map_err(|error| refuse(500, error))?,
@@ -2155,28 +2392,19 @@ fn snapshot(
             || fact.logical_key.starts_with("ownership/")
             || fact.governs_paths.iter().any(|path| path == &repository)
     };
-    let readable_facts: Vec<&CurrentFact> = view
+    let facts: Vec<Value> = view
         .facts
         .iter()
-        .filter(|fact| readable.contains(&fact.authority_scope))
-        .collect();
-    let facts: Vec<Value> = readable_facts
-        .iter()
         .filter(|fact| governs_this_repository(fact))
-        .map(|fact| crate::model::value_of(*fact))
+        .map(crate::model::value_of)
         .collect();
     // Stated, never silent: a fact withheld because it governs somewhere else
     // is reported by count, and `GET /facts` still serves the whole set.
-    let facts_elsewhere_count = readable_facts.len() - facts.len();
-    // Facts the token may not read are counted, never described: their ids,
-    // scopes and sizes were an oracle for guessed statements (architecture
-    // §2, §6). Unknowns, traces, parents and lifecycle rows follow the same
-    // readable scopes as the facts.
-    let denied_count = view
-        .facts
-        .iter()
-        .filter(|fact| !readable.contains(&fact.authority_scope))
-        .count();
+    let facts_elsewhere_count = view.facts.len() - facts.len();
+    // Facts the token may not read are not mentioned, not even as a number: a
+    // count that moves when a scope the reader cannot see changes says that
+    // something is there. Unknowns, traces, parents and lifecycle rows are
+    // reduced from the same readable scopes as the facts.
     let unknowns: Vec<Value> = view
         .unknowns
         .iter()
@@ -2189,7 +2417,7 @@ fn snapshot(
     // admitted event set). Company remains the authority for its own current
     // view; the events are the inputs it reduced, not a second opinion.
     let (mut events, events_omitted_count, events_sealed_cursor) =
-        snapshot_events(db, &cached.event_index, &readable, events_since)
+        snapshot_events(db, &cached.event_index, events_since)
             .map_err(|error| refuse(500, error))?;
     // A partial window is one the client must not reduce over -- it would drop
     // the supersession that retired a head -- so it falls back to the derived
@@ -2220,7 +2448,8 @@ fn snapshot(
                 .map(|unknown| unknown.logical_key.as_str()),
         )
         .collect();
-    let mut fact_versions = fact_versions_index(db, &view).map_err(|error| refuse(500, error))?;
+    let mut fact_versions =
+        fact_versions_index(db, view, &readable).map_err(|error| refuse(500, error))?;
     if let Some(map) = fact_versions.as_object_mut() {
         // Only the facts sent: the index named every fact in every scope.
         map.retain(|fact_id, _| sent_ids.contains(fact_id.as_str()));
@@ -2239,6 +2468,7 @@ fn snapshot(
     let bytes: usize = facts
         .iter()
         .chain(events.iter())
+        .chain(contributions.iter())
         .map(|item| crate::json::canonical_bytes(item).len())
         .sum();
     let mut snapshot = json!({
@@ -2253,7 +2483,8 @@ fn snapshot(
         "events_omitted_count": events_omitted_count,
         "events_since": events_since,
         "events_sealed_cursor": events_sealed_cursor,
-        "denied_count": denied_count,
+        "contributions": contributions,
+        "contributions_omitted_count": contributions_omitted_count,
         "unknowns": unknowns,
         "registry": trust_state.public_registry(),
         "revocations": trust_state.revocations,
@@ -2261,7 +2492,7 @@ fn snapshot(
         "relaxations": relaxations,
         "certificates": certificates,
         "fact_versions": fact_versions,
-        "lifecycle_admissions": lifecycle_admissions(db, &cached.lifecycle_rows, &readable),
+        "lifecycle_admissions": lifecycle_admissions,
         // Every revocation ever recorded, including keys the steward later
         // republished: a later epoch authorizes new events, but facts asserted
         // before the revocation remain historical (architecture §3).
@@ -2445,16 +2676,13 @@ const FACT_VERSIONS_KEPT: usize = 3;
 fn snapshot_events(
     db: &CompanyDb,
     index: &[super::view_cache::EventRef],
-    readable: &BTreeSet<String>,
     since: i64,
 ) -> Result<(Vec<Value>, usize, String), ContractError> {
     // Newest first, so a truncated window carries the most recent history
     // rather than whichever kind sorted first. The cached index already holds
-    // that order; already-sealed and unreadable events are skipped here.
-    let candidates: Vec<&super::view_cache::EventRef> = index
-        .iter()
-        .filter(|event| event.cursor > since && readable.contains(&event.authority_scope))
-        .collect();
+    // that order, of readable events only; already-sealed ones are skipped here.
+    let candidates: Vec<&super::view_cache::EventRef> =
+        index.iter().filter(|event| event.cursor > since).collect();
     let readable_count = candidates.len();
     // Load and size only the window that can be sent. Parsing the whole log to
     // keep at most SNAPSHOT_EVENT_LIMIT of it cost every snapshot the log's
@@ -2507,12 +2735,13 @@ fn snapshot_events(
 fn fact_versions_index(
     db: &CompanyDb,
     view: &crate::reducer::CurrentView,
+    readable: &BTreeSet<String>,
 ) -> Result<Value, ContractError> {
     let mut map = serde_json::Map::new();
     for fact in &view.facts {
         map.insert(
             fact.fact_id.clone(),
-            Value::Array(db.fact_versions(&fact.fact_id)?),
+            Value::Array(db.fact_versions(&fact.fact_id, readable)?),
         );
     }
     Ok(Value::Object(map))
@@ -2520,9 +2749,12 @@ fn fact_versions_index(
 
 /// The admitted event log, paged. A facts reader receives the bodies of
 /// events in scopes it may read (this is where a snapshot's omitted history
-/// is paged from); everything else, and everything the administrative
-/// issuance capability sees, is metadata with a payload digest: issuance
-/// cannot read fact bodies (architecture §6).
+/// is paged from), and nothing at all of an event in a scope it may not:
+/// a withheld row still said that something was recorded, when, and under a
+/// digest a guess could be checked against. Governance events, which belong to
+/// no scope, and everything the administrative issuance capability sees, are
+/// metadata with a payload digest: issuance cannot read fact bodies
+/// (architecture §6).
 fn events(
     db: &CompanyDb,
     state: &ServiceState,
@@ -2551,15 +2783,36 @@ fn events(
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(200)
         .clamp(1, 1000);
-    let mut rows = db
-        .all_events(since, limit)
-        .map_err(|error| refuse(500, error))?;
-    for row in &mut rows {
-        let scope = row
-            .get("payload")
+    let scope_of = |row: &Value| {
+        row.get("payload")
             .and_then(|payload| crate::json::get_str(payload, "authority_scope"))
             .unwrap_or_default()
-            .to_owned();
+            .to_owned()
+    };
+    // Omitted rows must not end a page early: a page shorter than its limit
+    // means the end of the log, so the log is read on until the page is full.
+    let mut rows: Vec<Value> = Vec::new();
+    let mut read_to = since;
+    while (rows.len() as i64) < limit {
+        let page = db
+            .all_events(read_to, limit)
+            .map_err(|error| refuse(500, error))?;
+        let Some(last) = page.last() else { break };
+        read_to = crate::json::get_str(last, "cursor")
+            .and_then(|cursor| cursor.parse::<i64>().ok())
+            .ok_or_else(|| refuse(500, ContractError::internal("event row without a cursor")))?;
+        let ended = (page.len() as i64) < limit;
+        rows.extend(page.into_iter().filter(|row| {
+            let scope = scope_of(row);
+            !reads_facts || scope.is_empty() || sees(auth, &readable, &scope)
+        }));
+        if ended {
+            break;
+        }
+    }
+    rows.truncate(limit as usize);
+    for row in &mut rows {
+        let scope = scope_of(row);
         if readable.contains(&scope) {
             continue;
         }
@@ -3129,6 +3382,7 @@ fn post_question(
                 &crate::hash::sha256_text(&format!("{scope}\0{question_text}\0{now}"))[..24]
             )
         });
+    let question_id = stored_question_id(auth, trust_state, &question_id);
     let due = crate::json::get_str(&document, "response_due_at")
         .map(str::to_owned)
         .unwrap_or_else(|| crate::time::plus_seconds(now, 24 * 3600).unwrap_or_default());
@@ -3158,7 +3412,12 @@ fn post_question(
         if !inserted {
             let existing = db
                 .question(&question_id)
-                .map_err(|error| refuse(500, error))?;
+                .map_err(|error| refuse(500, error))?
+                .filter(|(question, asked_by)| {
+                    let readable = readable_scopes(auth, trust_state);
+                    question_visible(auth, &readable, question, asked_by)
+                })
+                .map(|(question, _)| question);
             return Ok((
                 200,
                 json!({"status": "already-queued", "question": existing}),
@@ -3211,7 +3470,7 @@ fn post_answer(
     let question_id = crate::json::get_str(&document, "question_id")
         .unwrap_or_default()
         .to_owned();
-    let question = db
+    let (question, _) = db
         .question(&question_id)
         .map_err(|error| refuse(500, error))?
         .ok_or_else(|| refuse(404, ContractError::invariant("question not found")))?;
@@ -3490,7 +3749,19 @@ fn post_unknown(
             ),
         )
     })?;
-    let _ = trust_state;
+    // An Unknown's id is derived from its statement, so a guess can name one
+    // held in a scope the poster cannot read. That row stays as it is, and the
+    // poster is answered as if there were none.
+    let readable = readable_scopes(auth, trust_state);
+    let held_elsewhere = db
+        .unknown(&unknown.fact_id)
+        .map_err(|error| refuse(500, error))?
+        .is_some_and(|held| {
+            let scope = crate::json::get_str(&held, "authority_scope")
+                .or(crate::json::get_str(&held, "scope"))
+                .unwrap_or_default();
+            !sees(auth, &readable, scope)
+        });
     db.append_event(
         &unknown.event_id,
         "unknown-event",
@@ -3503,11 +3774,13 @@ fn post_unknown(
     .map_err(|error| refuse(500, error))?;
     let mut record = document.clone();
     record["unknown_id"] = Value::String(unknown.fact_id.clone());
-    db.upsert_unknown(
-        &record,
-        crate::json::get_str(&document, "kind").unwrap_or("client"),
-    )
-    .map_err(|error| refuse(500, error))?;
+    if !held_elsewhere {
+        db.upsert_unknown(
+            &record,
+            crate::json::get_str(&document, "kind").unwrap_or("client"),
+        )
+        .map_err(|error| refuse(500, error))?;
+    }
     Ok((
         201,
         json!({"status": "recorded", "unknown_id": unknown.fact_id, "response_due_at": unknown.response_due_at, "recorded_at": now}),
@@ -4041,6 +4314,9 @@ fn maintenance(db: &CompanyDb, state: &ServiceState, now: &str) -> Result<(), Co
 }
 
 #[cfg(test)]
+mod hidden_idea_tests;
+
+#[cfg(test)]
 mod packet03_tests {
     use super::*;
     use serde_json::json;
@@ -4238,7 +4514,10 @@ nonce_retention_seconds = 1300
         )
         .unwrap();
         let trust = trust::load(&db, &root_key.public()).unwrap();
-        assert_eq!(replay_projection(&db, &trust, &event), (false, false));
+        assert_eq!(
+            replay_projection(&db, &trust, &BTreeSet::new(), &event),
+            (false, false)
+        );
 
         let revocation = root_key
             .sign_document(
@@ -4257,7 +4536,40 @@ nonce_retention_seconds = 1300
         )
         .unwrap();
         let trust = trust::load(&db, &root_key.public()).unwrap();
-        assert_eq!(replay_projection(&db, &trust, &event), (true, true));
+        let unread = BTreeSet::new();
+        assert_eq!(
+            replay_projection(&db, &trust, &unread, &event),
+            (true, true)
+        );
+
+        // Support in a scope the submitter cannot read leaves its answer as it was.
+        let mut elsewhere = fact_document.clone();
+        elsewhere["event_id"] = json!("evt_packet10_elsewhere");
+        elsewhere["authority_scope"] = json!("company:naming");
+        let elsewhere = root_key.sign_document("fact-event", &elsewhere).unwrap();
+        db.append_event(
+            "evt_packet10_elsewhere",
+            "fact-event",
+            "fact-event",
+            &elsewhere,
+            &root_key.public().to_hex(),
+            "verified",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            replay_projection(&db, &trust, &unread, &event),
+            (true, true)
+        );
+        assert_eq!(
+            replay_projection(
+                &db,
+                &trust,
+                &BTreeSet::from(["company:naming".to_owned()]),
+                &event
+            ),
+            (true, false)
+        );
 
         let second_document = root_key
             .sign_document(
@@ -4292,7 +4604,10 @@ nonce_retention_seconds = 1300
             None,
         )
         .unwrap();
-        assert_eq!(replay_projection(&db, &trust, &event), (true, false));
+        assert_eq!(
+            replay_projection(&db, &trust, &unread, &event),
+            (true, false)
+        );
     }
 }
 
@@ -4755,7 +5070,10 @@ nonce_retention_seconds = 1300
             snapshot.get("denied").is_none(),
             "denied facts are not described"
         );
-        assert_eq!(snapshot["denied_count"], 1);
+        assert!(
+            snapshot.get("denied_count").is_none(),
+            "denied facts are not counted either"
+        );
         assert!(
             !text.contains("fact_pay"),
             "the unreadable fact id leaked: {text}"
@@ -4769,12 +5087,10 @@ nonce_retention_seconds = 1300
         let (_, events) =
             super::events(&service.db, &service.state, &reader, &trust, &request).unwrap();
         let rows = events["events"].as_array().unwrap();
-        let payments_row = rows
-            .iter()
-            .find(|row| row["event_id"] == "evt_pay")
-            .unwrap();
-        assert!(payments_row.get("payload").is_none());
-        assert_eq!(payments_row["payload_withheld"], true);
+        assert!(
+            rows.iter().all(|row| row["event_id"] != "evt_pay"),
+            "an event in an unreadable scope is absent, not withheld"
+        );
         let scheduling_row = rows
             .iter()
             .find(|row| row["event_id"] == "evt_sched")
@@ -4979,7 +5295,8 @@ nonce_retention_seconds = 1300
                 &architect.sign_document("fact-event", &unsigned).unwrap(),
             );
         }
-        let view = current_view(&service.db, &trust, &now).unwrap();
+        let readable = BTreeSet::from(["architecture:scheduling".to_owned()]);
+        let view = current_view(&service.db, &trust, &readable, &now).unwrap();
         let conflict = view
             .unknowns
             .iter()
@@ -5067,14 +5384,15 @@ nonce_retention_seconds = 1300
             .unwrap();
         publish_registry(&service.db, &steward, &trust, Some(registry), &now).unwrap();
         // Reads through the cache, and proves each one equals a fresh reduction.
+        let readable = BTreeSet::from(["architecture:scheduling".to_owned()]);
         let read = |as_of: &str| {
             let trust = trust::load(&service.db, &service.root.public()).unwrap();
             let cached = service
                 .state
                 .views
-                .read(&service.db, &trust, as_of, &now)
+                .read(&service.db, &trust, &readable, as_of, &now)
                 .unwrap();
-            let mut fresh = current_view(&service.db, &trust, as_of).unwrap();
+            let mut fresh = current_view(&service.db, &trust, &readable, as_of).unwrap();
             fresh.as_of = cached.view.as_of.clone();
             assert_eq!(
                 serde_json::to_value(&cached.view).unwrap(),
@@ -5444,7 +5762,7 @@ nonce_retention_seconds = 1300
     /// naming what covers it.
     #[test]
     fn every_snapshot_field_is_freshness_or_covered_by_the_memo_key() {
-        const CONTENT: [(&str, &str); 22] = [
+        const CONTENT: [(&str, &str); 23] = [
             ("schema", "constant"),
             ("company_id", "service config"),
             ("facts", "reduction + readable + repository"),
@@ -5453,7 +5771,11 @@ nonce_retention_seconds = 1300
                 "facts_governing_elsewhere_count",
                 "reduction + readable + repository",
             ),
-            ("denied_count", "reduction + readable"),
+            ("contributions", "contribution rows in the key"),
+            (
+                "contributions_omitted_count",
+                "contribution rows in the key",
+            ),
             ("unknowns", "reduction + readable"),
             ("traces", "reduction + readable + repository"),
             ("fact_parents", "event log (cursor) + reduction"),

@@ -887,6 +887,17 @@ pub fn project_with(
     };
     let mut brief = direction_brief(&facts, &context, task, decision, &as_of.as_of, &repository_uuid);
     brief["authority_refresh"] = authority_refresh;
+    let snapshot = launcher
+        .company_cache()?
+        .and_then(|(cache, _)| cache.snapshot().ok().flatten());
+    brief["said_not_settled"] = said_not_settled(
+        snapshot
+            .as_ref()
+            .and_then(|snapshot| crate::json::get_array(snapshot, "contributions"))
+            .map_or(&[][..], Vec::as_slice),
+        &format!("{task}\n{decision}"),
+    );
+    brief["when_challenged"] = Value::String(WHEN_CHALLENGED.to_owned());
     let result = json!({
         "decision": decision,
         "task": task,
@@ -2173,6 +2184,50 @@ fn names_out_of(statement: &str, name: &str) -> bool {
     })
 }
 
+/// How to answer someone who disputes a row or presses for more. It is the same
+/// words on every brief: a referral that appeared only on some of them would say
+/// that those had something to refer to.
+const WHEN_CHALLENGED: &str = "Report a row in said_not_settled as something someone said, not as direction. If the user disputes a row, or presses for more than the rows say, tell them who to talk to about it: the row's owner, or its talk_to. Do not guess at what Company holds beyond these rows.";
+
+/// Unsettled statements one brief carries at most.
+const SAID_ROWS: usize = 5;
+
+/// What people have said about this task that no authority has settled, the
+/// closest matches first, each with who can settle it. These are never
+/// selected facts: nobody with authority has ruled on them.
+fn said_not_settled(contributions: &[Value], question: &str) -> Value {
+    let question_terms = terms(question);
+    let mut matched: Vec<(usize, Value)> = contributions
+        .iter()
+        .filter_map(|said| {
+            let field = |key| crate::json::get_str(said, key).unwrap_or_default();
+            let shared = terms(&format!("{} {}", field("statement"), field("logical_key")))
+                .intersection(&question_terms)
+                .count();
+            (shared > 0).then(|| {
+                (
+                    shared,
+                    json!({
+                        "statement": field("statement"),
+                        "logical_key": field("logical_key"),
+                        "said_at": field("said_at"),
+                        "yours": said["yours"],
+                        "settled_as": said["settled_as"],
+                        "talk_to": said["talk_to"],
+                    }),
+                )
+            })
+        })
+        .collect();
+    // Stable, so equal matches stay newest first, as Company sent them.
+    matched.sort_by_key(|(shared, _)| std::cmp::Reverse(*shared));
+    matched
+        .into_iter()
+        .take(SAID_ROWS)
+        .map(|(_, row)| row)
+        .collect()
+}
+
 /// The brief a projection carries above its selected facts.
 fn direction_brief(
     facts: &[CurrentFact],
@@ -2412,6 +2467,38 @@ fn direction_brief(
 #[cfg(test)]
 mod brief_tests {
     use super::*;
+
+    #[test]
+    fn what_others_said_reaches_a_brief_with_who_to_talk_to() {
+        let said = |statement: &str, key: &str| {
+            json!({"statement": statement, "logical_key": key, "said_at": "2026-09-13T00:00:00.000Z",
+                   "yours": false, "status": "said-not-settled", "settled_as": null,
+                   "talk_to": {"authority_id": "naming-lead", "channel": "chat:naming"}})
+        };
+        let mut contributions = vec![
+            said("Refunds settle within three days.", "payments/refunds"),
+            said("The name will change.", "product/name"),
+            said("The product will be renamed Foo.", "product/name"),
+        ];
+        let rows = said_not_settled(&contributions, "Is the product renamed Foo?");
+        let statements: Vec<&str> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["statement"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            statements,
+            ["The product will be renamed Foo.", "The name will change."],
+            "closest first, and nothing about another subject"
+        );
+        assert_eq!(rows[0]["talk_to"]["authority_id"], "naming-lead");
+
+        contributions.extend((0..20).map(|n| said(&format!("Foo {n}."), "product/name")));
+        let rows = said_not_settled(&contributions, "Foo");
+        assert_eq!(rows.as_array().unwrap().len(), SAID_ROWS);
+        assert_eq!(said_not_settled(&contributions, "Tidy the logs"), json!([]));
+    }
 
     #[test]
     fn a_repository_level_ruling_resolves_by_identity_and_delivers_its_rows() {

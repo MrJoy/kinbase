@@ -7,7 +7,7 @@
 use crate::error::ContractError;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub const COMPANY_SCHEMA_VERSION: i64 = 2;
@@ -811,10 +811,11 @@ impl CompanyDb {
         Ok(inserted == 1)
     }
 
-    pub fn question(&self, question_id: &str) -> Result<Option<Value>, ContractError> {
+    /// A question and the client key that asked it.
+    pub fn question(&self, question_id: &str) -> Result<Option<(Value, String)>, ContractError> {
         self.connection
             .query_row(
-                "SELECT document, status, delivery FROM questions WHERE question_id=?1",
+                "SELECT document, status, delivery, asked_by FROM questions WHERE question_id=?1",
                 params![question_id],
                 |row| {
                     let mut document: Value =
@@ -822,17 +823,21 @@ impl CompanyDb {
                     document["status"] = Value::String(row.get::<_, String>(1)?);
                     document["delivery"] =
                         serde_json::from_str(&row.get::<_, String>(2)?).unwrap_or(Value::Null);
-                    Ok(document)
+                    Ok((document, row.get::<_, String>(3)?))
                 },
             )
             .optional()
             .map_err(sqlite_error("question"))
     }
 
-    pub fn questions(&self, authority_id: Option<&str>) -> Result<Vec<Value>, ContractError> {
+    /// Every question with the client key that asked it, oldest first.
+    pub fn questions(
+        &self,
+        authority_id: Option<&str>,
+    ) -> Result<Vec<(Value, String)>, ContractError> {
         let mut statement = self
             .connection
-            .prepare("SELECT document, status, delivery FROM questions WHERE (?1 IS NULL OR authority_id=?1) ORDER BY created_at, question_id")
+            .prepare("SELECT document, status, delivery, asked_by FROM questions WHERE (?1 IS NULL OR authority_id=?1) ORDER BY created_at, question_id")
             .map_err(sqlite_error("prepare"))?;
         let rows = statement
             .query_map(params![authority_id], |row| {
@@ -841,7 +846,7 @@ impl CompanyDb {
                 document["status"] = Value::String(row.get::<_, String>(1)?);
                 document["delivery"] =
                     serde_json::from_str(&row.get::<_, String>(2)?).unwrap_or(Value::Null);
-                Ok(document)
+                Ok((document, row.get::<_, String>(3)?))
             })
             .map_err(sqlite_error("query"))?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -947,6 +952,35 @@ impl CompanyDb {
             .map_err(sqlite_error("query"))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(sqlite_error("rows"))
+    }
+
+    /// The Unknowns one client raised, as it posted them. A later post of the
+    /// same Unknown replaces the earlier one.
+    pub fn unknowns_raised_by(&self, client_key: &str) -> Result<Vec<Value>, ContractError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT payload FROM events WHERE message_type='unknown-event' AND source_identity=?1 ORDER BY cursor")
+            .map_err(sqlite_error("prepare"))?;
+        let rows = statement
+            .query_map(params![client_key], |row| row.get::<_, String>(0))
+            .map_err(sqlite_error("query"))?;
+        let mut raised: BTreeMap<String, Value> = BTreeMap::new();
+        for row in rows {
+            let text = row.map_err(sqlite_error("rows"))?;
+            let mut document: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            let Some(id) = crate::json::get_str(&document, "fact_id").map(str::to_owned) else {
+                continue;
+            };
+            document["unknown_id"] = Value::String(id.clone());
+            if document.get("status").is_none() {
+                document["status"] = Value::String("open".to_owned());
+            }
+            if document.get("kind").is_none() {
+                document["kind"] = Value::String("client".to_owned());
+            }
+            raised.insert(id, document);
+        }
+        Ok(raised.into_values().collect())
     }
 
     pub fn unknown(&self, unknown_id: &str) -> Result<Option<Value>, ContractError> {
@@ -1231,24 +1265,45 @@ impl CompanyDb {
             .map_err(sqlite_error("audit mark"))
     }
 
-    pub fn fact_versions(&self, fact_id: &str) -> Result<Vec<Value>, ContractError> {
+    /// The recorded versions of a fact whose events a reader of `readable` may
+    /// read. An id whose every version is unreadable has none, like an id that
+    /// was never recorded.
+    pub fn fact_versions(
+        &self,
+        fact_id: &str,
+        readable: &BTreeSet<String>,
+    ) -> Result<Vec<Value>, ContractError> {
         let mut statement = self
             .connection
-            .prepare("SELECT version, semantic_digest, digest_alg_version, event_id, cursor, retained FROM fact_versions WHERE fact_id=?1 ORDER BY version")
+            .prepare(
+                "SELECT version, semantic_digest, digest_alg_version, event_id, cursor, retained,
+                        (SELECT payload FROM events WHERE events.event_id=fact_versions.event_id)
+                      FROM fact_versions WHERE fact_id=?1 ORDER BY version",
+            )
             .map_err(sqlite_error("prepare"))?;
         let rows = statement
             .query_map(params![fact_id], |row| {
-                Ok(json!({
+                let scope = row
+                    .get::<_, Option<String>>(6)?
+                    .and_then(|payload| serde_json::from_str::<Value>(&payload).ok())
+                    .and_then(|payload| {
+                        crate::json::get_str(&payload, "authority_scope").map(str::to_owned)
+                    });
+                if !scope.is_some_and(|scope| readable.contains(&scope)) {
+                    return Ok(None);
+                }
+                Ok(Some(json!({
                     "version": row.get::<_, i64>(0)?.to_string(),
                     "semantic_content_digest": row.get::<_, String>(1)?,
                     "digest_alg_version": row.get::<_, String>(2)?,
                     "event_id": row.get::<_, String>(3)?,
                     "cursor": row.get::<_, i64>(4)?.to_string(),
                     "retained": row.get::<_, i64>(5)? == 1
-                }))
+                })))
             })
             .map_err(sqlite_error("query"))?;
-        rows.collect::<Result<Vec<_>, _>>()
+        rows.filter_map(Result::transpose)
+            .collect::<Result<Vec<_>, _>>()
             .map_err(sqlite_error("rows"))
     }
 
@@ -1289,6 +1344,26 @@ impl CompanyDb {
         let rows = statement
             .query_map([], |row| {
                 Ok(json!({"event_id": row.get::<_, String>(0)?, "status": row.get::<_, String>(1)?, "queued_at": row.get::<_, String>(2)?, "submitted_by": row.get::<_, String>(3)?}))
+            })
+            .map_err(sqlite_error("query"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(sqlite_error("rows"))
+    }
+
+    /// Contributions still waiting for a steward, newest first.
+    pub fn pending_contributions(&self) -> Result<Vec<PendingContribution>, ContractError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT document, queued_at, submitted_by FROM steward_queue WHERE status='pending-steward-review' ORDER BY rowid DESC")
+            .map_err(sqlite_error("prepare"))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(PendingContribution {
+                    document: serde_json::from_str(&row.get::<_, String>(0)?)
+                        .unwrap_or(Value::Null),
+                    queued_at: row.get(1)?,
+                    submitted_by: row.get(2)?,
+                })
             })
             .map_err(sqlite_error("query"))?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -1732,6 +1807,13 @@ impl CompanyDb {
             .map_err(sqlite_error("authority call"))?;
         self.authority_call_count(task_id, arm, seed)
     }
+}
+
+/// A contribution waiting for a steward, and the client key that sent it.
+pub struct PendingContribution {
+    pub document: Value,
+    pub queued_at: String,
+    pub submitted_by: String,
 }
 
 #[derive(Debug, Clone)]

@@ -565,20 +565,12 @@ fn packet11_hooks_dispatch_returns_identical_canonical_facts_for_both_hosts() {
         String::from_utf8(output.stdout).expect("hook output is UTF-8")
     };
     let kept = personal_root.join("start-context");
+    let owed = kept.join(kinbase::hash::sha256_text("grok-1"));
     for (starts, calls) in [("grok", "grok"), ("claude", "claude"), ("grok", "claude")] {
         assert_eq!(in_grok(starts, "SessionStart", "grok-1"), "");
-        let [file] = &fs::read_dir(&kept)
-            .expect("start context directory")
-            .map(|entry| entry.expect("start context").path())
-            .collect::<Vec<_>>()[..]
-        else {
-            panic!("one session has one start context");
-        };
-        let mode = fs::metadata(file)
-            .expect("start context")
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
+        let note = fs::metadata(&owed).expect("start context");
+        assert_eq!(note.permissions().mode() & 0o777, 0o600);
+        assert_eq!(note.len(), 0, "no fact is kept");
         assert_eq!(
             in_grok(calls, "PreToolUse", "grok-2"),
             "",
@@ -595,20 +587,36 @@ fn packet11_hooks_dispatch_returns_identical_canonical_facts_for_both_hosts() {
             "{given}"
         );
         assert_eq!(in_grok(calls, "PreToolUse", "grok-1"), "", "given once");
+        // The other copy of the hook may end its start only now.
+        in_grok("claude", "SessionStart", "grok-1");
+        assert_eq!(in_grok(calls, "PreToolUse", "grok-1"), "", "given once");
+        in_grok(calls, "SessionEnd", "grok-1");
     }
+    // What is given is what holds at the tool call, not at the start.
+    let certificate = cache_root
+        .join("repositories")
+        .join(repository_uuid)
+        .join("certificate.json");
     in_grok("grok", "SessionStart", "grok-1");
+    let signed = fs::read(&certificate).expect("cached certificate");
+    fs::remove_file(&certificate).expect("certificate withdrawn");
+    let given = in_grok("grok", "PreToolUse", "grok-1");
+    assert!(!given.contains("logical_packet11_hook"), "{given}");
+    private_write(&certificate, &signed);
+    in_grok("grok", "SessionEnd", "grok-1");
+    in_grok("grok", "SessionStart", "grok-1");
+    assert!(owed.exists());
     in_grok("grok", "SessionEnd", "grok-1");
     assert_eq!(
         in_grok("grok", "PreToolUse", "grok-1"),
         "",
         "the session is over"
     );
-    assert_eq!(
-        fs::read_dir(&kept)
-            .expect("start context directory")
-            .count(),
-        0
-    );
+    let left: Vec<_> = fs::read_dir(&kept)
+        .expect("start context directory")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert_eq!(left, [".lock"]);
 }
 #[allow(clippy::too_many_arguments)]
 fn packet11_project_fact(

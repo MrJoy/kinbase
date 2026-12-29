@@ -812,7 +812,18 @@ fn dispatch_event(
     let mut canonical_facts = Vec::new();
     let mut unknowns = Vec::new();
     let mut start = StartState::default();
-    if matches!(event_type.as_str(), "SessionStart" | "session-start") {
+    // Grok Build drops what a start says: its session gets it with the first
+    // tool call instead, worked out then.
+    let grok_session = (host == "grok")
+        .then(|| map.get("session_id").and_then(Value::as_str))
+        .flatten()
+        .filter(|session| !session.is_empty());
+    let owed = event_type == "PreToolUse"
+        && grok_session.is_some_and(|session| start_context_owed(session, &cwd));
+    if let Some(session) = grok_session {
+        note_start_context(&event_type, session, &cwd)?;
+    }
+    if owed || matches!(event_type.as_str(), "SessionStart" | "session-start") {
         start = session_start(&cwd, &mut canonical_facts, &mut unknowns);
         // A freshly certified repository has no fact events yet, but SessionStart
         // still needs a deterministic, host-independent canonical payload. The
@@ -1012,12 +1023,18 @@ fn dispatch_event(
         return Ok(());
     }
     if host == "grok" {
-        let session = map.get("session_id").and_then(Value::as_str).unwrap_or_default();
-        if let Some(output) = grok_context(&event_type, session, &cwd, &bounded)? {
+        if owed {
+            let output = host_context_output("PreToolUse", &bounded).unwrap_or_default();
             std::io::stdout()
-                .write_all(&output)
+                .write_all(output.as_bytes())
                 .and_then(|_| std::io::stdout().flush())
                 .map_err(io_error)?;
+        } else if event_type == "SessionStart"
+            && host_context_output("PreToolUse", &bounded).is_none()
+            && let Some(session) = grok_session
+        {
+            // Nothing to give, so no tool call has to look.
+            let _ = std::fs::remove_file(start_context_note(session, &cwd));
         }
         return admission_failure.map_or(Ok(()), Err);
     }
@@ -1062,66 +1079,78 @@ fn run_by_grok(map: &Map<String, Value>) -> bool {
             })
 }
 
-/// What a hook tells Grok Build. It drops the output of a SessionStart hook and
-/// passes on that of a PreToolUse hook, so what the start found is kept and
-/// given once, with the session's first tool call. Kept under the Personal
+/// Where a Grok Build session is noted as still owed its start context. Grok
+/// Build drops the output of a SessionStart hook and passes on that of a
+/// PreToolUse hook, so the context is given once, with the session's first tool
+/// call. The note is empty: the facts are read again when they are given, for
+/// the repository and the authority of that moment. It is under the Personal
 /// root, named by a digest: a session id is the host's text, not a path.
-fn grok_context(
-    event_type: &str,
-    session: &str,
-    cwd: &Path,
-    evidence: &BoundedEvidence,
-) -> Result<Option<Vec<u8>>, ContractError> {
-    if session.is_empty() {
-        return Ok(None);
-    }
-    let directory = crate::store::store_root(crate::StoreKind::Personal, cwd).join("start-context");
-    let kept = directory.join(format!("{}.json", crate::hash::sha256_text(session)));
-    match event_type {
-        "SessionStart" => {
-            // What a session that ended without a SessionEnd left behind.
-            for entry in std::fs::read_dir(&directory).into_iter().flatten().flatten() {
-                let old = entry
-                    .metadata()
-                    .and_then(|metadata| metadata.modified())
-                    .is_ok_and(|at| {
-                        at.elapsed().is_ok_and(|age| age.as_secs() > START_CONTEXT_SECONDS)
-                    });
-                if old {
-                    let _ = std::fs::remove_file(entry.path());
-                }
-            }
-            match host_context_output("PreToolUse", evidence) {
-                Some(output) => {
-                    crate::paths::ensure_private_dir(&directory, "start context")?;
-                    crate::paths::write_atomic(&kept, output.as_bytes(), 0o600, false)?;
-                }
-                None => {
-                    let _ = std::fs::remove_file(&kept);
-                }
-            }
-            Ok(None)
-        }
-        "PreToolUse" => {
-            // Tool calls run side by side, and so can a copy of this hook in
-            // Claude Code's settings: whoever renames the file gives it.
-            let taken = directory.join(format!("{}.taken", crate::crypto::random_token()));
-            if std::fs::rename(&kept, &taken).is_err() {
-                return Ok(None);
-            }
-            let output = std::fs::read(&taken).map_err(io_error);
-            let _ = std::fs::remove_file(&taken);
-            output.map(Some)
-        }
-        "SessionEnd" => {
-            let _ = std::fs::remove_file(&kept);
-            Ok(None)
-        }
-        _ => Ok(None),
-    }
+fn start_context_note(session: &str, cwd: &Path) -> PathBuf {
+    crate::store::store_root(crate::StoreKind::Personal, cwd)
+        .join("start-context")
+        .join(crate::hash::sha256_text(session))
 }
 
-/// How long the start context of a session that calls no tool is kept.
+/// The note of a session whose context has been given.
+fn given_note(note: &Path) -> PathBuf {
+    note.with_extension("given")
+}
+
+/// Held while a note is written or taken. Grok Build runs this hook twice for
+/// each event when Claude Code's settings have it too.
+fn lock_start_context(note: &Path) -> Result<std::fs::File, ContractError> {
+    crate::paths::lock_file(&note.with_file_name(".lock"), "start context lock")
+}
+
+/// Whether this call is the one that gives the context: whoever takes the note.
+fn start_context_owed(session: &str, cwd: &Path) -> bool {
+    let note = start_context_note(session, cwd);
+    if !note.exists() {
+        return false;
+    }
+    let _lock = lock_start_context(&note);
+    std::fs::rename(&note, given_note(&note)).is_ok()
+}
+
+/// Note at a session's start that it is owed its context, before that is worked
+/// out: Grok Build does not wait for the hook. Forget the session at its end.
+fn note_start_context(event_type: &str, session: &str, cwd: &Path) -> Result<(), ContractError> {
+    let note = start_context_note(session, cwd);
+    let directory = note.parent().unwrap_or(cwd);
+    if event_type == "SessionEnd" {
+        let _ = std::fs::remove_file(&note);
+        let _ = std::fs::remove_file(given_note(&note));
+    }
+    if event_type != "SessionStart" {
+        return Ok(());
+    }
+    crate::paths::ensure_private_dir(directory, "start context")?;
+    let _lock = lock_start_context(&note)?;
+    // What a session that ended without a SessionEnd left behind.
+    for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+        if entry.file_name() != ".lock"
+            && changed_within(&entry.path(), START_CONTEXT_SECONDS) == Some(false)
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    // The hook's second copy can start after the first tool call: what that call
+    // was given was for this start.
+    if changed_within(&given_note(&note), GROK_HOOK_TIMEOUT_SECONDS) != Some(true) {
+        crate::paths::write_atomic(&note, b"", 0o600, false)?;
+    }
+    Ok(())
+}
+
+/// Whether a file was written or renamed in the last so many seconds; None
+/// when it is not there.
+fn changed_within(path: &Path, seconds: u64) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let changed = std::fs::symlink_metadata(path).ok()?.ctime();
+    Some(chrono::Utc::now().timestamp() - changed <= seconds as i64)
+}
+
+/// How long a session that calls no tool stays noted.
 const START_CONTEXT_SECONDS: u64 = 24 * 3600;
 
 /// The evidence one host call may carry, within the projection ceiling

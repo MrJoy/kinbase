@@ -42,10 +42,12 @@ prints. The change is additive. The ratified files are unchanged.
    > and is not recorded.
    >
    > Grok Build passes on what a PreToolUse hook prints and drops what a
-   > SessionStart hook prints. The start context is therefore kept as a private file
-   > under the Personal root, named by a digest of the session id, and given once,
-   > with the session's first tool call, in the same bounds and with the same label.
-   > It is removed when it is given, at SessionEnd, or by a later start after 24
+   > SessionStart hook prints. The start context is therefore given once, with the
+   > session's first tool call, in the same bounds and with the same label. No fact is
+   > kept for it: the start leaves an empty note under the Personal root, named by a
+   > digest of the session id, and the facts are read again at the tool call, for the
+   > repository, certificate and cache freshness of that moment. The note is renamed
+   > when the context is given, and removed at SessionEnd or by a later start after 24
    > hours. A session that calls no tool never sees it.
 
 3. Ingest of Grok Build's own transcripts is not part of this amendment:

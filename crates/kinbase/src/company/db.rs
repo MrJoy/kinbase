@@ -7,7 +7,7 @@
 use crate::error::ContractError;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub const COMPANY_SCHEMA_VERSION: i64 = 2;
@@ -389,40 +389,35 @@ impl CompanyDb {
         Ok(output)
     }
 
-    pub fn events_of_message_type(
-        &self,
-        message_type: &str,
-    ) -> Result<Vec<(i64, Value, String)>, ContractError> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT cursor, payload, verification FROM events WHERE message_type=?1 ORDER BY cursor")
-            .map_err(sqlite_error("prepare"))?;
-        let rows = statement
-            .query_map(params![message_type], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(sqlite_error("query"))?;
-        let mut output = Vec::new();
-        for row in rows {
-            let (cursor, payload, verification) = row.map_err(sqlite_error("row"))?;
-            let value: Value = serde_json::from_str(&payload)
-                .map_err(|error| ContractError::internal(error.to_string()))?;
-            output.push((cursor, value, verification));
-        }
-        Ok(output)
+    pub fn all_events(&self, since: i64, limit: i64) -> Result<Vec<Value>, ContractError> {
+        self.events_for(since, limit, None)
     }
 
-    pub fn all_events(&self, since: i64, limit: i64) -> Result<Vec<Value>, ContractError> {
+    /// The first `limit` events after `since` that belong to one of `scopes` or
+    /// to none; every event when `scopes` is `None`. A residual names no scope
+    /// but counts records in all of them, so it is not one that belongs to none.
+    pub fn events_for(
+        &self,
+        since: i64,
+        limit: i64,
+        scopes: Option<&BTreeSet<String>>,
+    ) -> Result<Vec<Value>, ContractError> {
         let mut statement = self
             .connection
-            .prepare("SELECT cursor, event_id, message_type, kind, payload, verification, recorded_at FROM events WHERE cursor > ?1 ORDER BY cursor LIMIT ?2")
+            .prepare(
+                "SELECT cursor, event_id, message_type, kind, payload, verification, recorded_at
+                   FROM events
+                  WHERE cursor > ?1
+                    AND (?3 IS NULL
+                         OR (kind <> 'unreachable_clone_residual'
+                             AND COALESCE(json_extract(payload, '$.authority_scope'), '') IN
+                                 (SELECT '' UNION ALL SELECT value FROM json_each(?3))))
+                  ORDER BY cursor LIMIT ?2",
+            )
             .map_err(sqlite_error("prepare"))?;
+        let scopes = scopes.map(|scopes| json!(scopes).to_string());
         let rows = statement
-            .query_map(params![since, limit], |row| {
+            .query_map(params![since, limit, scopes], |row| {
                 Ok(json!({
                     "cursor": row.get::<_, i64>(0)?.to_string(),
                     "event_id": row.get::<_, String>(1)?,
@@ -811,10 +806,11 @@ impl CompanyDb {
         Ok(inserted == 1)
     }
 
-    pub fn question(&self, question_id: &str) -> Result<Option<Value>, ContractError> {
+    /// A question and the client key that asked it.
+    pub fn question(&self, question_id: &str) -> Result<Option<(Value, String)>, ContractError> {
         self.connection
             .query_row(
-                "SELECT document, status, delivery FROM questions WHERE question_id=?1",
+                "SELECT document, status, delivery, asked_by FROM questions WHERE question_id=?1",
                 params![question_id],
                 |row| {
                     let mut document: Value =
@@ -822,17 +818,43 @@ impl CompanyDb {
                     document["status"] = Value::String(row.get::<_, String>(1)?);
                     document["delivery"] =
                         serde_json::from_str(&row.get::<_, String>(2)?).unwrap_or(Value::Null);
-                    Ok(document)
+                    Ok((document, row.get::<_, String>(3)?))
                 },
             )
             .optional()
             .map_err(sqlite_error("question"))
     }
 
-    pub fn questions(&self, authority_id: Option<&str>) -> Result<Vec<Value>, ContractError> {
+    /// The questions clients asked under the id `asked_as`, each with the id it
+    /// is stored under.
+    pub fn questions_asked_as(
+        &self,
+        asked_as: &str,
+    ) -> Result<Vec<(String, Value)>, ContractError> {
         let mut statement = self
             .connection
-            .prepare("SELECT document, status, delivery FROM questions WHERE (?1 IS NULL OR authority_id=?1) ORDER BY created_at, question_id")
+            .prepare("SELECT question_id, document FROM questions WHERE json_extract(document, '$.asked_as')=?1 ORDER BY created_at, question_id")
+            .map_err(sqlite_error("prepare"))?;
+        let rows = statement
+            .query_map(params![asked_as], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    serde_json::from_str(&row.get::<_, String>(1)?).unwrap_or(Value::Null),
+                ))
+            })
+            .map_err(sqlite_error("query"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(sqlite_error("rows"))
+    }
+
+    /// Every question with the client key that asked it, oldest first.
+    pub fn questions(
+        &self,
+        authority_id: Option<&str>,
+    ) -> Result<Vec<(Value, String)>, ContractError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT document, status, delivery, asked_by FROM questions WHERE (?1 IS NULL OR authority_id=?1) ORDER BY created_at, question_id")
             .map_err(sqlite_error("prepare"))?;
         let rows = statement
             .query_map(params![authority_id], |row| {
@@ -841,7 +863,7 @@ impl CompanyDb {
                 document["status"] = Value::String(row.get::<_, String>(1)?);
                 document["delivery"] =
                     serde_json::from_str(&row.get::<_, String>(2)?).unwrap_or(Value::Null);
-                Ok(document)
+                Ok((document, row.get::<_, String>(3)?))
             })
             .map_err(sqlite_error("query"))?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -862,8 +884,11 @@ impl CompanyDb {
             .map_err(sqlite_error("question status"))
     }
 
+    /// Keep an answer under the id its question is stored under, which the signed
+    /// answer may name another way.
     pub fn insert_answer(
         &self,
+        question_id: &str,
         document: &Value,
         cursor: i64,
         supersedes: Option<&str>,
@@ -875,7 +900,7 @@ impl CompanyDb {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     crate::json::get_str(document, "answer_id").unwrap_or_default(),
-                    crate::json::get_str(document, "question_id").unwrap_or_default(),
+                    question_id,
                     crate::json::get_str(document, "authority_id").unwrap_or_default(),
                     crate::json::get_str(document, "authority_scope").unwrap_or_default(),
                     crate::json::record_text(document)?,
@@ -909,7 +934,43 @@ impl CompanyDb {
             .map_err(sqlite_error("rows"))
     }
 
+    /// The key of the row that holds the Unknown `unknown_id` of `scope`, if one
+    /// does. An id is derived from words, so two scopes can hold one each; the
+    /// first keeps the plain id and any other is kept beside it.
+    fn unknown_row(&self, unknown_id: &str, scope: &str) -> Result<(String, bool), ContractError> {
+        let mut key = unknown_id.to_owned();
+        for _ in 0..2 {
+            let held: Option<String> = self
+                .connection
+                .query_row(
+                    "SELECT document FROM unknowns WHERE unknown_id=?1",
+                    params![key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sqlite_error("unknown"))?;
+            let Some(held) = held else {
+                return Ok((key, false));
+            };
+            let held: Value = serde_json::from_str(&held).unwrap_or(Value::Null);
+            if unknown_scope(&held) == scope {
+                return Ok((key, true));
+            }
+            key = format!("{unknown_id}\0{scope}");
+        }
+        Ok((key, false))
+    }
+
+    /// Whether `scope` already has the Unknown `unknown_id`.
+    pub fn holds_unknown(&self, unknown_id: &str, scope: &str) -> Result<bool, ContractError> {
+        Ok(self.unknown_row(unknown_id, scope)?.1)
+    }
+
     pub fn upsert_unknown(&self, document: &Value, kind: &str) -> Result<(), ContractError> {
+        let unknown_id = crate::json::get_str(document, "fact_id")
+            .or(crate::json::get_str(document, "unknown_id"))
+            .unwrap_or_default();
+        let (key, _) = self.unknown_row(unknown_id, unknown_scope(document))?;
         self.connection
             .execute(
                 "INSERT INTO unknowns(unknown_id, document, status, owner_identity, scope, response_due_at, updated_at, kind)
@@ -917,7 +978,7 @@ impl CompanyDb {
                  ON CONFLICT(unknown_id) DO UPDATE SET document=excluded.document, status=excluded.status,
                     owner_identity=excluded.owner_identity, response_due_at=excluded.response_due_at, updated_at=excluded.updated_at",
                 params![
-                    crate::json::get_str(document, "fact_id").or(crate::json::get_str(document, "unknown_id")).unwrap_or_default(),
+                    key,
                     crate::json::record_text(document)?,
                     crate::json::get_str(document, "status").unwrap_or("open"),
                     crate::json::get_str(document, "owner_identity").unwrap_or_default(),
@@ -949,11 +1010,43 @@ impl CompanyDb {
             .map_err(sqlite_error("rows"))
     }
 
-    pub fn unknown(&self, unknown_id: &str) -> Result<Option<Value>, ContractError> {
+    /// The Unknowns one client raised, as it posted them. A later post of the
+    /// same Unknown in the same scope replaces the earlier one.
+    pub fn unknowns_raised_by(&self, client_key: &str) -> Result<Vec<Value>, ContractError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT payload FROM events WHERE message_type='unknown-event' AND source_identity=?1 ORDER BY cursor")
+            .map_err(sqlite_error("prepare"))?;
+        let rows = statement
+            .query_map(params![client_key], |row| row.get::<_, String>(0))
+            .map_err(sqlite_error("query"))?;
+        let mut raised: BTreeMap<(String, String), Value> = BTreeMap::new();
+        for row in rows {
+            let text = row.map_err(sqlite_error("rows"))?;
+            let mut document: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            let Some(id) = crate::json::get_str(&document, "fact_id").map(str::to_owned) else {
+                continue;
+            };
+            document["unknown_id"] = Value::String(id.clone());
+            if document.get("status").is_none() {
+                document["status"] = Value::String("open".to_owned());
+            }
+            if document.get("kind").is_none() {
+                document["kind"] = Value::String("client".to_owned());
+            }
+            raised.insert((id, unknown_scope(&document).to_owned()), document);
+        }
+        Ok(raised.into_values().collect())
+    }
+
+    /// The Unknown `unknown_id` that a question about `scope` refers to: that
+    /// scope's own, else the one first recorded under the id.
+    pub fn unknown(&self, unknown_id: &str, scope: &str) -> Result<Option<Value>, ContractError> {
+        let (key, held) = self.unknown_row(unknown_id, scope)?;
         self.connection
             .query_row(
                 "SELECT document, status FROM unknowns WHERE unknown_id=?1",
-                params![unknown_id],
+                params![if held { key.as_str() } else { unknown_id }],
                 |row| {
                     let mut document: Value =
                         serde_json::from_str(&row.get::<_, String>(0)?).unwrap_or(Value::Null);
@@ -1231,24 +1324,52 @@ impl CompanyDb {
             .map_err(sqlite_error("audit mark"))
     }
 
-    pub fn fact_versions(&self, fact_id: &str) -> Result<Vec<Value>, ContractError> {
+    /// The recorded versions of a fact whose events a reader of `readable` may
+    /// read, numbered from 1 among themselves. An id whose every version is
+    /// unreadable has none, like an id that was never recorded; and a gap in the
+    /// numbers would say that a version was left out.
+    pub fn fact_versions(
+        &self,
+        fact_id: &str,
+        readable: &BTreeSet<String>,
+    ) -> Result<Vec<Value>, ContractError> {
         let mut statement = self
             .connection
-            .prepare("SELECT version, semantic_digest, digest_alg_version, event_id, cursor, retained FROM fact_versions WHERE fact_id=?1 ORDER BY version")
+            .prepare(
+                "SELECT semantic_digest, digest_alg_version, event_id, cursor, retained,
+                        (SELECT payload FROM events WHERE events.event_id=fact_versions.event_id)
+                      FROM fact_versions WHERE fact_id=?1 ORDER BY version",
+            )
             .map_err(sqlite_error("prepare"))?;
         let rows = statement
             .query_map(params![fact_id], |row| {
-                Ok(json!({
-                    "version": row.get::<_, i64>(0)?.to_string(),
-                    "semantic_content_digest": row.get::<_, String>(1)?,
-                    "digest_alg_version": row.get::<_, String>(2)?,
-                    "event_id": row.get::<_, String>(3)?,
-                    "cursor": row.get::<_, i64>(4)?.to_string(),
-                    "retained": row.get::<_, i64>(5)? == 1
-                }))
+                let scope = row
+                    .get::<_, Option<String>>(5)?
+                    .and_then(|payload| serde_json::from_str::<Value>(&payload).ok())
+                    .and_then(|payload| {
+                        crate::json::get_str(&payload, "authority_scope").map(str::to_owned)
+                    });
+                if !scope.is_some_and(|scope| readable.contains(&scope)) {
+                    return Ok(None);
+                }
+                Ok(Some(json!({
+                    "semantic_content_digest": row.get::<_, String>(0)?,
+                    "digest_alg_version": row.get::<_, String>(1)?,
+                    "event_id": row.get::<_, String>(2)?,
+                    "cursor": row.get::<_, i64>(3)?.to_string(),
+                    "retained": row.get::<_, i64>(4)? == 1
+                })))
             })
             .map_err(sqlite_error("query"))?;
-        rows.collect::<Result<Vec<_>, _>>()
+        rows.filter_map(Result::transpose)
+            .enumerate()
+            .map(|(index, version)| {
+                version.map(|mut version| {
+                    version["version"] = Value::String((index + 1).to_string());
+                    version
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()
             .map_err(sqlite_error("rows"))
     }
 
@@ -1293,6 +1414,80 @@ impl CompanyDb {
             .map_err(sqlite_error("query"))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(sqlite_error("rows"))
+    }
+
+    /// The newest `limit` contributions queued before position `before` that
+    /// still wait for a steward and that `audience` may see, with how many older
+    /// ones there are.
+    pub fn pending_contributions(
+        &self,
+        audience: &ContributionAudience<'_>,
+        before: i64,
+        limit: usize,
+    ) -> Result<(Vec<PendingContribution>, usize), ContractError> {
+        let readable = json!(audience.readable).to_string();
+        let settled = json!(audience.settled).to_string();
+        let mut statement = self
+            .connection
+            .prepare(&format!(
+                "SELECT document, queued_at, submitted_by, COUNT(*) OVER ()
+                   FROM steward_queue
+                  WHERE status='pending-steward-review' AND rowid < ?4 AND {CONTRIBUTION_SEEN}
+                    AND json_extract(document, '$.fact_id') NOT IN (SELECT value FROM json_each(?5))
+                  ORDER BY rowid DESC LIMIT ?6"
+            ))
+            .map_err(sqlite_error("prepare"))?;
+        let mut total = 0;
+        let rows = statement
+            .query_map(
+                params![
+                    audience.client_key,
+                    readable,
+                    audience.only,
+                    before,
+                    settled,
+                    limit as i64
+                ],
+                |row| {
+                    total = row.get::<_, i64>(3)? as usize;
+                    Ok(PendingContribution {
+                        document: serde_json::from_str(&row.get::<_, String>(0)?)
+                            .unwrap_or(Value::Null),
+                        queued_at: row.get(1)?,
+                        submitted_by: row.get(2)?,
+                    })
+                },
+            )
+            .map_err(sqlite_error("query"))?;
+        let page = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sqlite_error("rows"))?;
+        let older = total - page.len();
+        Ok((page, older))
+    }
+
+    /// Where `event_id` stands in the queue, whatever became of it since, if
+    /// `audience` may see it.
+    pub fn contribution_position(
+        &self,
+        audience: &ContributionAudience<'_>,
+        event_id: &str,
+    ) -> Result<Option<i64>, ContractError> {
+        self.connection
+            .query_row(
+                &format!(
+                    "SELECT rowid FROM steward_queue WHERE event_id=?4 AND {CONTRIBUTION_SEEN}"
+                ),
+                params![
+                    audience.client_key,
+                    json!(audience.readable).to_string(),
+                    audience.only,
+                    event_id
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sqlite_error("contribution"))
     }
 
     pub fn insert_relaxation(&self, document: &Value, cursor: i64) -> Result<(), ContractError> {
@@ -1734,6 +1929,29 @@ impl CompanyDb {
     }
 }
 
+/// Who contributions are read for: `?1` said one itself or `?2` lists the scope
+/// it was said under, and `?3` is that scope or empty.
+const CONTRIBUTION_SEEN: &str = "(submitted_by=?1
+        OR json_extract(document, '$.authority_scope') IN (SELECT value FROM json_each(?2)))
+    AND (?3='' OR json_extract(document, '$.authority_scope')=?3)";
+
+/// The reader a page of contributions is for, and what it already has settled.
+pub struct ContributionAudience<'a> {
+    pub client_key: &'a str,
+    pub readable: &'a BTreeSet<String>,
+    /// One scope to narrow to; empty means every scope.
+    pub only: &'a str,
+    /// Fact ids in the reader's current view, which need no authority any more.
+    pub settled: BTreeSet<&'a str>,
+}
+
+/// A contribution waiting for a steward, and the client key that sent it.
+pub struct PendingContribution {
+    pub document: Value,
+    pub queued_at: String,
+    pub submitted_by: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct TokenRow {
     pub digest: String,
@@ -1752,6 +1970,13 @@ impl TokenRow {
     pub fn authority_scope_allows(&self, scope: &str) -> bool {
         self.authority_scopes.iter().any(|granted| granted == scope)
     }
+}
+
+/// The scope an Unknown belongs to.
+pub fn unknown_scope(document: &Value) -> &str {
+    crate::json::get_str(document, "authority_scope")
+        .or(crate::json::get_str(document, "scope"))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

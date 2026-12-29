@@ -3358,7 +3358,11 @@ pub fn status(
         }
         let verified = PublicKey::verify_document("fact-event", &document)
             .is_some_and(|key| steward_keys.contains(&key.to_hex()));
-        let steward = steward_keys.contains(signer) && verified;
+        // One shown without its text cannot be verified here. The snapshot that
+        // carries it is signed by the company root, which admits a relaxation
+        // only from a steward.
+        let withheld = relaxation.get("withheld") == Some(&Value::Bool(true));
+        let steward = withheld || (steward_keys.contains(signer) && verified);
         exceptions.push(json!({
             "signed_by": crate::json::get_str(relaxation, "authority_id").unwrap_or("company-steward"),
             "kind": "relaxation",

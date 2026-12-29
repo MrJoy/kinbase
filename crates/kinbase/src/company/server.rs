@@ -651,11 +651,18 @@ fn handle_authenticated(
                     })
                 })
                 .collect();
+            let residuals: Vec<Value> = db
+                .events_of_kind("unreachable_clone_residual")
+                .map_err(|error| refuse(500, error))?
+                .into_iter()
+                .map(|(_, residual, _)| residual)
+                .collect();
             Ok((
                 200,
                 json!({
                     "queue": db.steward_queue().map_err(|error| refuse(500, error))?,
                     "unregistered": unregistered,
+                    "residuals": residuals,
                     // Service-wide counters move with every scope's activity,
                     // so no reader is given them.
                     "metrics": db.metrics().map_err(|error| refuse(500, error))?
@@ -2526,8 +2533,10 @@ fn authority_registry(db: &CompanyDb, auth: &AuthContext) -> Handled {
 
 fn revocations(db: &CompanyDb, auth: &AuthContext) -> Handled {
     require_scope(auth, "facts:read")?;
+    // The revocations alone. The residual recorded beside each one counts what
+    // the key had signed in every scope, and is the steward's.
     let documents = db
-        .events_of_message_type("revocation")
+        .events_of_kind("revocation")
         .map_err(|error| refuse(500, error))?
         .into_iter()
         .filter(|(_, document, verification)| {

@@ -69,7 +69,9 @@ person who can settle it. Telling them more would tell them the ruling exists.
    > the statement it acts on, whatever scope it was issued under, carrying who
    > issued it, what it does to that statement and until when, and never its text,
    > scope or reason. An event that belongs to no scope, such as a registry change,
-   > is metadata for every facts reader.
+   > is metadata for every facts reader. The `unreachable_clone_residual` of a
+   > revocation is not one: it counts what the revoked key signed in every scope, so
+   > it is told to a steward's token, in the steward queue, and to no facts reader.
    >
    > An event that acts on several statements is judged for each one by the
    > authority over that statement's own scope, and each reader is told only of the

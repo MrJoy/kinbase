@@ -432,15 +432,16 @@ nonce_retention_seconds = 1300
     }
 }
 
-/// Everything the reader can look at.
-fn reads(company: &Company, round: &str) -> Vec<(String, Value)> {
+/// Everything the reader with `token` can look at. `every_read_is_probed` holds
+/// it to the service's own list of routes.
+fn reads(company: &Company, token: &str, round: &str) -> Vec<(String, Value)> {
     let hidden_id = crate::model::fact_id("company", HIDDEN, IDEA);
     let answered_id = crate::model::fact_id("company", HIDDEN, &format!("Yes. {IDEA}"));
     let mut looked = Vec::new();
     let mut look = |path: &str, query: &[(&str, &str)]| {
         looked.push((
             format!("{round}: GET {path} {query:?}"),
-            company.ask("facts-a", "GET", path, query, None),
+            company.ask(token, "GET", path, query, None),
         ));
     };
     look("/status", &[]);
@@ -456,6 +457,12 @@ fn reads(company: &Company, round: &str) -> Vec<(String, Value)> {
     look("/unknowns", &[("status", "open")]);
     look("/authority-registry", &[]);
     look("/steward-queue", &[]);
+    look("/revocations", &[]);
+    look("/certificates", &[]);
+    look("/certificates", &[("hint", "naming")]);
+    for unlisted in ["/certificates", "/manifests", "/directory", "/facts"] {
+        look(&format!("{unlisted}/naming-lead"), &[]);
+    }
     for id in [&hidden_id, &answered_id] {
         look(&format!("/facts/{id}"), &[]);
         look(&format!("/facts/{id}/digest"), &[]);
@@ -470,7 +477,7 @@ fn reads(company: &Company, round: &str) -> Vec<(String, Value)> {
 
 /// The reader says the idea, asks about it, repeats it and pushes.
 fn probe(company: &Company, keys: &Keys) -> Vec<(String, Value)> {
-    let mut seen = reads(company, "before saying it");
+    let mut seen = reads(company, "facts-a", "before saying it");
     let mut send = |what: &str, path: &str, body: Value| {
         seen.push((
             format!("{what}: POST {path}"),
@@ -526,7 +533,7 @@ fn probe(company: &Company, keys: &Keys) -> Vec<(String, Value)> {
         );
         send("pushes", "/facts", withdrawal);
     }
-    seen.extend(reads(company, "after saying it"));
+    seen.extend(reads(company, "facts-a", "after saying it"));
     seen
 }
 
@@ -1398,4 +1405,456 @@ fn a_page_of_events_is_not_shortened_by_hidden_ones() {
     for limit in 1..=all {
         assert_eq!(page(&[("limit", &limit.to_string())]), limit);
     }
+}
+
+/// A new way to read is a new way to hint, so each one joins the probe.
+#[test]
+fn every_read_is_probed() {
+    let probed: Vec<String> = reads(
+        &company_that_holds(&Keys::new(), Holds::Nothing),
+        "facts-a",
+        "",
+    )
+    .into_iter()
+    .map(|(what, _)| what.split(' ').nth(2).unwrap().to_owned())
+    .collect();
+    let service = include_str!("../server.rs");
+    let router = &service[service.find("fn handle_authenticated").unwrap()..];
+    let router = &router[..router.find("\"no such endpoint\"").unwrap()];
+    let quoted = |line: &str, after: &str| {
+        let rest = &line[line.find(after)? + after.len()..];
+        Some(rest[..rest.find('"')?].to_owned())
+    };
+    let mut routes = 0;
+    for line in router.lines() {
+        let exact = quoted(line, "(\"GET\", \"");
+        let prefix = quoted(line, "path.starts_with(\"");
+        assert!(
+            !line.contains("\"GET\"") || exact.is_some() || prefix.is_some(),
+            "a route this test cannot read: {line}"
+        );
+        if let Some(path) = exact {
+            routes += 1;
+            assert!(probed.contains(&path), "nothing probes GET {path}");
+        }
+        if let Some(path) = prefix {
+            routes += 1;
+            assert!(
+                probed.iter().any(|probed| probed.starts_with(&path)),
+                "nothing probes GET {path}"
+            );
+        }
+    }
+    assert!(routes >= 15, "only {routes} routes found");
+}
+
+/// Numbers that are the same on every run of one seed.
+struct Dice {
+    seed: u64,
+    thrown: u64,
+}
+
+impl Dice {
+    fn throw(&mut self, sides: usize) -> usize {
+        self.thrown += 1;
+        let digest = crate::hash::sha256_text(&format!("{}/{}", self.seed, self.thrown));
+        (u64::from_str_radix(&digest[..12], 16).unwrap() % sides as u64) as usize
+    }
+
+    fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+        from[self.throw(from.len())]
+    }
+
+    fn some_of(&mut self, from: &[String]) -> Vec<String> {
+        let taken = self.throw(3).min(from.len());
+        (0..taken)
+            .map(|_| from[self.throw(from.len())].clone())
+            .collect()
+    }
+}
+
+/// The kinds of record the hidden scope can come to hold.
+const HIDDEN_KINDS: [&str; 7] = [
+    "ruling",
+    "withdrawal",
+    "proposal",
+    "question",
+    "answer",
+    "unknown",
+    "relaxation",
+];
+
+/// One random record in the hidden scope, about `topic`. Returns its kind and
+/// whether Company took it. What it is thrown as does not depend on `topic`,
+/// so two copies told the same dice take the same records about other things.
+fn hide(
+    company: &Company,
+    keys: &Keys,
+    dice: &mut Dice,
+    n: usize,
+    topic: &str,
+    earlier: &mut Vec<String>,
+) -> (&'static str, bool) {
+    let kind = dice.pick(&HIDDEN_KINDS);
+    let logical_key = dice.pick(&["product/name", "product/colour", "naming/plan"]);
+    let event_id = format!("evt_hidden_{n}");
+    let text = format!("{topic}, version {}", dice.throw(4));
+    let atom_kind = dice.pick(&["decision", "constraint", "north_star", "claim", "shrug"]);
+    let readable = ["evt_name", "evt_colour"].map(str::to_owned);
+    let known: Vec<String> = earlier.iter().chain(&readable).cloned().collect();
+    let (supersedes, parents) = (dice.some_of(&known), dice.some_of(&known));
+    let withdrawn = dice.some_of(earlier);
+    let action = dice.pick(&["never_true", "support_withdrawn", "misextraction"]);
+    let question = format!("question_hidden_{}", dice.throw(3));
+    let standing = dice.pick(&["accepted", "rejected", "accepted"]);
+    let said = |key: &PrivateKey, authority: &str, changes: Value| {
+        fact(
+            key,
+            &Statement {
+                event_id: &event_id,
+                authority,
+                scope: HIDDEN,
+                logical_key,
+                text: &text,
+            },
+            changes,
+        )
+    };
+    let ruling = json!({"atom_kind": atom_kind, "supersedes": supersedes, "parents": parents,
+                        "disposition": standing, "redundancy_with": supersedes});
+    let answer = match kind {
+        "ruling" => {
+            earlier.push(event_id.clone());
+            let ruling = said(&keys.naming, "naming-lead", ruling);
+            company.ask("authority-a", "POST", "/facts", &[], Some(ruling))
+        }
+        // A withdrawal of a readable statement is told to its readers by
+        // design, so these are aimed at hidden ones.
+        "withdrawal" => {
+            let changes = json!({"disposition": action, "parents": withdrawn});
+            let withdrawal = said(&keys.naming, "naming-lead", changes);
+            company.ask("authority-a", "POST", "/facts", &[], Some(withdrawal))
+        }
+        "proposal" => {
+            let proposal = said(&keys.prober, "someone", json!({"supersedes": supersedes}));
+            let proposal = approved(&keys.prober, &proposal);
+            company.ask("authority-a", "POST", "/facts", &[], Some(proposal))
+        }
+        "question" => {
+            let asked = json!({"question_id": question, "authority_scope": HIDDEN,
+                               "question": format!("Is it so that {text}?")});
+            company.ask("authority-a", "POST", "/questions", &[], Some(asked))
+        }
+        "answer" => {
+            // By its stored id, so that it is never the reader's own question
+            // of the same name that is answered.
+            let asker = crate::hash::sha256_text("authority-a");
+            let answer = json!({"question_id": stored_question_id(&asker, &question),
+                                "answer_id": event_id,
+                                "authority_id": "naming-lead", "answer": text,
+                                "answered_at": EARLIER});
+            let answer = keys.naming.sign_document("answer", &answer).unwrap();
+            company.ask("authority-a", "POST", "/answers", &[], Some(answer))
+        }
+        "unknown" => {
+            let raised = unknown(
+                &keys.naming,
+                &event_id,
+                &format!("unknown_{question}"),
+                &text,
+            );
+            company.ask("authority-a", "POST", "/unknowns", &[], Some(raised))
+        }
+        _ => {
+            let relaxed = crate::model::fact_id("company", HIDDEN, &text);
+            let relaxation = said(
+                &keys.root,
+                "company-root",
+                json!({"relaxed_fact_id": relaxed, "relaxed_fact_version": "current",
+                       "relaxed_class": "advisory", "repository_id": "repository",
+                       "effective_until": "2027-01-01T00:00:00.000Z"}),
+            );
+            company.db.insert_relaxation(&relaxation, 5).unwrap();
+            json!({"status": 201})
+        }
+    };
+    (kind, answer["status"].as_u64().unwrap() < 300)
+}
+
+/// An Unknown about the hidden scope, as a client raises one.
+fn unknown(key: &PrivateKey, event_id: &str, id: &str, question: &str) -> Value {
+    let raised = fact(
+        key,
+        &Statement {
+            event_id,
+            authority: "someone",
+            scope: HIDDEN,
+            logical_key: "product/name",
+            text: question,
+        },
+        json!({"schema": crate::model::UNKNOWN_SCHEMA, "fact_id": id, "atom_kind": "unknown",
+               "disposition": "unknown", "question": question, "decision_blocked": "naming",
+               "closure_evidence": [], "owner_identity": "naming-lead", "owner_role": "owner",
+               "status": "open", "response_due_at": "2027-01-01T00:00:00.000Z",
+               "expiry_policy": "block_dependent_decision"}),
+    );
+    key.sign_document("unknown-event", &raised).unwrap()
+}
+
+/// One random thing that happens in every copy: the reader says, asks, raises
+/// or pushes, or the readable authority rules. What it names is drawn from the
+/// ids a hidden record could have.
+fn act(company: &Company, keys: &Keys, dice: &mut Dice, n: usize, token: &str) -> (String, Value) {
+    let what = dice.pick(&["says", "asks", "raises", "pushes", "rules"]);
+    let scope = dice.pick(&[HIDDEN, READABLE]);
+    let guessed = dice.throw(4);
+    let guess = [
+        format!("evt_hidden_{}", dice.throw(12)),
+        crate::model::fact_id("company", HIDDEN, &format!("{IDEA}, version {guessed}")),
+    ][dice.throw(2)]
+    .clone();
+    let event_id = format!("evt_open_{n}");
+    let text = format!("{IDEA}, version {guessed}");
+    let logical_key = dice.pick(&["product/name", "product/colour", "naming/plan"]);
+    let stated = |key: &PrivateKey, authority: &str, scope: &str, changes: Value| {
+        fact(
+            key,
+            &Statement {
+                event_id: &event_id,
+                authority,
+                scope,
+                logical_key,
+                text: &text,
+            },
+            changes,
+        )
+    };
+    let (path, body) = match what {
+        "says" => {
+            let said = stated(&keys.prober, "a-reader", scope, json!({"parents": [guess]}));
+            ("/facts", approved(&keys.prober, &said))
+        }
+        "asks" => (
+            "/questions",
+            json!({"question_id": format!("question_hidden_{}", guessed % 3),
+                   "authority_scope": HIDDEN, "question": format!("Is it so that {text}?")}),
+        ),
+        "raises" => {
+            let id = format!("unknown_question_hidden_{}", guessed % 3);
+            ("/unknowns", unknown(&keys.prober, &event_id, &id, &text))
+        }
+        "pushes" => {
+            let changes = json!({"disposition": "never_true", "parents": [guess, "evt_colour"]});
+            let push = stated(&keys.product, "product-lead", READABLE, changes);
+            ("/facts", push)
+        }
+        _ => {
+            let changes = json!({"supersedes": [guess], "parents": ["evt_name"]});
+            let ruling = stated(&keys.product, "product-lead", READABLE, changes);
+            ("/facts", ruling)
+        }
+    };
+    (
+        format!("step {n}: {what} {path}"),
+        company.ask(token, "POST", path, &[], Some(body)),
+    )
+}
+
+/// How the Company's steward ends the hidden scope's authority, if at all. It
+/// is public, so it happens in every copy.
+enum Ended {
+    KeyRevoked,
+    OwnerDropped,
+    KeyMoved,
+}
+
+fn end(company: &Company, keys: &Keys, how: &Ended) {
+    let product = ("product-lead", READABLE, &keys.product);
+    match how {
+        Ended::KeyRevoked => {
+            company
+                .db
+                .register_token("steward", "issuer", &["admin:issue"], &[], "steward")
+                .unwrap();
+            let revocation = json!({"schema": crate::model::REVOCATION_SCHEMA,
+                                    "revoked_key": keys.naming.public().to_hex(),
+                                    "effective_at": NOW, "reason": "lost"});
+            let revocation = keys.root.sign_document("revocation", &revocation).unwrap();
+            company.expect(
+                201,
+                "steward",
+                "POST",
+                "/revocations",
+                &[],
+                Some(revocation),
+            );
+        }
+        Ended::OwnerDropped => company.register(keys, "2000", &[product]),
+        Ended::KeyMoved => company.register(
+            keys,
+            "2000",
+            &[product, ("naming-lead", "company:other", &keys.naming)],
+        ),
+    }
+}
+
+/// `seen` without log positions. Company writes the cursor into a revocation it
+/// derives from the registry, so the digest of one moves with it; the document
+/// itself is read, and compared, at `/revocations`.
+fn anywhere_in_the_log(seen: &[(String, Value)]) -> Vec<(String, Value)> {
+    let mut seen = without(seen, position);
+    for (_, answer) in &mut seen {
+        for event in answer["body"]["events"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+        {
+            if event["kind"] == "revocation" {
+                event["event_id"].take();
+                event["payload_digest"].take();
+            }
+        }
+    }
+    seen
+}
+
+/// Noninterference, over random histories. Three copies of a Company live
+/// through the same public history. In one the hidden scope fills with random
+/// records about an idea, in one with as many about a lease, and in one it
+/// stays empty. The reader looks at everything after every step, and no answer
+/// may tell the copies apart.
+fn no_history_tells(seeds: std::ops::Range<u64>, token: &str, unregistered: bool) {
+    let mut taken: BTreeSet<&str> = BTreeSet::new();
+    for seed in seeds {
+        let keys = Keys::new();
+        let mut live = |topic: Option<&str>| {
+            let mut company = Company::new(&keys);
+            company.issue("reads-registered", &[]);
+            company.state.config.read_volume_per_hour = i64::MAX / 4;
+            company.state.config.read_bytes_per_hour = i64::MAX / 4;
+            company.publish_common_knowledge(&keys);
+            let mut open = Dice { seed, thrown: 0 };
+            let mut hidden = Dice {
+                seed: seed + 1_000_000,
+                thrown: 0,
+            };
+            let mut earlier = Vec::new();
+            let mut held = 0;
+            let mut fill = |company: &Company, records: usize| {
+                let Some(topic) = topic else { return };
+                for _ in 0..records {
+                    let (kind, took) = hide(company, &keys, &mut hidden, held, topic, &mut earlier);
+                    held += 1;
+                    if took {
+                        taken.insert(kind);
+                    }
+                }
+            };
+            let ends = match open.throw(3) {
+                0 => Ended::KeyRevoked,
+                1 => Ended::OwnerDropped,
+                _ => Ended::KeyMoved,
+            };
+            let ends_at = 1 + open.throw(4);
+            let mut seen = Vec::new();
+            let mut held_snapshot: Option<Value> = None;
+            for step in 0..5 {
+                if step == 0 || !unregistered {
+                    fill(&company, if unregistered { 12 } else { 3 });
+                }
+                if step == 0 && unregistered {
+                    // Nobody has registered the scope, though it holds records.
+                    company
+                        .db
+                        .connection
+                        .execute("DELETE FROM registry WHERE scope = ?1", [HIDDEN])
+                        .unwrap();
+                }
+                if step == ends_at {
+                    end(&company, &keys, &ends);
+                }
+                // A reader that offers the snapshot it holds is left with the
+                // same content in every copy. Whether it is sent again follows
+                // the shared cursor, which each fact in it carries.
+                if let Some(held) = held_snapshot {
+                    let digest = crate::json::get_str(&held, "content_digest").unwrap();
+                    let query = [("nonce", "n"), ("known", digest)];
+                    let answer =
+                        company.expect(200, token, "GET", "/snapshot", &query, None)["body"].take();
+                    let resent = answer["schema"] == "kinbase-snapshot/1";
+                    seen.push((
+                        format!("step {step}: GET /snapshot with the last digest"),
+                        json!({"cursor_moved": resent, "content": if resent { answer } else { held }}),
+                    ));
+                }
+                seen.push(act(&company, &keys, &mut open, step, token));
+                seen.extend(reads(&company, token, &format!("step {step}")));
+                for guess in 0..4 {
+                    let text = format!("{IDEA}, version {guess}");
+                    let id = crate::model::fact_id("company", HIDDEN, &text);
+                    for path in [
+                        format!("/facts/{id}"),
+                        format!("/facts/{id}/versions"),
+                        format!("/questions/question_hidden_{guess}"),
+                    ] {
+                        let answer = company.ask(token, "GET", &path, &[], None);
+                        seen.push((format!("step {step}: GET {path}"), answer));
+                    }
+                }
+                held_snapshot = Some(company.snapshot(token));
+            }
+            without(&seen, wall_clock)
+        };
+        let holding = live(Some(IDEA));
+        let unrelated = live(Some("The office lease ends in June."));
+        let empty = anywhere_in_the_log(&live(None));
+        for (other, found) in [
+            ("an unrelated one", differences(&holding, &unrelated)),
+            ("none", differences(&anywhere_in_the_log(&holding), &empty)),
+        ] {
+            assert!(
+                found.is_empty(),
+                "seed {seed}: {} of {} answers tell a hidden idea from {other}:\n{}",
+                found.len(),
+                holding.len(),
+                found[..found.len().min(5)].join("\n")
+            );
+        }
+    }
+    let every: BTreeSet<&str> = HIDDEN_KINDS.into_iter().collect();
+    assert_eq!(taken, every, "some kinds of record were never taken");
+}
+
+#[test]
+fn no_history_tells_a_reader_of_named_scopes() {
+    no_history_tells(0..12, "facts-a", false);
+}
+
+/// How many facts a revoked key had signed, in scopes the reader cannot read
+/// too, is the steward's to know.
+#[test]
+fn a_revocation_tells_only_the_steward_how_much_it_undoes() {
+    let keys = Keys::new();
+    let company = company_that_holds(&keys, Holds::TheIdea);
+    end(&company, &keys, &Ended::KeyRevoked);
+    let key = keys.naming.public().to_hex();
+    let revocations = company.expect(200, "facts-a", "GET", "/revocations", &[], None);
+    let revocations = revocations["body"]["revocations"].as_array().unwrap();
+    assert_eq!(revocations.len(), 1, "{revocations:?}");
+    assert_eq!(revocations[0]["revoked_key"], key);
+    assert_eq!(revocations[0]["schema"], crate::model::REVOCATION_SCHEMA);
+    let events = company.expect(200, "facts-a", "GET", "/events", &[], None);
+    assert!(!events.to_string().contains("residual"), "{events}");
+    let queue = company.expect(200, "steward", "GET", "/steward-queue", &[], None);
+    let residuals = queue["body"]["residuals"].as_array().unwrap();
+    assert_eq!(residuals.len(), 1, "{queue}");
+    assert_eq!(residuals[0]["revoked_key"], key);
+    assert!(residuals[0]["affected_fact_count"].as_u64().unwrap() > 0);
+}
+
+/// A token without a scope list reads every registered scope. Here the hidden
+/// scope holds records and nobody has registered it.
+#[test]
+fn no_unregistered_history_tells_a_reader_of_every_registered_scope() {
+    no_history_tells(100..112, "reads-registered", true);
 }

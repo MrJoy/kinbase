@@ -389,39 +389,13 @@ impl CompanyDb {
         Ok(output)
     }
 
-    pub fn events_of_message_type(
-        &self,
-        message_type: &str,
-    ) -> Result<Vec<(i64, Value, String)>, ContractError> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT cursor, payload, verification FROM events WHERE message_type=?1 ORDER BY cursor")
-            .map_err(sqlite_error("prepare"))?;
-        let rows = statement
-            .query_map(params![message_type], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(sqlite_error("query"))?;
-        let mut output = Vec::new();
-        for row in rows {
-            let (cursor, payload, verification) = row.map_err(sqlite_error("row"))?;
-            let value: Value = serde_json::from_str(&payload)
-                .map_err(|error| ContractError::internal(error.to_string()))?;
-            output.push((cursor, value, verification));
-        }
-        Ok(output)
-    }
-
     pub fn all_events(&self, since: i64, limit: i64) -> Result<Vec<Value>, ContractError> {
         self.events_for(since, limit, None)
     }
 
     /// The first `limit` events after `since` that belong to one of `scopes` or
-    /// to none; every event when `scopes` is `None`.
+    /// to none; every event when `scopes` is `None`. A residual names no scope
+    /// but counts records in all of them, so it is not one that belongs to none.
     pub fn events_for(
         &self,
         since: i64,
@@ -435,8 +409,9 @@ impl CompanyDb {
                    FROM events
                   WHERE cursor > ?1
                     AND (?3 IS NULL
-                         OR COALESCE(json_extract(payload, '$.authority_scope'), '') IN
-                            (SELECT '' UNION ALL SELECT value FROM json_each(?3)))
+                         OR (kind <> 'unreachable_clone_residual'
+                             AND COALESCE(json_extract(payload, '$.authority_scope'), '') IN
+                                 (SELECT '' UNION ALL SELECT value FROM json_each(?3))))
                   ORDER BY cursor LIMIT ?2",
             )
             .map_err(sqlite_error("prepare"))?;

@@ -44,6 +44,8 @@ Notable changes to Kinbase. Dates are UTC.
   the reader cannot read shows what it does to the fact and not its text. What is kept
   under a scope nobody has registered is hidden from a token without a scope list too;
   `GET /steward-queue` lists those scopes and their Unknowns' ids under `unregistered`.
+  The record that counts how many facts a revoked key had signed, in every scope, moved
+  from `GET /revocations` and `GET /events` to `residuals` in the steward queue.
   (candidate amendment 009)
 - A contribution waits for a steward only when its approval is signed by the
   contribution's own signer over its exact event id and digest, and none of its fields

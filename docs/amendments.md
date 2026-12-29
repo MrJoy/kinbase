@@ -17,6 +17,7 @@ oracle and the terminal experiment, never a synonym for implemented).
 | [001](../spec/amendment-001-rust-vast.md) | Rust implementation; self-hosted GLM-5.3 Coder against a pinned Vast/vLLM processor; custody, egress, recovery, checkpoint, and cost controls; tightened P-5/P-10 and V-5/V-10 falsifiers. | candidate | see the amendment header |
 | [002](../spec/amendment-002-emission-ledger.md) | Emission ledger, leak stories, withhold, and redaction by reference, so that a shared-data leak is answered by a query rather than an investigation. | candidate, revision 3 | `81eb5b151c41541d230d582c1697399d7f9d99fde75a242683aea0d2306962a3` |
 | [003](../spec/amendment-003-ruling-contract.md) | Rulings, not approvals: direct signed admission, the ruling loop as the only interrupt, standing over volume, and the provenance ceiling. | ratified; bound whole in manifest `10c36a47`, not as an overlay | see `spec/ratification-manifest.json` |
+| [009](../spec/amendment-009-no-hidden-truth.md) | Nothing Kinbase says hints at what it holds back: what people say comes back marked as said, every answer is worked out only from what the reader may read, and a dispute goes to a named authority. | candidate | see the amendment |
 
 ## Amendment 002 in brief
 
@@ -53,6 +54,23 @@ capability issuance bound, twenty-session and two-generation instruments, and a
 
 Review artifacts for revisions 1 and 2 (Simulacrum and Advocate) are in
 [`evidence/reviews/`](../evidence/reviews/).
+
+## Amendment 009 in brief
+
+What needs protecting is an idea, not the words for it. Anyone can say "foo"; the
+harm is Kinbase treating "foo" differently because it knows something.
+
+- **Said is said.** A contribution waiting for a steward comes back to whoever said it
+  and to readers of the scope they said it under, marked `said-not-settled`.
+- **There is no hidden truth.** A reader's answers are the same, byte for byte apart
+  from clocks, cursors and signatures, whether or not a record they may not read exists.
+  The amendment lists the exceptions, such as a relaxation of a fact they do read.
+- **Authority settles**, among the statements that reader may read.
+- **Pressure goes to a person.** A refusal or a dispute names who to talk to, taken
+  from the public registry, so the name says nothing about what is held.
+
+A reader who may not read a ruling is not told that one overrules what they see.
+Secrets are a different case and stay hard-blocked.
 
 ## Gates before a Coder lane may read a candidate
 

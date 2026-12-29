@@ -1,5 +1,5 @@
-//! One reduced Company view shared by every read, rebuilt only when its inputs
-//! change.
+//! One reduced Company view per set of readable scopes, shared by every read
+//! with those scopes and rebuilt only when its inputs change.
 //!
 //! `/snapshot`, `/facts` and `/facts/<id>` each re-reduced the whole fact log
 //! on every request. At ~12k facts in one deployment one snapshot cost ~300 MiB
@@ -18,16 +18,22 @@
 //! that window share the cached reduction; a reader outside it, or at a newer
 //! cursor, rebuilds. Rebuilds are serialized: concurrent readers that miss wait
 //! for the one rebuild in flight instead of each starting their own, while
-//! readers that hit never wait. Two reductions are kept, and the one that holds
-//! at the service's own clock is never the one evicted, so a reader asking for
-//! a historical `as_of` cannot push `/snapshot` into the rebuild queue.
+//! readers that hit never wait. Two reductions are kept for each set of
+//! readable scopes, and the one that holds at the service's own clock is never
+//! the one evicted, so a reader asking for a historical `as_of` cannot push
+//! `/snapshot` into the rebuild queue.
+//!
+//! The readable scopes are an input like the log is: a view is reduced from
+//! what its readers may read, so nothing in it can be shaped by a statement
+//! they may not (see `reduction`). A company configures a handful of scope sets,
+//! so this costs a handful of reductions, not one per token.
 
 use super::db::CompanyDb;
 use super::trust::TrustState;
 use crate::error::ContractError;
 use crate::reducer::CurrentView;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// What a reduction was computed from, apart from `as_of`.
@@ -35,10 +41,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 struct ViewKey {
     cursor: i64,
     trust_digest: String,
+    readable: BTreeSet<String>,
 }
 
 impl ViewKey {
-    fn of(trust_state: &TrustState) -> Self {
+    fn of(trust_state: &TrustState, readable: &BTreeSet<String>) -> Self {
         // The registry table is updated in place when an authority is revoked,
         // so the cursor alone does not name the trust a reduction used.
         let trust = json!({
@@ -51,6 +58,7 @@ impl ViewKey {
         Self {
             cursor: trust_state.cursor,
             trust_digest: crate::hash::sha256_bytes(&crate::json::canonical_bytes(&trust)),
+            readable: readable.clone(),
         }
     }
 }
@@ -62,25 +70,27 @@ pub struct CompanyView {
     /// the reduction instant, and the view is identical for every `as_of` in
     /// this entry's window, so readers use their own `as_of`, never this one.
     reduced_at: String,
-    /// Every `effective_from` and expiry instant in the admitted log, sorted.
+    /// Every `effective_from` and expiry instant in the readable log, sorted.
     boundaries: Vec<String>,
     pub view: CurrentView,
-    /// The fields `/facts` publishes for a non-current event, by event id.
+    /// The fields `/facts` publishes for a non-current event these readers may
+    /// read, by event id.
     /// Only these: the whole parsed log held resident would cost more than the
     /// per-request copies this cache exists to remove.
     pub payloads: BTreeMap<String, Value>,
-    /// Lifecycle admissions derived from the log, before any reader's scope
-    /// filter; audited refusals are read per request.
+    /// Lifecycle admissions these readers may see; audited refusals are read
+    /// per request.
     pub lifecycle_rows: Vec<Value>,
     /// Snapshot content digests already computed against this reduction, by
     /// what else the content depends on (scopes, repository, side tables).
     /// Dropped with the entry, so a digest never outlives its inputs.
     content_digests: Mutex<DigestMemo>,
-    /// Every fact and unknown event by cursor, newest first: what a snapshot's
+    /// Every readable fact and unknown event by cursor, newest first: what a snapshot's
     /// event window is chosen from. Only the rows a window sends are loaded.
     pub event_index: Vec<EventRef>,
     /// Parent bindings of each current fact that has parents, resolved to the
-    /// parents' logical keys, in the reduction's fact order.
+    /// parents' logical keys, in the reduction's fact order. A parent these
+    /// readers may not read is bound to no key, like one that was never found.
     pub fact_parents: BTreeMap<String, Value>,
 }
 
@@ -88,7 +98,6 @@ pub struct CompanyView {
 pub struct EventRef {
     pub cursor: i64,
     pub kind: &'static str,
-    pub authority_scope: String,
 }
 
 impl CompanyView {
@@ -154,9 +163,13 @@ const PUBLISHED_EVENT_FIELDS: [&str; 8] = [
     "effective_until",
 ];
 
-/// Reductions kept at once: the one at the service's clock, and one for a
-/// reader asking about another instant.
+/// Reductions kept at once for one set of readable scopes: the one at the
+/// service's clock, and one for a reader asking about another instant.
 const SLOTS: usize = 2;
+
+/// Sets of readable scopes kept at once. Past it the set read longest ago is
+/// rebuilt when it is next asked for.
+const SCOPE_SETS: usize = 4;
 
 #[derive(Default)]
 pub struct ViewCache {
@@ -165,17 +178,18 @@ pub struct ViewCache {
 }
 
 impl ViewCache {
-    /// The Company view at `as_of` for this trust state, reduced at most once
-    /// per change of its inputs. `now` is the service's clock, which decides
+    /// The Company view at `as_of` for a reader of `readable`, reduced at most
+    /// once per change of its inputs. `now` is the service's clock, which decides
     /// what to keep when a reader asks about another instant.
     pub fn read(
         &self,
         db: &CompanyDb,
         trust_state: &TrustState,
+        readable: &BTreeSet<String>,
         as_of: &str,
         now: &str,
     ) -> Result<Arc<CompanyView>, ContractError> {
-        let key = ViewKey::of(trust_state);
+        let key = ViewKey::of(trust_state, readable);
         if let Some(hit) = self.lookup(&key, as_of) {
             return Ok(hit);
         }
@@ -190,24 +204,44 @@ impl ViewCache {
     }
 
     fn lookup(&self, key: &ViewKey, as_of: &str) -> Option<Arc<CompanyView>> {
-        lock(&self.entries)
+        let mut entries = lock(&self.entries);
+        let found = entries
             .iter()
-            .find(|entry| entry.key == *key && entry.holds_at(as_of))
-            .map(Arc::clone)
+            .position(|entry| entry.key == *key && entry.holds_at(as_of))?;
+        // Most recently read last, so `remember` can drop the scope set that
+        // has gone longest without a reader.
+        let hit = entries.remove(found);
+        entries.push(Arc::clone(&hit));
+        Some(hit)
     }
 
     fn remember(&self, built: Arc<CompanyView>, now: &str) {
         let mut entries = lock(&self.entries);
         // A reduction of an older log or trust state is never read again.
-        entries.retain(|entry| entry.key == built.key);
-        if entries.len() >= SLOTS {
-            let victim = entries
+        entries.retain(|entry| {
+            entry.key.cursor == built.key.cursor && entry.key.trust_digest == built.key.trust_digest
+        });
+        let same: Vec<usize> = (0..entries.len())
+            .filter(|index| entries[*index].key == built.key)
+            .collect();
+        if same.len() >= SLOTS {
+            let victim = same
                 .iter()
-                .position(|entry| !entry.holds_at(now))
-                .unwrap_or(0);
+                .copied()
+                .find(|index| !entries[*index].holds_at(now))
+                .unwrap_or(same[0]);
             entries.remove(victim);
         }
         entries.push(built);
+        let mut kept: Vec<&BTreeSet<String>> = Vec::new();
+        for entry in entries.iter().rev() {
+            if !kept.contains(&&entry.key.readable) {
+                kept.push(&entry.key.readable);
+            }
+        }
+        if let Some(coldest) = kept.get(SCOPE_SETS).map(|scopes| (*scopes).clone()) {
+            entries.retain(|entry| entry.key.readable != coldest);
+        }
     }
 }
 
@@ -225,7 +259,7 @@ fn build(
     key: ViewKey,
     as_of: &str,
 ) -> Result<CompanyView, ContractError> {
-    let input = super::reduction::company_reducer_input(db, trust_state, as_of)?;
+    let input = super::reduction::company_reducer_input(db, trust_state, &key.readable, as_of)?;
     let mut boundaries: Vec<String> = input
         .events
         .iter()
@@ -246,13 +280,17 @@ fn build(
     let mut payloads = BTreeMap::new();
     let mut event_index = Vec::new();
     let mut parents_of: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+    let is_readable = |payload: &Value| {
+        crate::json::get_str(payload, "authority_scope")
+            .is_some_and(|scope| key.readable.contains(scope))
+    };
     for (cursor, payload, _) in db.events_of_kind("fact-event")? {
+        if !is_readable(&payload) {
+            continue;
+        }
         event_index.push(EventRef {
             cursor,
             kind: "fact-event",
-            authority_scope: crate::json::get_str(&payload, "authority_scope")
-                .unwrap_or_default()
-                .to_owned(),
         });
         let event_id = crate::json::get_str(&payload, "event_id").unwrap_or_default();
         parents_of.insert(
@@ -286,13 +324,12 @@ fn build(
         payloads.insert(event_id.to_owned(), Value::Object(published));
     }
     for (cursor, payload, _) in db.events_of_kind("unknown-event")? {
-        event_index.push(EventRef {
-            cursor,
-            kind: "unknown-event",
-            authority_scope: crate::json::get_str(&payload, "authority_scope")
-                .unwrap_or_default()
-                .to_owned(),
-        });
+        if is_readable(&payload) {
+            event_index.push(EventRef {
+                cursor,
+                kind: "unknown-event",
+            });
+        }
     }
     event_index.sort_by(|left, right| right.cursor.cmp(&left.cursor));
     let mut fact_parents = BTreeMap::new();
@@ -315,7 +352,7 @@ fn build(
         fact_parents.insert(fact.fact_id.clone(), Value::Array(resolved));
     }
     drop(parents_of);
-    let lifecycle_rows = super::reduction::lifecycle_event_rows(db, trust_state);
+    let lifecycle_rows = super::reduction::lifecycle_event_rows(db, trust_state, &key.readable);
     Ok(CompanyView {
         key,
         reduced_at: as_of.to_owned(),
@@ -338,6 +375,7 @@ mod tests {
             key: ViewKey {
                 cursor: 1,
                 trust_digest: String::new(),
+                readable: BTreeSet::new(),
             },
             reduced_at: reduced_at.to_owned(),
             boundaries: boundaries.iter().map(|b| (*b).to_owned()).collect(),
@@ -435,5 +473,32 @@ mod tests {
         cache.remember(Arc::new(newer), T1);
         assert_eq!(lock(&cache.entries).len(), 1);
         assert!(cache.lookup(&key, T1).is_none());
+    }
+
+    #[test]
+    fn readers_of_different_scopes_never_share_or_evict_each_others_view() {
+        let cache = ViewCache::default();
+        let of = |scope: &str| {
+            let mut view = entry(T1, &[]);
+            view.key.readable = BTreeSet::from([scope.to_owned()]);
+            Arc::new(view)
+        };
+        let scopes = ["a", "b", "c", "d"];
+        assert_eq!(scopes.len(), SCOPE_SETS);
+        let views: Vec<_> = scopes.iter().map(|scope| of(scope)).collect();
+        for view in &views {
+            cache.remember(Arc::clone(view), T1);
+        }
+        for view in &views {
+            let hit = cache
+                .lookup(&view.key, T1)
+                .expect("each set keeps its view");
+            assert!(Arc::ptr_eq(&hit, view));
+        }
+        // One set too many drops the one read longest ago, "b" once "a" is read.
+        cache.lookup(&views[0].key, T1).expect("a is read again");
+        cache.remember(of("e"), T1);
+        assert!(cache.lookup(&views[0].key, T1).is_some());
+        assert!(cache.lookup(&views[1].key, T1).is_none());
     }
 }

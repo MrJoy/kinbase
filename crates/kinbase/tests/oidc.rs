@@ -219,9 +219,34 @@ fn auth_token_prints_only_a_current_id_token() {
     rig.seed(SEEDED_REFRESH, 60);
     let ending = id();
     rig.script_mut(|script| script.http_status = Some(502));
-    let down = ask(false);
-    assert_code(&down, DOWN);
-    assert!(!(stdout(&down) + &stderr(&down)).contains(&ending));
+    for json in [false, true] {
+        let down = ask(json);
+        assert_code(&down, DOWN);
+        assert_eq!(down.status.code(), Some(6));
+        assert!(!(stdout(&down) + &stderr(&down)).contains(&ending));
+    }
+}
+
+/// `[secret_mask]` keeps known secrets out of what Kinbase prints. This one
+/// command is asked for the token itself, and a masked one is no use.
+#[test]
+fn auth_token_is_whole_when_masking_is_on() {
+    let rig = Rig::boot(Cfg::oidc());
+    rig.seed(SEEDED_REFRESH, 3600);
+    let value: Value =
+        serde_json::from_slice(&fs::read(rig.oidc_path()).expect("oidc.json")).unwrap();
+    let held = value["id_token"].as_str().expect("id token").to_owned();
+    let profile = rig.home.join("profile");
+    fs::write(&profile, format!("export OLD_TOKEN={}\n", &held[..24])).expect("profile");
+    rig.add_user_config(&format!(
+        "\n[secret_mask]\nfiles = [\"{}\"]\n",
+        profile.display()
+    ));
+    let plain = rig.run(&["auth", "token"], None);
+    ok(&plain);
+    assert_eq!(stdout(&plain), format!("{held}\n"));
+    let json = rig.run(&["auth", "token", "--json"], None);
+    assert_eq!(body(&json), json!({"id_token": held}));
 }
 
 #[test]

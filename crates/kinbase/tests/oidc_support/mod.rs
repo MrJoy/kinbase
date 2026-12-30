@@ -287,6 +287,12 @@ impl Rig {
         self.config_home.join("kinbase").join("oidc.json")
     }
 
+    pub fn add_user_config(&self, more: &str) {
+        let path = self.config_home.join("kinbase").join("config.toml");
+        let text = fs::read_to_string(&path).expect("config") + more;
+        private_write(&path, text.as_bytes());
+    }
+
     pub fn write_bytes(&self, bytes: &[u8]) {
         private_write(&self.oidc_path(), bytes);
     }

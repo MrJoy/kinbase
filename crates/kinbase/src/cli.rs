@@ -105,7 +105,10 @@ fn dispatch(json: bool, command: Command, native_stop: &mut bool) -> Result<(), 
                 AuthCommand::Token => {
                     let token = crate::oidc::fresh_id_token(&config)?;
                     if json {
-                        crate::output::emit(&serde_json::json!({"id_token": token}), true);
+                        // Not `emit`: with part of it masked, the one thing
+                        // this command is for would arrive broken.
+                        let document = serde_json::json!({"id_token": token});
+                        println!("{}", crate::output::single_line(&document));
                     } else {
                         println!("{token}");
                     }

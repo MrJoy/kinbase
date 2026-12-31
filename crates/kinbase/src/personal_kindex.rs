@@ -1854,8 +1854,8 @@ mod tests {
     }
 
     /// A pinned fake `kin`: `ingest` copies the staged conversations to
-    /// `<data-dir>/received/`, `digest` is counted, `ask` prints its context
-    /// file. Each run copies the config it is given to `<data-dir>/config.<command>`.
+    /// `<data-dir>/received/`, `digest` is counted, `ask` records and prints
+    /// its context file. Each run copies its config to `<data-dir>/config.<command>`.
     fn fake_kindex(dir: &Path, retention_seconds: Option<i64>) -> PersonalKindexConfig {
         let body = concat!(
             "#!/bin/sh\n",
@@ -1867,7 +1867,9 @@ mod tests {
             "ingest) [ \"$3 $4\" = \"--limit 0\" ] || exit 9; mkdir -p \"$root/received\" && cp \"$6\"/*.json \"$root/received/\" && ls -ld \"$6\" > \"$root/staging-mode\" ;;\n",
             "digest) echo digest >> \"$root/digests\" ;;\n",
             "embed) echo \"$2\" >> \"$root/embeds\" ;;\n",
-            "ask) cat > \"$root/question\"; if [ -n \"$context\" ]; then cat \"$context\"; fi ;;\n",
+            "ask) cat > \"$root/question\"; if [ -n \"$context\" ]; then\n",
+            "    cp \"$context\" \"$root/context.ask\" && cat \"$context\"\n",
+            "fi ;;\n",
             "esac\n",
         );
         let executable = dir.join("kin");
@@ -1998,18 +2000,69 @@ mod tests {
 
         // C1 keeps LF only between items. Embedded CRLF contributes two spaces.
         let expected = "[ratified ruling] Use the ledger.\n[ratified ruling] Keep every  entry.";
-        assert!(
-            recalled.answer == expected,
-            "incorrect folding, item boundary or trailing context bytes"
+        // A trailing LF would disappear from the answer but must fail the handoff.
+        assert_recall_handoff(
+            &graph(&root),
+            question,
+            expected.as_bytes(),
+            &recalled.sent_sha256,
         );
-        let mut sent = std::fs::read(graph(&root).join("question"))
+        assert!(recalled.answer == expected, "incorrect folded Kindex answer");
+    }
+
+    #[test]
+    fn recall_preserves_item_edge_whitespace_in_context_and_receipt() {
+        let base = tempfile::TempDir::new_in(verified_base())
+            .unwrap_or_else(|_| panic!("could not create isolated recall directory"));
+        let cfg = fake_kindex(base.path(), None);
+        let root = base.path().join("personal");
+        let question = "which entries?";
+        let now = String::from("2026-01-01T00:00:00.000Z");
+        let recalled = recall(
+            &cfg,
+            &root,
+            question,
+            None,
+            &[
+                "\t[ratified ruling] Keep\r\nboth. ".to_owned(),
+                " [ratified ruling] End\nhere.\t ".to_owned(),
+            ],
+            &now,
+        )
+        .unwrap_or_else(|_| panic!("recall with edge whitespace failed"));
+
+        // C1 preserves spaces on both sides of the separator and the outer tabs.
+        // Hashing the trimmed answer would lose bytes even on a correct handoff.
+        let expected = "\t[ratified ruling] Keep  both. \n [ratified ruling] End here.\t ";
+        assert_recall_handoff(
+            &graph(&root),
+            question,
+            expected.as_bytes(),
+            &recalled.sent_sha256,
+        );
+        assert!(
+            recalled.answer == expected.trim(),
+            "incorrect trimmed Kindex answer"
+        );
+    }
+
+    fn assert_recall_handoff(
+        data_dir: &Path,
+        question: &str,
+        expected_context: &[u8],
+        sent_sha256: &str,
+    ) {
+        let context = std::fs::read(data_dir.join("context.ask"))
+            .unwrap_or_else(|_| panic!("could not read recorded Kindex context"));
+        assert!(context == expected_context, "incorrect Kindex context bytes");
+        let mut sent = std::fs::read(data_dir.join("question"))
             .unwrap_or_else(|_| panic!("could not read recorded stdin"));
         assert!(sent == question.as_bytes(), "incorrect Kindex stdin");
         sent.push(b'\n');
-        sent.extend_from_slice(recalled.answer.as_bytes());
+        sent.extend_from_slice(&context);
         assert!(
-            recalled.sent_sha256 == crate::hash::sha256_bytes(&sent),
-            "receipt must cover the folded context echoed by Kindex"
+            sent_sha256 == crate::hash::sha256_bytes(&sent),
+            "receipt must cover stdin, one LF and the exact Kindex context"
         );
     }
 

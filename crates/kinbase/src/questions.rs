@@ -476,6 +476,15 @@ fn persist_unknown(
 fn ask(question_id: &str, json: bool) -> Result<(), ContractError> {
     let repo = repo()?;
     let mut question = find_question(question_id)?;
+    if question.get("status").and_then(Value::as_str) == Some("closed") {
+        return Err(ContractError::new(
+            "CONFIG_INVARIANT",
+            "question is closed",
+            "Use questions status to inspect the recorded closure.",
+            false,
+            ExitCode::Refused,
+        ));
+    }
     let scope = question
         .get("scope")
         .and_then(Value::as_str)

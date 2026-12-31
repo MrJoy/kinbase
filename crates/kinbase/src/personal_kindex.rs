@@ -1143,6 +1143,7 @@ pub fn team_knowledge(result: &Value, statements: &BTreeMap<String, String>) -> 
         let Some(statement) = selected["fact_id"]
             .as_str()
             .and_then(|id| statements.get(id))
+            .filter(|statement| !statement.trim().is_empty())
         else {
             continue;
         };

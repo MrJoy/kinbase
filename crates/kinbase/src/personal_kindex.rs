@@ -1977,6 +1977,43 @@ mod tests {
     }
 
     #[test]
+    fn recall_hashes_folded_team_items_with_exact_boundaries() {
+        let base = tempfile::TempDir::new_in(verified_base())
+            .unwrap_or_else(|_| panic!("could not create isolated recall directory"));
+        let cfg = fake_kindex(base.path(), None);
+        let root = base.path().join("personal");
+        let question = "why the ledger?";
+        let recalled = recall(
+            &cfg,
+            &root,
+            question,
+            None,
+            &[
+                "[ratified ruling] Use the\nledger.".to_owned(),
+                "[ratified ruling] Keep\revery\r\nentry.".to_owned(),
+            ],
+            &crate::time::now_rfc3339_millis(),
+        )
+        .unwrap_or_else(|_| panic!("two-item recall failed"));
+
+        // C1 keeps LF only between items. Embedded CRLF contributes two spaces.
+        let expected = "[ratified ruling] Use the ledger.\n[ratified ruling] Keep every  entry.";
+        assert!(
+            recalled.answer == expected,
+            "incorrect folding, item boundary or trailing context bytes"
+        );
+        let mut sent = std::fs::read(graph(&root).join("question"))
+            .unwrap_or_else(|_| panic!("could not read recorded stdin"));
+        assert!(sent == question.as_bytes(), "incorrect Kindex stdin");
+        sent.push(b'\n');
+        sent.extend_from_slice(recalled.answer.as_bytes());
+        assert!(
+            recalled.sent_sha256 == crate::hash::sha256_bytes(&sent),
+            "receipt must cover the folded context echoed by Kindex"
+        );
+    }
+
+    #[test]
     fn an_emptied_transcript_is_retracted_and_an_oversized_one_kept() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s.jsonl");

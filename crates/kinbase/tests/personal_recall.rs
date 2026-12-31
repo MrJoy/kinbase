@@ -164,7 +164,12 @@ fn world_with_statement(corpus: Corpus, team_knowledge: bool, statement: &str) -
         "root=; context=; previous=\n",
         "for arg in \"$@\"; do case \"$previous\" in --data-dir) root=$arg ;; --context-file) context=$arg ;; esac; previous=$arg; done\n",
         "case \"$1\" in\n",
-        "ask) { printf '%s\\n' \"$@\"; cat; } > \"$root/asked\"; if [ -n \"$context\" ]; then cat \"$context\" > \"$root/team\"; fi; echo answered ;;\n",
+        "ask)\n",
+        "  printf '%s\\n' \"$@\" > \"$root/argv\" || exit 1\n",
+        "  cat > \"$root/stdin\" || exit 1\n",
+        "  cat \"$root/argv\" \"$root/stdin\" > \"$root/asked\" || exit 1\n",
+        "  if [ -n \"$context\" ]; then cat \"$context\" > \"$root/team\"; fi\n",
+        "  echo answered ;;\n",
         "esac\n",
     );
     fs::create_dir_all(kin.parent().unwrap()).expect("create bin");
@@ -705,8 +710,15 @@ fn recall_preserves_signed_text_and_hashes_the_mixed_handoff() {
 
     let receipt = recall(&world, QUESTION);
     assert_eq!(receipt["team_facts"].as_u64(), Some(1));
-    let context = fs::read_to_string(world.personal.join("personal-kindex").join("team"))
-        .expect("read recorded team context");
+    let recording = world.personal.join("personal-kindex");
+    let mut sent = fs::read(recording.join("stdin")).expect("read recorded stdin");
+    assert!(
+        sent == QUESTION.as_bytes(),
+        "Kindex stdin must match the question byte for byte"
+    );
+    let argv = fs::read_to_string(recording.join("argv")).expect("read recorded arguments");
+    assert!(!argv.contains(QUESTION), "question leaked into Kindex argv");
+    let context = fs::read_to_string(recording.join("team")).expect("read recorded team context");
     let (warning, item) = context.split_once('\n').expect("warning before team fact");
     assert!(
         warning.contains("CACHE_EXPIRED") && !warning.contains('\r'),
@@ -718,7 +730,6 @@ fn recall_preserves_signed_text_and_hashes_the_mixed_handoff() {
     );
 
     // D2: hash the actual handoff, including the warning even if its wording changes.
-    let mut sent = QUESTION.as_bytes().to_vec();
     sent.push(b'\n');
     sent.extend_from_slice(context.as_bytes());
     let digest = kinbase::hash::sha256_bytes(&sent);

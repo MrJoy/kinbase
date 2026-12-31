@@ -740,3 +740,40 @@ fn recall_preserves_signed_text_and_hashes_the_mixed_handoff() {
         "mixed handoff failed (exact annotated text: {intact}, correct digest: {accurate})"
     );
 }
+
+#[test]
+fn sent_sha256_includes_the_lone_caution_when_no_facts_are_released() {
+    use sha2::{Digest, Sha256};
+
+    let world = world(Corpus::Empty);
+    let question = "How should we label a sample jar?";
+    let receipt = recall(&world, question);
+
+    // Regression #114: the README counts the caution as one context item even with zero facts.
+    // Its only separator is the LF after the question.
+    let caution =
+        "Kinbase has no team guidance to give for this question. Don't treat that as permission.";
+    let recording = world.personal.join("personal-kindex");
+    let stdin = fs::read(recording.join("stdin"))
+        .unwrap_or_else(|_| panic!("could not read the recorded Kindex stdin"));
+    assert!(
+        stdin.as_slice() == question.as_bytes(),
+        "Kindex stdin must contain the exact question bytes"
+    );
+    let team = fs::read(recording.join("team"))
+        .unwrap_or_else(|_| panic!("could not read the recorded team context"));
+    assert!(
+        team.as_slice() == caution.as_bytes(),
+        "team context must contain only the lone caution with no trailing LF"
+    );
+
+    let sent = format!("{question}\n{caution}");
+    let expected = format!("{:x}", Sha256::digest(sent.as_bytes()));
+    let actual = receipt["sent_sha256"]
+        .as_str()
+        .expect("missing or non-string sent_sha256");
+    assert!(
+        actual == expected,
+        "sent_sha256 must cover the question, one LF and the lone no-guidance caution"
+    );
+}

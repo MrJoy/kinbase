@@ -1068,7 +1068,16 @@ pub fn recall(
     }
     let team_file =
         (!team.is_empty()).then(|| dir.join(format!("team-{}.txt", uuid::Uuid::new_v4())));
-    let context = team.join("\n");
+    let mut context = String::new();
+    for (index, item) in team.iter().enumerate() {
+        if index > 0 {
+            context.push('\n');
+        }
+        context.extend(item.chars().map(|ch| match ch {
+            '\r' | '\n' => ' ',
+            _ => ch,
+        }));
+    }
     if let Some(path) = &team_file {
         crate::paths::write_atomic(path, context.as_bytes(), 0o600, false)?;
         args.push("--context-file".to_owned());

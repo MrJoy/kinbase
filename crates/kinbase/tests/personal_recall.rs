@@ -134,6 +134,7 @@ enum Corpus {
     Blocked,
     Unblocked,
     Empty,
+    Mixed,
 }
 
 /// The pinned Personal Kindex records the real question and context file
@@ -280,6 +281,14 @@ fn world_with_statement(corpus: Corpus, team_knowledge: bool, statement: &str) -
         let mut event = fact(repository_uuid, statement);
         event.sign(&root_key).expect("sign fact");
         documents.push(event.document());
+    }
+    if matches!(corpus, Corpus::Mixed) {
+        let mut blank = fact(repository_uuid, " \u{2003} ");
+        blank.event_id.push_str("_blank");
+        blank.fact_id.push_str("_blank");
+        blank.logical_key.push_str("_blank");
+        blank.sign(&root_key).expect("sign blank fact");
+        documents.push(blank.document());
     }
     if matches!(corpus, Corpus::Blocked) {
         let mut unknown = kinbase::model::UnknownEvent::new(
@@ -660,4 +669,63 @@ fn recall_takes_its_question_only_on_standard_input() {
     assert_eq!(receipt["answer"], "answered", "{receipt}");
     let asked = fs::read_to_string(world.personal.join("personal-kindex").join("asked")).unwrap();
     assert!(asked.contains("what did I decide?"), "{asked}");
+}
+
+#[test]
+fn recall_preserves_signed_text_and_hashes_the_mixed_handoff() {
+    const QUESTION: &str = "scheduler diagnosis wire format";
+    const USABLE: &str = "  Keep  the wire format.\u{2003}";
+    let world = world_with_statement(Corpus::Mixed, true, USABLE);
+
+    // D1 regression: a single match would never exercise blank filtering.
+    let repo = world.repo.to_str().expect("UTF-8 synthetic repository path");
+    let projection = kinbase(
+        &world,
+        &[
+            "project",
+            "--repo",
+            repo,
+            "--task",
+            QUESTION,
+            "--decision",
+            QUESTION,
+            "--json",
+        ],
+    );
+    assert!(projection.status.success(), "project mixed corpus");
+    let report: Value = serde_json::from_slice(&projection.stdout).expect("project JSON");
+    let selected = report["selected"].as_array().expect("selected facts");
+    assert_eq!(selected.len(), 2);
+    for id in ["fact_recall_fact", "fact_recall_fact_blank"] {
+        assert!(
+            selected.iter().any(|item| item["fact_id"] == id),
+            "projection must select both signed facts"
+        );
+    }
+
+    let receipt = recall(&world, QUESTION);
+    assert_eq!(receipt["team_facts"].as_u64(), Some(1));
+    let context = fs::read_to_string(world.personal.join("personal-kindex").join("team"))
+        .expect("read recorded team context");
+    let (warning, item) = context.split_once('\n').expect("warning before team fact");
+    assert!(
+        warning.contains("CACHE_EXPIRED") && !warning.contains('\r'),
+        "expected the stale authority warning followed by LF"
+    );
+    let expected = format!(
+        "[high distortion compatibility invariant; codebase constraint; \
+         standing: present; provenance: unknown] {USABLE}"
+    );
+
+    // D2: hash the actual handoff, including the warning even if its wording changes.
+    let mut sent = QUESTION.as_bytes().to_vec();
+    sent.push(b'\n');
+    sent.extend_from_slice(context.as_bytes());
+    let digest = kinbase::hash::sha256_bytes(&sent);
+    let intact = item == expected;
+    let accurate = receipt["sent_sha256"].as_str() == Some(digest.as_str());
+    assert!(
+        intact && accurate,
+        "mixed handoff failed (exact annotated text: {intact}, correct digest: {accurate})"
+    );
 }

@@ -1068,12 +1068,9 @@ pub fn recall(
     }
     let team_file =
         (!team.is_empty()).then(|| dir.join(format!("team-{}.txt", uuid::Uuid::new_v4())));
+    let context = team.join("\n");
     if let Some(path) = &team_file {
-        let lines: Vec<String> = team
-            .iter()
-            .map(|item| item.split_whitespace().collect::<Vec<_>>().join(" "))
-            .collect();
-        crate::paths::write_atomic(path, lines.join("\n").as_bytes(), 0o600, false)?;
+        crate::paths::write_atomic(path, context.as_bytes(), 0o600, false)?;
         args.push("--context-file".to_owned());
         args.push(path.to_string_lossy().into_owned());
     }
@@ -1086,9 +1083,9 @@ pub fn recall(
         let _ = std::fs::remove_file(path);
     }
     let mut sent = question.to_owned();
-    for item in team {
+    if team_file.is_some() {
         sent.push('\n');
-        sent.push_str(item);
+        sent.push_str(&context);
     }
     Ok(Recalled {
         answer: String::from_utf8_lossy(&out?).trim().to_owned(),

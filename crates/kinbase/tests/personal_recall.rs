@@ -143,6 +143,10 @@ fn world(corpus: Corpus) -> World {
 }
 
 fn world_with(corpus: Corpus, team_knowledge: bool) -> World {
+    world_with_statement(corpus, team_knowledge, STATEMENT)
+}
+
+fn world_with_statement(corpus: Corpus, team_knowledge: bool, statement: &str) -> World {
     let root = TempDir::new_in(verified_base()).expect("temporary root");
     let home = root.path().join("home");
     let config_home = root.path().join("config-home");
@@ -273,7 +277,7 @@ fn world_with(corpus: Corpus, team_knowledge: bool) -> World {
 
     let mut documents = Vec::new();
     if !matches!(corpus, Corpus::Empty) {
-        let mut event = fact(repository_uuid, STATEMENT);
+        let mut event = fact(repository_uuid, statement);
         event.sign(&root_key).expect("sign fact");
         documents.push(event.document());
     }
@@ -462,6 +466,60 @@ fn a_private_question_with_a_blocking_unknown_is_recorded_nowhere_shared() {
     let report = blocked_receipt["team"].to_string().to_ascii_lowercase();
     assert!(!report.contains("withheld") && !report.contains("pending"));
     assert!(!report.contains(&STATEMENT.to_ascii_lowercase()));
+}
+
+#[test]
+fn signed_blank_facts_recall_like_an_empty_corpus() {
+    const QUESTION: &str = "scheduler diagnosis wire format migration";
+    const CAUTION: &[u8] = b"Kinbase has no team guidance to give for this question. \
+                             Don't treat that as permission.";
+
+    // #98 D1/D2: an identical but wrong receipt or an extra warning must also fail.
+    let check_recall = |world: &World| {
+        let receipt = recall(world, QUESTION);
+        assert_eq!(
+            receipt["team"],
+            json!({"projection_state": "no_guidance", "facts": 0})
+        );
+        assert_eq!(receipt["team_facts"], 0);
+        let context = fs::read(world.personal.join("personal-kindex").join("team"))
+            .expect("captured team context");
+        assert_eq!(context, CAUTION);
+        receipt["sent_sha256"]
+            .as_str()
+            .expect("sent_sha256 string")
+            .to_owned()
+    };
+
+    let empty_digest = check_recall(&world(Corpus::Empty));
+    for statement in ["", "   "] {
+        let world = world_with_statement(Corpus::Unblocked, true, statement);
+        assert_eq!(check_recall(&world), empty_digest, "{statement:?}");
+
+        // Run project after recall to rule out a missing or unselected signed fact.
+        let output = kinbase(
+            &world,
+            &[
+                "project",
+                "--repo",
+                world.repo.to_str().expect("repository path"),
+                "--task",
+                QUESTION,
+                "--decision",
+                QUESTION,
+                "--json",
+            ],
+        );
+        assert!(output.status.success(), "project failed for {statement:?}");
+        let projection: Value = serde_json::from_slice(&output.stdout).expect("project JSON");
+        let selected = projection["selected"].as_array().expect("project selection");
+        assert!(
+            selected
+                .iter()
+                .any(|item| item["fact_id"] == "fact_recall_fact"),
+            "project did not select the signed {statement:?} fact"
+        );
+    }
 }
 
 #[test]

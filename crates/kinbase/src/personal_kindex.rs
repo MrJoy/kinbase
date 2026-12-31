@@ -1664,6 +1664,77 @@ mod tests {
                "standing": "ratified", "provenance": "human", "governs_paths": ["src/pay"]})
     }
 
+    fn recall_projection_with_warnings(state: &str, ids: &[&str]) -> Value {
+        json!({
+            "projection_state": state,
+            "selected": ids.iter().map(|id| selected(id)).collect::<Vec<_>>(),
+            "degraded_policy": "reversible_sandbox_only_experiment",
+            "brief": {"authority_refresh": {"status": "withheld", "code": "refresh_unavailable"}},
+        })
+    }
+
+    #[test]
+    fn no_usable_statement_releases_only_the_neutral_caution() {
+        // #98 D1/D2: comparing cases alone would also accept a shared "projected" state.
+        let statements = BTreeMap::from([
+            ("empty".into(), String::new()),
+            ("spaces".into(), "   ".into()),
+            ("unicode".into(), "\u{a0}\u{2003}\u{3000}".into()),
+        ]);
+        let caution = "Kinbase has no team guidance to give for this question. \
+                       Don't treat that as permission.";
+        let cases: &[(&str, &[&str])] = &[
+            ("withheld", &[]),
+            ("projected", &[]),
+            ("projected", &["unresolved"]),
+            ("projected", &["empty"]),
+            ("projected", &["spaces"]),
+            ("projected", &["unicode"]),
+            ("projected", &["empty", "unresolved", "unicode", "spaces"]),
+        ];
+        for &(state, ids) in cases {
+            let team = team_knowledge(&recall_projection_with_warnings(state, ids), &statements);
+            assert_eq!(
+                team.report,
+                json!({"projection_state": "no_guidance", "facts": 0}),
+                "{state} {ids:?}"
+            );
+            assert_eq!(team.facts, 0, "{state} {ids:?}");
+            assert_eq!(team.items, [caution], "{state} {ids:?}");
+        }
+    }
+
+    #[test]
+    fn blank_selections_preserve_ordered_guidance_and_warnings() {
+        // #98 D3: inserting blanks must neither erase usable guidance nor trim its text.
+        let first = "  Keep the wire format.\u{2003}";
+        let second = "Review the migration.";
+        let statements = BTreeMap::from([
+            ("z".into(), first.into()),
+            ("a".into(), second.into()),
+            ("blank".into(), " \u{2003} ".into()),
+            ("empty".into(), String::new()),
+        ]);
+        let project = |ids: &[&str]| {
+            team_knowledge(&recall_projection_with_warnings("projected", ids), &statements)
+        };
+        let clean = project(&["z", "a"]);
+        let mixed = project(&["blank", "z", "empty", "a"]);
+        assert_eq!(mixed.facts, 2);
+        assert_eq!(mixed.report["projection_state"], "projected");
+        assert_eq!(mixed.report, clean.report);
+        assert_eq!(mixed.items, clean.items);
+        assert_eq!(mixed.items.len(), 4);
+        let warnings = &mixed.items[..2];
+        assert!(warnings.iter().any(|s| s.contains("refresh_unavailable")));
+        let prefix = "[ratified ruling; company decision; standing: ratified; \
+                      provenance: human; governs: src/pay] ";
+        assert_eq!(
+            mixed.items[2..],
+            [format!("{prefix}{first}"), format!("{prefix}{second}")]
+        );
+    }
+
     #[test]
     fn a_withheld_projection_releases_no_statements() {
         let result = json!({"projection_state": "withheld", "degraded_policy": "block_dependent_decision",

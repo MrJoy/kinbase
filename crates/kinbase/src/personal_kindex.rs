@@ -1098,10 +1098,9 @@ pub fn recall(
 }
 
 /// The shared knowledge a projection releases to recall, and what recall
-/// reports about it. A withheld projection releases no statements, only a
-/// note that team guidance is blocked; a released statement keeps the
-/// governance it carries (role, kind, store, standing, provenance, the paths
-/// it governs), and a degraded authority snapshot is stated.
+/// reports about it. If no statements are released, recall gives a neutral
+/// caution. Released statements retain their governance annotations and any
+/// applicable authority warnings.
 #[derive(Debug, Default, PartialEq)]
 pub struct TeamKnowledge {
     pub items: Vec<String>,
@@ -1110,27 +1109,20 @@ pub struct TeamKnowledge {
 }
 
 pub fn team_knowledge(result: &Value, statements: &BTreeMap<String, String>) -> TeamKnowledge {
+    let no_guidance = || TeamKnowledge {
+        items: vec![
+            "Kinbase has no team guidance to give for this question. Don't treat that as permission."
+                .to_owned(),
+        ],
+        facts: 0,
+        report: json!({"projection_state": "no_guidance", "facts": 0}),
+    };
     let state = result["projection_state"].as_str().unwrap_or("projected");
+    if state == "withheld" {
+        return no_guidance();
+    }
     let policy = result["degraded_policy"].as_str().unwrap_or_default();
     let refresh = &result["brief"]["authority_refresh"];
-    let mut report = json!({
-        "projection_state": state,
-        "degraded_policy": policy,
-        "authority_refresh": refresh["status"].as_str().unwrap_or("unknown"),
-    });
-    if state == "withheld" {
-        report["facts"] = json!(0);
-        return TeamKnowledge {
-            items: vec![
-                "Team guidance for this question is withheld: an open question or a degraded safety \
-                 dependency blocks the shared projection. Answer from the user's own conversations \
-                 and say that team guidance is pending."
-                    .to_owned(),
-            ],
-            facts: 0,
-            report,
-        };
-    }
     let mut items = Vec::new();
     if refresh["status"].as_str() == Some("withheld") {
         items.push(format!(
@@ -1185,11 +1177,18 @@ pub fn team_knowledge(result: &Value, statements: &BTreeMap<String, String>) -> 
         items.push(format!("[{}] {statement}", notes.join("; ")));
         facts += 1;
     }
-    report["facts"] = json!(facts);
+    if facts == 0 {
+        return no_guidance();
+    }
     TeamKnowledge {
         items,
         facts,
-        report,
+        report: json!({
+            "projection_state": state,
+            "degraded_policy": policy,
+            "authority_refresh": refresh["status"].as_str().unwrap_or("unknown"),
+            "facts": facts,
+        }),
     }
 }
 
@@ -1672,26 +1671,67 @@ mod tests {
         let statements = BTreeMap::from([("f1".to_owned(), "Use the ledger service.".to_owned())]);
         let team = team_knowledge(&result, &statements);
         assert_eq!(team.facts, 0);
-        assert!(
-            team.items
-                .iter()
-                .all(|item| !item.contains("ledger service"))
+        assert_eq!(
+            team.items,
+            ["Kinbase has no team guidance to give for this question. Don't treat that as permission."]
         );
-        assert!(team.items[0].contains("withheld"));
-        assert_eq!(team.report["projection_state"], "withheld");
+        assert_eq!(team.report["facts"], 0);
+        let report = team.report.to_string();
+        let lower = report.to_ascii_lowercase();
+        assert!(
+            !lower.contains("withheld") && !lower.contains("pending"),
+            "{report}"
+        );
+        assert!(!lower.contains("ledger service"));
+
+        // D1, D3, C1: even a resolvable withheld selection must look exactly like
+        // no selection or a missing statement, including when warnings would apply.
+        let mut empty = result.clone();
+        empty["projection_state"] = json!("projected");
+        empty["selected"] = json!([]);
+        let mut unresolved = empty.clone();
+        unresolved["selected"] = json!([selected("missing")]);
+        let degraded = |mut projection: Value| {
+            projection["degraded_policy"] = json!("reversible_sandbox_only_experiment");
+            projection["brief"]["authority_refresh"] =
+                json!({"status": "withheld", "code": "CACHE_EXPIRED"});
+            projection
+        };
+        for projection in [
+            degraded(result),
+            degraded(empty.clone()),
+            degraded(unresolved.clone()),
+            empty,
+            unresolved,
+        ] {
+            let other = team_knowledge(&projection, &statements);
+            assert_eq!(other, team, "{projection}");
+            assert_eq!(other.report.to_string(), report);
+        }
     }
 
     #[test]
     fn released_statements_keep_their_governance() {
-        let result = json!({"projection_state": "projected", "degraded_policy": "block_dependent_decision",
-                            "selected": [selected("f1")], "brief": {"authority_refresh": {"status": "ok"}}});
-        let statements = BTreeMap::from([("f1".to_owned(), "Use the ledger service.".to_owned())]);
+        let mut result = json!({"projection_state": "projected", "degraded_policy": "block_dependent_decision",
+                                "selected": [selected("f1")], "brief": {"authority_refresh": {"status": "ok"}}});
+        let mut statements = BTreeMap::from([("f1".to_owned(), "Use the ledger service.".to_owned())]);
         let team = team_knowledge(&result, &statements);
         assert_eq!(team.facts, 1);
+        let ledger = "[ratified ruling; company decision; standing: ratified; provenance: human; governs: src/pay] Use the ledger service.";
+        assert_eq!(team.items, [ledger]);
+
+        // D4: the selection order wins even when the statement map sorts differently.
+        result["selected"] = json!([selected("f2"), selected("f1")]);
+        statements.insert("f2".to_owned(), "Check the balance.".to_owned());
+        let ordered = team_knowledge(&result, &statements);
+        assert_eq!(ordered.facts, 2);
+        assert_eq!(ordered.report["facts"], 2);
+        assert_eq!(ordered.report["projection_state"], "projected");
         assert_eq!(
-            team.items,
+            ordered.items,
             [
-                "[ratified ruling; company decision; standing: ratified; provenance: human; governs: src/pay] Use the ledger service."
+                "[ratified ruling; company decision; standing: ratified; provenance: human; governs: src/pay] Check the balance.",
+                ledger
             ]
         );
     }

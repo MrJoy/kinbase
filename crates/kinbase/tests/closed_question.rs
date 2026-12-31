@@ -278,3 +278,208 @@ fn a_shrug_stops_delivery_by_question_and_unknown_id() {
     fs::remove_file(registry).unwrap();
     check_refusal(&unknown);
 }
+
+struct QuestionProcess(std::process::Child);
+
+impl QuestionProcess {
+    fn finish(&mut self, operation: &str) -> std::process::ExitStatus {
+        use std::time::{Duration, Instant};
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {operation}");
+            std::thread::yield_now();
+        }
+    }
+}
+
+impl Drop for QuestionProcess {
+    fn drop(&mut self) {
+        // A failed projection or assertion must not leave a writer in the fixture.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn receive_pending_ask(
+    listener: &std::net::TcpListener,
+    ask: &mut QuestionProcess,
+) -> std::net::TcpStream {
+    use std::io::{BufRead, BufReader, ErrorKind, Read};
+    use std::time::{Duration, Instant};
+
+    let timeout = Duration::from_secs(5);
+    let deadline = Instant::now() + timeout;
+    listener.set_nonblocking(true).unwrap();
+    let stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                assert_eq!(ask.0.try_wait().unwrap(), None, "ask exited before sending");
+                assert!(Instant::now() < deadline, "timed out waiting for HTTP ask");
+                std::thread::yield_now();
+            }
+            Err(e) => panic!("accepting HTTP ask failed: {e}"),
+        }
+    };
+
+    // A connection alone does not establish that the request has been sent.
+    stream.set_nonblocking(false).unwrap();
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    stream.set_write_timeout(Some(timeout)).unwrap();
+    let mut request = BufReader::new(&stream);
+    let mut length = 0;
+    for line in request.by_ref().lines() {
+        let line = line.unwrap();
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse::<u64>().unwrap();
+        }
+    }
+    assert!(length > 0, "expected an HTTP ask body");
+    let received = std::io::copy(&mut request.take(length), &mut std::io::sink()).unwrap();
+    assert_eq!(received, length, "incomplete HTTP ask body");
+    stream
+}
+
+// Regression for #97, amendment 003 §5. Completing a real delivery must not
+// replace a projected shrug with "asked" or clear the Unknown closure event.
+#[test]
+fn signed_shrug_survives_in_flight_http_ask() {
+    use std::io::{ErrorKind, Seek, Write};
+    use std::net::TcpListener;
+
+    const ID: &str = "q-in-flight";
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let company = home.join("state/kinbase/company-cache");
+    let local = home.join("repo/.kin/local");
+    let mut dirs = fs::DirBuilder::new();
+    dirs.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
+    for path in [&company, &home.join("config"), &local] {
+        dirs.create(path).unwrap();
+    }
+    fs::write(local.join("proof-clock"), AS_OF).unwrap();
+    let init = command(home, "git")
+        .args(["init", "--quiet", "--template="])
+        .spawn_alone()
+        .unwrap();
+    assert!(QuestionProcess(init).finish("git init").success());
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let key = PrivateKey::generate();
+    append_jsonl(
+        &company.join("authority-registry.jsonl"),
+        &json!({
+            "authority_id": OWNER, "scope": SCOPE, "status": "active",
+            "question_kind": "general", "capabilities": ["answer"],
+            "public_key": key.public().to_hex(),
+            "channel": format!("http://{}/ask", listener.local_addr().unwrap()),
+        }),
+    )
+    .unwrap();
+    let unknown = open_question(&company, &key, ID, QUESTION);
+    // Keep each command's output in the fixture without risking a full pipe.
+    let capture = |args: &[&str]| {
+        let output = tempfile::tempfile_in(home).unwrap();
+        let process = QuestionProcess(
+            command(home, env!("CARGO_BIN_EXE_kinbase"))
+                .arg("--json")
+                .args(args)
+                .stdout(output.try_clone().unwrap())
+                .spawn_alone()
+                .unwrap(),
+        );
+        (process, output)
+    };
+    let read_output = |mut output: fs::File| {
+        output.rewind().unwrap();
+        serde_json::from_reader::<_, Value>(std::io::BufReader::new(output)).unwrap()
+    };
+    let run = |args: &[&str], exit: i32| {
+        let (mut process, output) = capture(args);
+        let status = process.finish(args[0]);
+        assert_eq!(status.code(), Some(exit), "{args:?}");
+        read_output(output)
+    };
+    let assert_closed_refusal = |refusal: Value| {
+        assert_eq!(refusal["error"]["code"], "CONFIG_INVARIANT");
+        assert_eq!(refusal["error"]["retryable"], false);
+    };
+    let rows = |name: &str| {
+        fs::read_to_string(company.join(name))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+
+    let (mut ask, ask_output) = capture(&["questions", "ask", ID]);
+    let mut stream = receive_pending_ask(&listener, &mut ask);
+    let ruling = admit_shrug(&company, &key);
+    let (mut project, _) = capture(&[
+        "project",
+        "--repo",
+        ".",
+        "--task",
+        "Print labels",
+        "--decision",
+        QUESTION,
+        "--as-of",
+        AS_OF,
+    ]);
+    assert!(project.finish("project").success());
+
+    let closure = || {
+        let status = run(&["questions", "status", ID], 0);
+        assert_eq!(status["question_id"], ID);
+        assert_eq!(status["status"], "closed");
+        let event = status["closure_event_id"].as_str().expect("missing closure event");
+        assert!(!event.is_empty());
+        assert!(rows("unknowns.jsonl").iter().any(|row| {
+            row["event_id"] == event
+                && row["fact_id"] == unknown
+                && row["closure_evidence"]
+                    .as_array()
+                    .is_some_and(|ids| ids.contains(&json!(ruling)))
+        }));
+        event.to_owned()
+    };
+
+    let projected = closure();
+    assert_eq!(ask.0.try_wait().unwrap(), None, "ask ended before response");
+    stream
+        .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    drop(stream);
+    let outcome = ask.finish("HTTP ask");
+    if !outcome.success() {
+        assert_eq!(outcome.code(), Some(4), "HTTP ask failed with {outcome}");
+        assert_closed_refusal(read_output(ask_output));
+    }
+
+    // The receipt must account for our successful response, even if the CLI
+    // reports that the question was closed during delivery.
+    let receipts = rows("question-receipts.jsonl");
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0]["question_id"], ID);
+    assert_eq!(receipts[0]["delivery"], "http");
+    assert_eq!(receipts[0]["http_status"], 202);
+    assert_eq!(closure(), projected);
+
+    for id in [unknown.as_str(), ID] {
+        assert_closed_refusal(run(&["questions", "ask", id], 4));
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        assert!(rows("question-receipts.jsonl") == receipts, "refusal changed receipts");
+        assert_eq!(closure(), projected);
+    }
+}

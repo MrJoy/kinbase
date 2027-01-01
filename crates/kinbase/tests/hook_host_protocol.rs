@@ -658,10 +658,12 @@ fn queue_entry(
     event
 }
 
+const PROMPT_RECORD_ID: &str = "evt-q";
+
 fn prompt_record(text: &str) -> String {
     format!(
         "{}\n",
-        json!({"id": "evt-q", "role": "user", "text": text,
+        json!({"id": PROMPT_RECORD_ID, "role": "user", "text": text,
                "observed_at": chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
                "source_kind": "claude_jsonl"})
     )
@@ -965,14 +967,75 @@ fn a_prompt_whose_worker_died_is_requeued_as_a_failed_attempt() {
     assert!(meta["worker_pid"].is_null());
 }
 
+fn wait_for_prompt(
+    world: &World,
+    event: &Path,
+    session: &str,
+    deadline: std::time::Instant,
+) -> Result<(), String> {
+    let working_path = event.with_extension("working.jsonl");
+    let observations = world.personal.join("observations.jsonl");
+    let identity = format!("session:{session}");
+    loop {
+        let queued = event.try_exists().expect("check queued prompt");
+        let working = working_path.try_exists().expect("check working prompt");
+        let observed = kinbase::store::read_jsonl_where(&observations, |_| true)
+            .expect("read observations")
+            .iter()
+            .any(|row| row["source_identity"] == identity && row["native_id"] == PROMPT_RECORD_ID);
+        if !queued && !working && observed {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "queued={queued}, working={working}, observed={observed}"
+            ));
+        }
+        std::thread::sleep(remaining.min(std::time::Duration::from_millis(50)));
+    }
+}
+
+#[test]
+fn a_claimed_prompt_is_still_pending_until_the_worker_finishes() {
+    let temp = TempDir::new().expect("tempdir");
+    let world = world(&temp);
+    let session = "host-session-24";
+    let record = prompt_record("Keep three retries.");
+    let queued = queue_entry(&world, "held", session, &record, 0, 0);
+    let working = pending_dir(&world).join("held.working.jsonl");
+    fs::rename(&queued, &working).expect("claim");
+
+    // An immediate deadline checks each state once without racing a worker.
+    let poll = |session| wait_for_prompt(&world, &queued, session, std::time::Instant::now());
+    poll(session).expect_err("the worker just claimed the prompt");
+
+    // The worker records the observation before it removes the working file.
+    let path = working.to_str().expect("event path");
+    ok(&kinbase(
+        &world,
+        &["session", "observe", session, "--event", path, "--json"],
+        &[],
+        b"",
+    ));
+    poll(session).expect_err("the worker still holds the prompt");
+    fs::rename(&working, &queued).expect("requeue");
+    poll(session).expect_err("the prompt is queued for retry");
+    fs::remove_file(&queued).expect("settle");
+    poll("another-session").expect_err("the observation belongs to a different session");
+    queue_entry(&world, "other", "another-session", &record, 0, 0);
+    poll(session).expect("the prompt was recorded and released");
+}
+
 #[test]
 fn a_stranded_prompt_is_classified_by_the_next_stop() {
     let temp = TempDir::new().expect("tempdir");
     let world = world(&temp);
+    let session = "host-session-5";
     let event = queue_entry(
         &world,
         "stranded",
-        "host-session-5",
+        session,
         &prompt_record("We chose to keep three retries."),
         600,
         600,
@@ -985,7 +1048,7 @@ fn a_stranded_prompt_is_classified_by_the_next_stop() {
         25 * 3600,
         25 * 3600,
     );
-    let stop = json!({"session_id": "host-session-5", "cwd": world.repo.display().to_string(),
+    let stop = json!({"session_id": session, "cwd": world.repo.display().to_string(),
                       "hook_event_name": "Stop"});
     kinbase(
         &world,
@@ -995,13 +1058,7 @@ fn a_stranded_prompt_is_classified_by_the_next_stop() {
     );
     assert!(!expired.exists(), "a raw prompt past retention is removed");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while event.exists() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the stranded prompt was never picked up"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+    wait_for_prompt(&world, &event, session, deadline).expect("stranded prompt did not finish");
     let receipt = ok(&kinbase(
         &world,
         &["hooks", "dispatch", "claude", "Stop", "--json"],

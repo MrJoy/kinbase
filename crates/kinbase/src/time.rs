@@ -183,13 +183,13 @@ pub fn receipt_clock_skew(claim: &str, proof_clock: &str) -> Option<(&'static st
     let Ok(proof) = parse_rfc3339_millis(proof_clock) else {
         return None;
     };
-    let seconds = claim.signed_duration_since(proof).num_seconds();
+    let skew = claim.signed_duration_since(proof);
     let (ahead_bound, behind_bound) = receipt_skew_bounds();
-    if seconds > ahead_bound {
-        return Some(("ahead", seconds));
+    if skew > ahead_bound {
+        return Some(("ahead", skew.num_seconds()));
     }
-    if seconds < -behind_bound {
-        return Some(("behind", seconds));
+    if skew < -behind_bound {
+        return Some(("behind", skew.num_seconds()));
     }
     None
 }
@@ -204,16 +204,27 @@ pub fn receipt_clock_skew(claim: &str, proof_clock: &str) -> Option<(&'static st
 /// travel to the source's clock. With no offset the bound is exactly the
 /// ratified five minutes in both directions, so a genuinely skewed receipt
 /// still quarantines.
-fn receipt_skew_bounds() -> (i64, i64) {
+fn receipt_skew_bounds() -> (Duration, Duration) {
     let simulated = clock_offset_seconds();
+    let bound = |extra| {
+        let seconds = RECEIPT_SKEW_SECONDS.saturating_add(extra);
+        Duration::try_seconds(seconds).unwrap_or(Duration::MAX)
+    };
     (
-        RECEIPT_SKEW_SECONDS + simulated.min(0).saturating_neg(),
-        RECEIPT_SKEW_SECONDS + simulated.max(0),
+        bound(simulated.min(0).saturating_neg()),
+        bound(simulated.max(0)),
     )
 }
 
 /// The ratified five-minute receipt-time bound.
 pub const RECEIPT_SKEW_SECONDS: i64 = 300;
+
+// The release check runs the library tests and only one integration target.
+#[cfg(test)]
+mod receipt_clock {
+    use crate as kinbase;
+    include!("../tests/receipt_clock.rs");
+}
 
 #[cfg(test)]
 mod tests {

@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+
+const NEUTRAL_WORDING: &str = "including the project sponsor";
 
 fn workspace_root() -> PathBuf {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -72,9 +73,8 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 /// 1. The failure the ticket describes:
 ///    - Made-up instruction files naming the sponsor at AGENTS.md:7, CLAUDE.md:7, REVIEW.md:5
 ///      must be flagged at those exact locations.
-///    - The real files in the commit under test must have zero forbidden tokens, must use
-///      the neutral wording "including the project sponsor" on those lines, and must preserve
-///      configuration and role requirements.
+///    - The real files in the current tree must have zero forbidden tokens, and their law
+///      section must use the neutral wording and preserve configuration and role requirements.
 #[test]
 fn failure_case_sponsor_name_is_flagged_and_current_commit_is_clean() {
     let sponsor_cap = format!("{}{}", "Wan", "der");
@@ -125,34 +125,16 @@ fn failure_case_sponsor_name_is_flagged_and_current_commit_is_clean() {
     let claude = fs::read_to_string(root.join("CLAUDE.md")).expect("read CLAUDE.md");
     let review = fs::read_to_string(root.join("REVIEW.md")).expect("read REVIEW.md");
 
-    assert!(
-        agents
-            .lines()
-            .nth(6)
-            .is_some_and(|l| l.contains("including the project sponsor")),
-        "AGENTS.md:7 missing neutral wording"
-    );
-    assert!(
-        claude
-            .lines()
-            .nth(6)
-            .is_some_and(|l| l.contains("including the project sponsor")),
-        "CLAUDE.md:7 missing neutral wording"
-    );
-    assert!(
-        review
-            .lines()
-            .nth(4)
-            .is_some_and(|l| l.contains("including the project sponsor")),
-        "REVIEW.md:5 missing neutral wording"
-    );
-
     for (name, content) in [
         ("AGENTS.md", &agents),
         ("CLAUDE.md", &claude),
         ("REVIEW.md", &review),
     ] {
         let law = extract_law_section(content);
+        assert!(
+            law.contains(NEUTRAL_WORDING),
+            "{name} lost the neutral wording"
+        );
         assert!(
             law.contains("belong in configuration, with neutral defaults"),
             "{name} lost the configuration requirement"
@@ -287,42 +269,40 @@ fn unlisted_inputs_mixed_case_markdown_formatting_and_line_ending_drift() {
     }
 }
 
-/// 4. Direct before/after verification against commit 019c11d vs current working tree:
-///    commit 019c11d must trigger the exact three Markdown disclosures cited in the ticket,
-///    while commit 70e92cf clears all three without altering the rest of the portability law.
+/// 4. Naming the sponsor in the real text:
+///    the current files pass, and the same files with the sponsor's name in place of the
+///    neutral wording are flagged once each. The changed copies are made here, so the test
+///    needs no Git history and runs from a shallow clone or a source archive.
 #[test]
-fn before_commit_019c11d_fails_and_current_commit_passes() {
+fn naming_the_sponsor_in_the_current_law_is_flagged() {
+    let files = ["AGENTS.md", "CLAUDE.md", "REVIEW.md"];
     let root = workspace_root();
-    let temp = unique_temp_dir("before-019c11d");
-    for rel in ["AGENTS.md", "CLAUDE.md", "REVIEW.md"] {
-        let output = Command::new("git")
-            .args(["show", &format!("019c11d:{rel}")])
-            .current_dir(&root)
-            .output()
-            .expect("run git show 019c11d");
-        assert!(
-            output.status.success(),
-            "git show 019c11d:{rel} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        fs::write(temp.join(rel), &output.stdout).expect("write 019c11d snapshot");
-    }
-
-    let before_hits = scan_markdown_files(&temp, &["AGENTS.md", "CLAUDE.md", "REVIEW.md"]);
-    fs::remove_dir_all(&temp).ok();
-    assert_eq!(
-        before_hits,
-        vec![
-            "AGENTS.md:7 — deployment identity".to_string(),
-            "CLAUDE.md:7 — deployment identity".to_string(),
-            "REVIEW.md:5 — deployment identity".to_string(),
-        ],
-        "expected commit 019c11d to fail on AGENTS.md:7, CLAUDE.md:7, REVIEW.md:5"
-    );
-
-    let after_hits = scan_markdown_files(&root, &["AGENTS.md", "CLAUDE.md", "REVIEW.md"]);
+    let current_hits = scan_markdown_files(&root, &files);
     assert!(
-        after_hits.is_empty(),
-        "expected commit 70e92cf to clear all three disclosures, got: {after_hits:?}"
+        current_hits.is_empty(),
+        "current instruction files contain forbidden tokens: {current_hits:?}"
     );
+
+    let sponsor_cap = format!("{}{}", "Wan", "der");
+    let temp = unique_temp_dir("named-sponsor");
+    for rel in files {
+        let current = fs::read_to_string(root.join(rel)).expect("read current file");
+        assert_eq!(
+            current.matches(NEUTRAL_WORDING).count(),
+            1,
+            "{rel} should state the neutral wording once"
+        );
+        let named = current.replace(NEUTRAL_WORDING, &format!("{sponsor_cap} included"));
+        fs::write(temp.join(rel), named).expect("write changed copy");
+    }
+    let named_hits = scan_markdown_files(&temp, &files);
+    fs::remove_dir_all(&temp).ok();
+
+    assert_eq!(named_hits.len(), files.len(), "got: {named_hits:?}");
+    for (hit, rel) in named_hits.iter().zip(files) {
+        assert!(
+            hit.starts_with(&format!("{rel}:")) && hit.ends_with("deployment identity"),
+            "expected the planted name in {rel}, got: {hit}"
+        );
+    }
 }

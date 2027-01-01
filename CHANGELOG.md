@@ -6,6 +6,11 @@ Notable changes to Kinbase. Dates are UTC.
 
 ### Added
 
+- `kinbase auth token` prints the ID token of whoever signed in with
+  `kinbase auth login`, renewed first when it is about to end, so another local
+  program can check who is asking without opening Kinbase's session file. It fails
+  and prints no token when nobody is signed in or the token can't be renewed. The
+  output is a secret: read it through a pipe, and keep it out of logs and arguments.
 - `--as-of snapshot` on `status`, `fsck`, `explain`, `project` and
   `corpus rebuild` asks the Company for its latest signed snapshot and reads as of
   that one, or as of the recorded proof clock when that is later. With the Company

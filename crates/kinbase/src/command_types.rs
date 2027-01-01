@@ -110,6 +110,10 @@ pub enum Command {
 #[derive(Debug, Subcommand)]
 pub enum AuthCommand {
     Login,
+    /// Print the signed-in person's current ID token, renewed when it is about
+    /// to end. For a local program that checks who is asking: it is a secret,
+    /// so give it a pipe, not a terminal, a log or an argument.
+    Token,
 }
 
 #[derive(Debug, Subcommand)]

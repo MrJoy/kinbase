@@ -24,6 +24,8 @@ fn with_receiver_offset(seconds: &str, check: impl FnOnce(&str)) {
     let output = Command::new(env::current_exe().unwrap())
         .args(["--exact", name])
         .env_clear()
+        // The ingest test needs Git, which a sandbox may supply only on PATH.
+        .envs(env::var_os("PATH").map(|path| ("PATH", path)))
         .env("HOME", home.path())
         .env("XDG_CONFIG_HOME", home.path().join("config"))
         .env("XDG_STATE_HOME", home.path().join("state"))

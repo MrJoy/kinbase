@@ -1319,6 +1319,104 @@ fn a_statement_needs_its_authors_approval_to_wait_for_a_steward() {
     assert_eq!(said_by_anyone(&company), 1);
 }
 
+/// What the CLI sends for a person who is no steward: a signed event that names
+/// the candidate it came from as its evidence.
+fn sent_by_the_cli(author: &PrivateKey, text: &str) -> Value {
+    let canonical = json!({"destination": "company:root", "atom_kind": "decision",
+                           "scope": "host-session", "statement": text});
+    let candidate = format!("cand_{}", crate::hash::sha256_text(text));
+    crate::session::signed_destination_event(
+        crate::StoreKind::Company,
+        "",
+        &json!({"candidate_id": candidate, "canonical": canonical.to_string(),
+                "principal": "a-reader", "confidence": 8000}),
+        author,
+        None,
+        NOW,
+    )
+    .unwrap()
+}
+
+/// The candidate id the CLI puts in `evidence_refs` is a digest, and it must not
+/// keep the statement from its steward.
+#[test]
+fn what_the_cli_sends_waits_for_a_steward() {
+    let keys = Keys::new();
+    let company = company_that_holds(&keys, Holds::Nothing);
+    let event = sent_by_the_cli(&keys.prober, IDEA);
+    let sent = company.expect(
+        202,
+        "facts-a",
+        "POST",
+        "/facts",
+        &[],
+        Some(approved(&keys.prober, &event)),
+    );
+    assert_eq!(sent["body"]["status"], "pending-steward-review", "{sent}");
+    let listed = said(&company, "facts-a");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["statement"], IDEA);
+}
+
+/// Only a whole candidate id, and only as evidence, is let through.
+#[test]
+fn other_private_ids_are_still_stopped() {
+    let keys = Keys::new();
+    let company = company_that_holds(&keys, Holds::Nothing);
+    let digest = crate::hash::sha256_text(IDEA);
+    let candidate = format!("cand_{digest}");
+    for (what, field, value) in [
+        (
+            "a session",
+            "evidence_refs",
+            json!([format!("session_{digest}")]),
+        ),
+        (
+            "an observation",
+            "evidence_refs",
+            json!([candidate, format!("obs_{digest}")]),
+        ),
+        (
+            "a longer id",
+            "evidence_refs",
+            json!([format!("{candidate}0")]),
+        ),
+        (
+            "an id that is no digest",
+            "evidence_refs",
+            json!([format!("cand_{}", "z".repeat(64))]),
+        ),
+        (
+            "an id with text",
+            "evidence_refs",
+            json!([format!("{candidate} said so")]),
+        ),
+        (
+            "an id in the statement",
+            "statement",
+            json!(format!("See {candidate}.")),
+        ),
+        ("an id in another field", "parents", json!([candidate])),
+    ] {
+        let mut event = sent_by_the_cli(&keys.prober, IDEA);
+        event[field] = value;
+        let event = keys.prober.sign_document("fact-event", &event).unwrap();
+        let sent = company.ask(
+            "facts-a",
+            "POST",
+            "/facts",
+            &[],
+            Some(approved(&keys.prober, &event)),
+        );
+        assert_eq!(
+            (&sent["status"], &sent["code"]),
+            (&json!(403), &json!("PERSONAL_TAINT_BLOCKED")),
+            "{what}: {sent}"
+        );
+    }
+    assert_eq!(said_by_anyone(&company), 0);
+}
+
 fn said_by_anyone(company: &Company) -> usize {
     said(company, "facts-a").len()
 }

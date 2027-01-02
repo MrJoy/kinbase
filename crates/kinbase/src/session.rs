@@ -4769,7 +4769,7 @@ fn build_destination_event(
 
 /// The destination event for a candidate, signed by `key` at `now`.
 /// `company_authority` is the registered identity of `key`, if any.
-fn signed_destination_event(
+pub(crate) fn signed_destination_event(
     store: crate::StoreKind,
     repository_uuid: &str,
     record: &Value,

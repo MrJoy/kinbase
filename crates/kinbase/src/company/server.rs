@@ -1190,16 +1190,38 @@ fn contributions(
 }
 
 /// Whether any text in a signed document is hard-blocking material. The keys
-/// and signatures that sign it are not text anyone wrote.
+/// and signatures that sign it are not text anyone wrote, and neither is the
+/// candidate id that the CLI gives as an event's evidence.
 fn carries_hard_block(document: &Value) -> bool {
     match document {
         Value::String(text) => crate::scanner::hard_blocked(text),
         Value::Array(items) => items.iter().any(carries_hard_block),
-        Value::Object(fields) => fields.iter().any(|(name, value)| {
-            !matches!(name.as_str(), "signer" | "signature") && carries_hard_block(value)
+        Value::Object(fields) => fields.iter().any(|(name, value)| match name.as_str() {
+            "signer" | "signature" => false,
+            "evidence_refs" => match value.as_array() {
+                Some(refs) => refs
+                    .iter()
+                    .any(|reference| !is_candidate_id(reference) && carries_hard_block(reference)),
+                None => carries_hard_block(value),
+            },
+            _ => carries_hard_block(value),
         }),
         _ => false,
     }
+}
+
+/// Exactly `cand_` and a SHA-256 digest in lowercase hex, which says nothing of
+/// the session it was made in.
+fn is_candidate_id(reference: &Value) -> bool {
+    reference
+        .as_str()
+        .and_then(|text| text.strip_prefix("cand_"))
+        .is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
 }
 
 /// A relaxation as this reader may see it: whole when it reads the relaxation's

@@ -166,6 +166,10 @@ Notable changes to Kinbase. Dates are UTC.
   `human`; it is known by how it opens together with the `[factory-message:…]`
   marker it ends with, so a person who quotes a marker is still heard.
 
+- Company takes what the CLI sends for a steward to review. It refused every one with
+  `PERSONAL_TAINT_BLOCKED`, because it read the candidate id in `evidence_refs` as a
+  private id. A whole candidate id there is now let through. Any other private id or
+  secret is still refused, as is a candidate id in any other field.
 - A prompt given to a headless `claude -p` run is no longer recorded as the
   person's. A program that calls Claude Code this way (an interview tool's
   briefing, a health check) had each sentence of its prompt admitted as the

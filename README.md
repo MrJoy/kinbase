@@ -148,8 +148,9 @@ matches its pin.
   - The question reaches `kinbase recall`, and then `kin ask`, on standard
     input, never on a command line.
   - The recall receipt lists each processor (provider, model, account digest,
-    retention) and the SHA-256 of the question and team statements Kinbase
-    handed Kindex.
+    retention). Its `sent_sha256` hashes the exact question bytes, followed
+    when context is present by one LF and the exact context file bytes. The
+    file separates team items with LF and adds no trailing separator.
 - A hand-off that fails keeps the journal record and is reported (a warning on
   stderr in text mode, `personal_kindex.error` in JSON).
 - Kindex keeps the graph in `personal-kindex/` under the Personal root, a
@@ -161,12 +162,15 @@ matches its pin.
   under it, mode 0600; what an interrupted run left is removed at the next
   hand-off or recall.
 - With `kindex_team_knowledge = true`, in a certified repository, recall also
-  makes a read-only projection for the question and passes its released
-  statements to the same processors (it is off by default). The projection
-  raises no question to an owner and logs nothing. A withheld projection passes
-  no shared statement, only a note that team guidance is pending; a released
-  statement keeps its role, kind, store, standing, provenance and governed
-  paths, and a stale authority snapshot is stated.
+  makes a read-only projection for the question and passes its nonblank
+  released statements to the same processors (it is off by default). The
+  projection raises no question to an owner and logs nothing. Each statement
+  passed counts as a team fact and keeps its original UTF-8 text, including
+  whitespace, along with its role, kind, store, standing, provenance and
+  governed paths. A stale authority snapshot is stated. An empty or withheld
+  selection, or one with only blank statements, reports `no_guidance` and zero
+  team facts. Kindex receives the caution “Kinbase has no team guidance to give
+  for this question. Don't treat that as permission.”
 - Kindex runs under the classifier's executable rules (absolute path, owner,
   mode, directory chain, pinned SHA-256).
 

@@ -142,6 +142,10 @@ pub struct SourceScan {
     /// origin still matches is not retired: leaving the window is not
     /// leaving the source.
     pub present_elsewhere: BTreeMap<String, String>,
+    /// For a source that does not say what it left out: the identities it
+    /// states are withdrawn. There a missing record is not a withdrawal, so
+    /// only these retire one, and a link to a missing record stands.
+    pub withdrawn: Option<BTreeSet<String>>,
     /// Where the next page of a windowed source starts, when there is one.
     pub next_checkpoint: Option<String>,
     /// For host transcripts: what this scan saw, and when it began, so a
@@ -197,11 +201,15 @@ fn limit(message: &str) -> ContractError {
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>, ContractError> {
+    read_bounded_to(path, MAX_FILE_BYTES)
+}
+
+fn read_bounded_to(path: &Path, limit: usize) -> Result<Vec<u8>, ContractError> {
     let metadata = std::fs::metadata(path).map_err(io_error)?;
-    if metadata.len() as usize > MAX_FILE_BYTES {
+    if metadata.len() as usize > limit {
         return Err(ContractError::new(
             "LIMIT_EXCEEDED",
-            format!("source file exceeds the {MAX_FILE_BYTES}-byte bound"),
+            format!("source file exceeds the {limit}-byte bound"),
             "Split the source into bounded adapter batches.",
             false,
             crate::error::ExitCode::Refused,
@@ -411,6 +419,12 @@ pub(crate) fn source_files(source: &Path) -> Result<Vec<PathBuf>, ContractError>
 // codex_jsonl / claude_jsonl
 // --------------------------------------------------------------------------
 
+/// What Claude Code calls a `claude -p` run, in each transcript line's
+/// `entrypoint` and in the `CLAUDE_CODE_ENTRYPOINT` its hooks inherit. The
+/// prompt is an argument of the program that started the run, and nothing in
+/// it says a person wrote it.
+pub(crate) const HEADLESS_ENTRYPOINT: &str = "sdk-cli";
+
 /// A transcript line the host's harness wrote into the user's turn, not the
 /// person. Claude Code marks some outright: `isMeta`, `isCompactSummary`.
 /// Current transcripts also name each turn's `origin`, and that answer is
@@ -418,6 +432,7 @@ pub(crate) fn source_files(source: &Path) -> Result<Vec<PathBuf>, ContractError>
 /// other kind (a task notification, a peer's hand-back) is the harness's. The
 /// exception is a message Chiron's Factory typed into the terminal, which is
 /// stamped `human` too.
+/// A headless run's lines carry no `origin`; their `entrypoint` says so.
 /// Older transcripts carry no `origin`, so their text is judged by its frame.
 pub(crate) fn harness_line(map: &Map<String, Value>, statement: Option<&str>) -> bool {
     let flagged = |key| map.get(key) == Some(&Value::Bool(true));
@@ -433,6 +448,9 @@ pub(crate) fn harness_line(map: &Map<String, Value>, statement: Option<&str>) ->
         .and_then(Value::as_str)
     {
         return kind != "human";
+    }
+    if map.get("entrypoint").and_then(Value::as_str) == Some(HEADLESS_ENTRYPOINT) {
+        return true;
     }
     statement.is_some_and(crate::classify::is_harness_turn)
 }
@@ -2552,8 +2570,39 @@ fn export_time(map: &Map<String, Value>) -> Option<String> {
 }
 
 // --------------------------------------------------------------------------
-// kindex: SQLite exports (nodes and edges) or a `.kin/` event tree
+// kindex: what Kindex exports, or a `.kin/` event tree
 // --------------------------------------------------------------------------
+
+/// How to get what this adapter reads. Kindex's database is Kindex's: its
+/// columns change with it, and only Kindex can say what they mean.
+const KINDEX_EXPORT_REMEDY: &str = "Run `kin export --audience team --format jsonl > kindex-export.jsonl` in the repository and ingest that file.";
+
+/// One node as Kindex exported it.
+#[derive(PartialEq)]
+struct KindexNode {
+    id: String,
+    node_type: Option<String>,
+    title: Option<String>,
+    content: Option<String>,
+    metadata: Map<String, Value>,
+    asserted_at: Option<String>,
+}
+
+/// The one table of the file `kin kinbase submit` hands over, in order.
+const KINDEX_SUBMISSION_COLUMNS: [&str; 9] = [
+    "id",
+    "type",
+    "title",
+    "content",
+    "extra",
+    "created_at",
+    "prov_source",
+    "status",
+    "audience",
+];
+
+/// What Kindex writes in `prov_source` for an observation an agent submits.
+const KINDEX_SUBMISSION_SOURCE: &str = "agent:kindex-submit";
 
 fn sqlite_files(source: &Path) -> Result<Vec<PathBuf>, ContractError> {
     Ok(source_files(source)?
@@ -2566,263 +2615,792 @@ fn sqlite_files(source: &Path) -> Result<Vec<PathBuf>, ContractError> {
         .collect())
 }
 
-pub fn is_kindex_sqlite_source(source: &Path) -> bool {
+/// True for the directory a repository carries its shared knowledge in.
+pub fn is_kin_directory(source: &Path) -> bool {
+    source.is_dir()
+        && source
+            .canonicalize()
+            .is_ok_and(|path| path.file_name().is_some_and(|name| name == ".kin"))
+}
+
+/// True when the source is an export for this adapter, not signed events.
+pub fn is_kindex_export_source(source: &Path) -> bool {
+    // A database under `.kin/local/` is Kindex's own and is never looked at.
+    if is_kin_directory(source) {
+        return false;
+    }
+    if source.is_file() {
+        match read_bounded_to(source, MAX_DIRECTORY_BYTES) {
+            Ok(bytes) if !matches!(kindex_records(&bytes), Ok(None)) => return true,
+            // No signed event is this large, so this adapter's bound is the
+            // one to report.
+            Err(error) if error.code == "LIMIT_EXCEEDED" => return true,
+            _ => {}
+        }
+    }
     sqlite_files(source)
         .map(|files| !files.is_empty())
         .unwrap_or(false)
 }
 
-/// Column names present on a Kindex `nodes` table.
-///
-/// Kindex has shipped more than one shape and Kinbase must read whichever is in
-/// front of it, so the adapter asks rather than assumes.
-fn kindex_columns(connection: &rusqlite::Connection) -> std::collections::BTreeSet<String> {
-    let mut names = std::collections::BTreeSet::new();
-    if let Ok(mut statement) = connection.prepare("PRAGMA table_info(nodes)") {
-        if let Ok(mut rows) = statement.query([]) {
-            while let Ok(Some(row)) = rows.next() {
-                if let Ok(name) = row.get::<_, String>(1) {
-                    names.insert(name);
-                }
+/// The records of a `kin export` document (a JSON array, or one object a
+/// line); None when the bytes are some other document. One bad record refuses
+/// the whole export: what that record said is unknown, and it may have been a
+/// withdrawal. A record that does not say whether it stands and who it is for
+/// is a bad one.
+fn kindex_records(bytes: &[u8]) -> Result<Option<Vec<Map<String, Value>>>, ContractError> {
+    let partial = || {
+        ContractError::refused(
+            "CONFIG_INVARIANT",
+            "the Kindex export has a record that cannot be read",
+            KINDEX_EXPORT_REMEDY,
+        )
+    };
+    let is_node = |value: &Value| {
+        let text = |key| value.get(key).and_then(Value::as_str).unwrap_or_default();
+        !text("id").is_empty() && !text("type").is_empty() && value["edges"].is_array()
+    };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Ok(None);
+    };
+    let text = text.trim_start_matches('\u{feff}').trim();
+    let values: Vec<Value> = if text.starts_with('[') {
+        serde_json::from_str(text).map_err(|_| partial())?
+    } else {
+        let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+        let first = lines
+            .next()
+            .and_then(|line| serde_json::from_str(line).ok());
+        let Some(first) = first.filter(is_node) else {
+            return Ok(None);
+        };
+        std::iter::once(Ok(first))
+            .chain(lines.map(serde_json::from_str))
+            .collect::<Result<_, _>>()
+            .map_err(|_| partial())?
+    };
+    if values.first().is_some_and(|value| !is_node(value)) {
+        return Ok(None);
+    }
+    let says_where_it_stands = |value: &Value| {
+        value["status"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty())
+            && matches!(
+                value["audience"].as_str(),
+                Some("private" | "team" | "org" | "public")
+            )
+    };
+    if !values
+        .iter()
+        .all(|value| is_node(value) && says_where_it_stands(value))
+    {
+        return Err(partial());
+    }
+    Ok(Some(
+        values
+            .into_iter()
+            .filter_map(|value| match value {
+                Value::Object(map) => Some(map),
+                _ => None,
+            })
+            .collect(),
+    ))
+}
+
+/// Read one `kin export` document. Kindex says who a node is for and whether
+/// it stands. This adapter feeds the Codebase store, which ships with the
+/// repository, so it takes only standing nodes meant for the team or the public,
+/// not those marked for the organization. A node is withdrawn only when Kindex
+/// says here that it no longer stands, or is no longer for this store. A status
+/// this adapter does not know says neither, so that node stays as it was.
+fn read_kindex_export(
+    scan: &mut SourceScan,
+    records: Vec<Map<String, Value>>,
+    nodes: &mut Vec<KindexNode>,
+    edges: &mut Vec<(String, String, String)>,
+) {
+    let mut withdrawn = BTreeSet::new();
+    for record in records {
+        let text = |key: &str| record.get(key).and_then(Value::as_str).map(str::to_owned);
+        let id = text("id").unwrap_or_default();
+        match text("status").as_deref() {
+            Some("active" | "open-question") => {}
+            Some("archived" | "deprecated" | "superseded") => {
+                scan.skip("kindex: node is not active");
+                withdrawn.insert(id);
+                continue;
+            }
+            _ => {
+                scan.skip("kindex: node status is not one this adapter knows");
+                continue;
+            }
+        }
+        if !matches!(text("audience").as_deref(), Some("team") | Some("public")) {
+            scan.skip("kindex: audience is not team or public");
+            withdrawn.insert(id);
+            continue;
+        }
+        for edge in record["edges"].as_array().into_iter().flatten() {
+            match (edge["to"].as_str(), edge["type"].as_str()) {
+                (Some(to), Some(kind)) => edges.push((id.clone(), to.to_owned(), kind.to_owned())),
+                _ => scan.skip("kindex: edge names no target or type"),
+            }
+        }
+        nodes.push(KindexNode {
+            node_type: text("type"),
+            title: text("title"),
+            content: text("content"),
+            metadata: record
+                .get("extra")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default(),
+            // `created_at` is the exporting machine's local time with no
+            // offset, so it dates nothing here unless Kindex states one.
+            asserted_at: ["asserted_at", "created_at"]
+                .into_iter()
+                .filter_map(text)
+                .find_map(|value| crate::time::normalize_foreign_time(&value)),
+            id,
+        });
+    }
+    // The export names neither its audience nor how many nodes it left out.
+    scan.withdrawn = Some(withdrawn);
+}
+
+/// Read the observation `kin kinbase submit` wrote for Kinbase, or None when
+/// the file is something else. Kindex makes this file to hand it over, with that
+/// one row and nothing from its own database, which has many more tables.
+fn read_kindex_submission(
+    connection: &rusqlite::Connection,
+) -> rusqlite::Result<Option<(KindexNode, String, String)>> {
+    let names = |sql: &str| -> rusqlite::Result<Vec<String>> {
+        connection
+            .prepare(sql)?
+            .query_map([], |row| row.get(0))?
+            .collect()
+    };
+    // `table_xinfo` also lists the generated columns that `table_info` hides.
+    if names("SELECT type || ' ' || name FROM sqlite_schema WHERE type != 'index'")?
+        != ["table nodes"]
+        || names("SELECT name FROM pragma_table_xinfo('nodes') ORDER BY cid")?
+            != KINDEX_SUBMISSION_COLUMNS
+    {
+        return Ok(None);
+    }
+    let mut statement = connection.prepare(
+        "SELECT id, type, title, content, extra, prov_source, status, audience FROM nodes",
+    )?;
+    let mut rows = statement.query([])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    // Kindex always leaves `extra` empty, so a file that fills it in isn't its own.
+    if row.get::<_, Option<String>>(5)?.as_deref() != Some(KINDEX_SUBMISSION_SOURCE)
+        || row.get_ref(4)?.as_blob().ok() != Some(b"{}".as_slice())
+    {
+        return Ok(None);
+    }
+    let node = KindexNode {
+        id: row.get(0)?,
+        node_type: row.get(1)?,
+        title: row.get(2)?,
+        content: row.get(3)?,
+        metadata: Map::new(),
+        asserted_at: None,
+    };
+    let (status, audience) = (row.get(6)?, row.get(7)?);
+    Ok(rows.next()?.is_none().then_some((node, status, audience)))
+}
+
+/// Read one SQLite export: `nodes(id, node_type, title, content, payload,
+/// created_at)` and `edges(src, dst, relationship, reason)`, or one submitted
+/// observation. Anything else is a Kindex database, which belongs to Kindex and
+/// is refused.
+fn read_kindex_sqlite(
+    scan: &mut SourceScan,
+    path: &Path,
+    nodes: &mut Vec<KindexNode>,
+    edges: &mut Vec<(String, String, String)>,
+) -> Result<(), ContractError> {
+    let connection =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| {
+                ContractError::refused(
+                    "CONFIG_INVARIANT",
+                    format!("Kindex export is unreadable: {error}"),
+                    KINDEX_EXPORT_REMEDY,
+                )
+            })?;
+    let not_an_export = |_| {
+        ContractError::refused(
+            "CONFIG_INVARIANT",
+            "the source is a Kindex database, not a Kindex export",
+            KINDEX_EXPORT_REMEDY,
+        )
+    };
+    let unreadable = |error: rusqlite::Error| {
+        ContractError::invariant(format!("Kindex export cannot be read: {error}"))
+    };
+    if let Some((node, status, audience)) =
+        read_kindex_submission(&connection).map_err(not_an_export)?
+    {
+        if !matches!(status.as_str(), "active" | "open-question") {
+            scan.skip("kindex: node is not active");
+        } else if !matches!(audience.as_str(), "team" | "public") {
+            scan.skip("kindex: audience is not team or public");
+        } else {
+            nodes.push(node);
+        }
+        return Ok(());
+    }
+    let mut statement = connection
+        .prepare("SELECT id, node_type, title, content, payload, created_at FROM nodes")
+        .map_err(not_an_export)?;
+    let mut rows = statement.query([]).map_err(unreadable)?;
+    while let Some(row) = rows.next().map_err(unreadable)? {
+        let payload: Vec<u8> = row.get(4).unwrap_or_default();
+        nodes.push(KindexNode {
+            id: row.get(0).map_err(unreadable)?,
+            node_type: row.get(1).ok(),
+            title: row.get(2).ok(),
+            content: row.get(3).ok(),
+            metadata: serde_json::from_slice(&payload).unwrap_or_default(),
+            asserted_at: time_string(row.get::<_, String>(5).ok().as_deref()),
+        });
+    }
+    let mut statement = connection
+        .prepare("SELECT src, dst, relationship FROM edges")
+        .map_err(not_an_export)?;
+    let mut rows = statement.query([]).map_err(unreadable)?;
+    while let Some(row) = rows.next().map_err(unreadable)? {
+        edges.push((
+            row.get(0).map_err(unreadable)?,
+            row.get(1).map_err(unreadable)?,
+            row.get(2).unwrap_or_default(),
+        ));
+    }
+    Ok(())
+}
+
+/// The notes in one `.kin/` file: `knowledge.json` (Kindex's older form, an
+/// object of records), or a `.jsonl` file, which people and agents also write by
+/// hand. None when a line cannot be read, because it may have been any note.
+fn kin_records(path: &Path, bytes: &[u8]) -> Option<Vec<Map<String, Value>>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let objects = |values: Vec<Value>| {
+        values
+            .into_iter()
+            .map(|value| value.as_object().cloned())
+            .collect()
+    };
+    if path
+        .extension()
+        .is_some_and(|extension| extension == "jsonl")
+    {
+        let lines = text.split('\n').filter(|line| !line.trim().is_empty());
+        return objects(
+            lines
+                .map(serde_json::from_str)
+                .collect::<Result<_, _>>()
+                .ok()?,
+        );
+    }
+    let document: Value = serde_json::from_str(text).ok()?;
+    objects(document["records"].as_object()?.values().cloned().collect())
+}
+
+/// One version of a note, as one line or record of a `.kin/` file states it.
+struct KinNote {
+    file: PathBuf,
+    node: KindexNode,
+    links: Vec<(String, String)>,
+    /// Why this version is not to be taken, when it is the one that stands.
+    closed: Option<&'static str>,
+}
+
+impl KinNote {
+    /// When this version was written, and whether that time states its offset.
+    /// Kindex states none, so only times of the same sort can be ordered.
+    fn written(&self) -> Option<(bool, chrono::NaiveDateTime)> {
+        let text = self.node.metadata.get("updated_at")?.as_str()?;
+        if let Ok(time) = chrono::DateTime::parse_from_rfc3339(text) {
+            return Some((true, time.naive_utc()));
+        }
+        Some((false, text.parse().ok()?))
+    }
+}
+
+/// One note in a `.kin/` file, or why it is not one. A note a person or an agent
+/// wrote by hand may have no ID, so its file and title name it.
+fn kin_note(file: &Path, unit: &str, record: Map<String, Value>) -> Result<KinNote, &'static str> {
+    let text = |key: &str| {
+        record
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned)
+    };
+    let title = text("title");
+    if title.is_none() && text("content").is_none() {
+        return Err("kindex: record is not a note");
+    }
+    let id = match (text("id"), &title) {
+        (Some(id), _) => id,
+        (None, Some(title)) => format!("{unit}#{title}"),
+        (None, None) => return Err("kindex: note has neither an ID nor a title"),
+    };
+    let mut closed = None;
+    if !matches!(text("audience").as_deref(), Some("team" | "public")) {
+        closed = Some("kindex: audience is not team or public");
+    } else if !matches!(
+        text("status").as_deref(),
+        None | Some("active" | "open-question")
+    ) {
+        closed = Some("kindex: node is not active");
+    }
+    let mut metadata = record.clone();
+    for key in ["id", "type", "title", "content"] {
+        metadata.remove(key);
+    }
+    if let Some(end) = record
+        .get("verification")
+        .and_then(|value| value["invalid_at"].as_str())
+    {
+        if let Some(end) = crate::time::normalize_foreign_time(end) {
+            metadata.insert("effective_until".to_owned(), json!(end));
+        } else {
+            closed = closed.or(Some(
+                "kindex: note stopped holding at a time that cannot be read",
+            ));
+        }
+    }
+    let links = record
+        .get("connections")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|edge| {
+            Some((
+                edge["target"].as_str()?.to_owned(),
+                edge["type"].as_str()?.to_owned(),
+            ))
+        })
+        .collect();
+    Ok(KinNote {
+        file: file.to_path_buf(),
+        node: KindexNode {
+            node_type: text("type"),
+            title,
+            content: text("content"),
+            metadata,
+            asserted_at: text("updated_at")
+                .and_then(|value| crate::time::normalize_foreign_time(&value)),
+            id,
+        },
+        links,
+        closed,
+    })
+}
+
+/// Read what a repository's `.kin/` says besides signed events: Kindex's shared
+/// notes, the Markdown and JSONL notes beside them, and the snapshots it
+/// generates from the code. Only files Git tracks count, because those are what
+/// the repository shares. Everything under `.kin/local/` and the other
+/// directories stays unread, and no file is changed.
+fn scan_kin_directory(source: &Path, repo: &Repository) -> Result<SourceScan, ContractError> {
+    let mut scan = SourceScan::default();
+    // `-s` puts each name after a tab, so no name loses its own spaces, and a
+    // file in an unfinished merge is listed more than once.
+    let listed = crate::codebase::git(source, &["ls-files", "-s", "-z", "--", "."])?;
+    let tracked: BTreeSet<&str> = listed
+        .split('\0')
+        .filter_map(|entry| Some(entry.split_once('\t')?.1))
+        .collect();
+    let regular =
+        |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file());
+    // Markdown and snapshots carry no audience of their own, so they are taken
+    // only when the directory's settings, themselves in Git, name one.
+    let mut shared = false;
+    if tracked.contains("config") {
+        let path = source.join("config");
+        let settings = regular(&path)
+            .then(|| read_bounded(&path).ok())
+            .flatten()
+            .and_then(|bytes| String::from_utf8(bytes).ok());
+        if let Some(text) = settings {
+            let audiences: Vec<&str> = text
+                .lines()
+                .filter_map(|line| line.split('#').next()?.strip_prefix("audience:"))
+                .map(|value| value.trim().trim_matches(['"', '\'']))
+                .collect();
+            shared = !audiences.is_empty()
+                && audiences
+                    .iter()
+                    .all(|audience| matches!(*audience, "team" | "public"));
+        } else {
+            scan.skip("kindex: .kin/config cannot be read");
+            scan.withdrawn = Some(BTreeSet::new());
+        }
+    }
+    let mut notes: Vec<KinNote> = Vec::new();
+    for name in tracked.into_iter().filter(|name| !name.contains('/')) {
+        let path = source.join(name);
+        // `config` and `kinbase.toml` are settings, and dotfiles are Git's.
+        if name.starts_with('.') || matches!(name, "config" | "kinbase.toml") {
+            continue;
+        }
+        let snapshot = matches!(name, "index.json" | "code-map.json");
+        let markdown = name.ends_with(".md");
+        if !(snapshot || markdown || name == "knowledge.json" || name.ends_with(".jsonl")) {
+            scan.skip("kindex: file is not one this adapter reads");
+            continue;
+        }
+        let unit = relative_to(&repo.root, &path);
+        // Git still lists it, so its notes were not removed: they are only out
+        // of reach, behind a link, missing from this working tree or unreadable.
+        let read = regular(&path).then(|| read_bounded(&path).ok()).flatten();
+        let Some(bytes) = read else {
+            scan.skip(format!("kindex: {unit} cannot be read"));
+            scan.withdrawn = Some(BTreeSet::new());
+            continue;
+        };
+        check_budget(&mut scan, bytes.len())?;
+        if snapshot || markdown {
+            if !shared {
+                scan.skip("kindex: audience is not team or public");
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let title = text
+                .lines()
+                .find_map(|line| line.strip_prefix("# "))
+                .unwrap_or(name)
+                .trim()
+                .to_owned();
+            let content = if markdown {
+                text.trim().to_owned()
+            } else {
+                // The code is what these are made from, and this product reads
+                // it itself. So a snapshot is one observation, not one a module.
+                let nodes = serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .and_then(|value| value["nodes"].as_array().map(Vec::len));
+                let Some(nodes) = nodes else {
+                    scan.skip(format!("kindex: {unit} cannot be read"));
+                    scan.withdrawn = Some(BTreeSet::new());
+                    continue;
+                };
+                format!("Kindex's snapshot {unit} lists {nodes} parts of this repository.")
+            };
+            scan.unit_ids.insert(unit.clone());
+            let digest = json!({"sha256": sha256_bytes(&bytes)});
+            notes.push(KinNote {
+                file: path,
+                node: KindexNode {
+                    id: unit,
+                    node_type: None,
+                    title: Some(title),
+                    content: Some(content),
+                    metadata: digest.as_object().cloned().unwrap_or_default(),
+                    asserted_at: None,
+                },
+                links: Vec::new(),
+                closed: None,
+            });
+            continue;
+        }
+        scan.unit_ids.insert(unit.clone());
+        let Some(records) = kin_records(&path, &bytes) else {
+            // What this file held is unknown, so nothing is withdrawn for
+            // being missing until it can be read again.
+            scan.skip(format!("kindex: {unit} cannot be read"));
+            scan.withdrawn = Some(BTreeSet::new());
+            continue;
+        };
+        for record in records {
+            match kin_note(&path, &unit, record) {
+                Ok(note) => notes.push(note),
+                Err(reason) => scan.skip(reason),
             }
         }
     }
-    names
+    let untracked = crate::codebase::git(
+        source,
+        &["ls-files", "-z", "--others", "--exclude-standard", "--", "."],
+    )?;
+    for _ in untracked
+        .split('\0')
+        .filter(|name| !name.is_empty() && !name.contains('/') && !name.starts_with('.'))
+    {
+        scan.skip("kindex: file is not in Git");
+    }
+    // A shared file keeps every version of a note that was published to it.
+    // The latest stands, even when it says that the note is closed. Two that
+    // cannot be ordered disagree, and are both kept.
+    let mut latest: BTreeMap<(String, bool), chrono::NaiveDateTime> = BTreeMap::new();
+    for note in &notes {
+        if let Some((zoned, time)) = note.written() {
+            let known = latest.entry((note.node.id.clone(), zoned)).or_insert(time);
+            *known = time.max(*known);
+        }
+    }
+    let mut versions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut kept: Vec<(PathBuf, KindexNode)> = Vec::new();
+    let mut edges: Vec<(String, String, String)> = Vec::new();
+    for note in notes {
+        if note
+            .written()
+            .is_some_and(|(zoned, time)| time < latest[&(note.node.id.clone(), zoned)])
+        {
+            scan.skip("kindex: an earlier version of a note");
+            continue;
+        }
+        if let Some(reason) = note.closed {
+            scan.skip(reason);
+            continue;
+        }
+        let mut node = note.node;
+        let body = json!([node.node_type, node.title, node.content, node.metadata]);
+        let digest = sha256_bytes(&crate::json::canonical_bytes(&body));
+        let known = versions.entry(node.id.clone()).or_default();
+        let another = !known.is_empty();
+        if !known.insert(digest.clone()) {
+            continue;
+        }
+        if another {
+            let first = std::mem::take(&mut node.id);
+            node.id = format!("{first}#{}", &digest[..12]);
+            edges.push((node.id.clone(), first, "contradicts".to_owned()));
+        }
+        for (to, kind) in note.links {
+            edges.push((node.id.clone(), to, kind));
+        }
+        kept.push((note.file, node));
+    }
+    record_kindex_nodes(&mut scan, repo, kept, &edges);
+    Ok(scan)
+}
+
+/// The first instant a node is no longer live: the payload's own instant, or
+/// the end of the last day Kindex's `expires` names (its nodes hold through it).
+fn kindex_horizon(metadata: &Map<String, Value>) -> Option<String> {
+    let text = |key| metadata.get(key).and_then(Value::as_str);
+    time_string(text("effective_until")).or_else(|| {
+        chrono::NaiveDate::parse_from_str(text("expires")?, "%Y-%m-%d")
+            .ok()?
+            .succ_opt()
+            .map(|day| format!("{day}T00:00:00.000Z"))
+    })
 }
 
 fn scan_kindex(source: &Path, repo: &Repository) -> Result<SourceScan, ContractError> {
+    if is_kin_directory(source) {
+        return scan_kin_directory(source, repo);
+    }
     let mut scan = SourceScan::default();
-    let files = sqlite_files(source)?;
-    let mut nodes: BTreeMap<String, SourceRecord> = BTreeMap::new();
+    let mut exported: Vec<KindexNode> = Vec::new();
     let mut edges: Vec<(String, String, String)> = Vec::new();
-    for path in files {
-        let relpath = relative_to(&repo.root, &path);
-        scan.unit_ids.insert(relpath.clone());
-        let connection = rusqlite::Connection::open_with_flags(
-            &path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .map_err(|error| {
-            ContractError::refused(
-                "CONFIG_INVARIANT",
-                format!("Kindex export is unreadable: {error}"),
-                "Use a valid Kindex 0.36 SQLite export or signed `.kin/events` tree.",
-            )
-        })?;
-        // Kindex and Kinbase are the same family and must interoperate, so this
-        // reads the schema Kindex actually ships rather than an export format it
-        // never emitted. The columns were guessed once and never run against a real
-        // store: `node_type` and `payload` do not exist, and the query failed on
-        // every one of 87 populated Kindex databases in one deployment.
-        //
-        // Real Kindex carries more than Kinbase asked for, and the extra columns are
-        // exactly the ones this product needs: `prov_who` and `prov_source` are
-        // provenance, `status` is disposition, `audience` says who a node is for.
-        // The older export shape is still accepted so a genuine export keeps working.
-        let columns = kindex_columns(&connection);
-        let node_type_column = if columns.contains("type") {
-            "type"
+    let sqlite = sqlite_files(source)?;
+    let mut exports = 0usize;
+    let mut export = source.to_path_buf();
+    for path in &sqlite {
+        let (known, linked) = (exported.len(), edges.len());
+        read_kindex_sqlite(&mut scan, path, &mut exported, &mut edges)?;
+        scan.unit_ids.insert(relative_to(&repo.root, path));
+        // A backup copy says the same thing twice, so it is the same export.
+        let copy = exports == 1
+            && exported[..known] == exported[known..]
+            && edges[..linked] == edges[linked..];
+        if copy {
+            exported.truncate(known);
+            edges.truncate(linked);
         } else {
-            "node_type"
-        };
-        let payload_column = if columns.contains("extra") {
-            "extra"
-        } else {
-            "payload"
-        };
-        let provenance_column = if columns.contains("prov_source") {
-            "prov_source"
-        } else if columns.contains("prov_who") {
-            "prov_who"
-        } else {
-            "NULL"
-        };
-        let status_column = if columns.contains("status") {
-            "status"
-        } else {
-            "NULL"
-        };
-        let audience_column = if columns.contains("audience") {
-            "audience"
-        } else {
-            "NULL"
-        };
-        let query = format!(
-            "SELECT id, {node_type_column}, title, content, {payload_column}, created_at, \
-             {provenance_column}, {status_column}, {audience_column} FROM nodes"
-        );
-        let mut statement = connection.prepare(&query).map_err(|error| {
-            ContractError::refused(
-                "CONFIG_INVARIANT",
-                format!("Kindex nodes table is unavailable: {error}"),
-                "Use a Kindex store or a 0.36 SQLite export.",
-            )
-        })?;
-        let mut rows = statement.query([]).map_err(|error| {
-            ContractError::invariant(format!("Kindex nodes cannot be read: {error}"))
-        })?;
-        while let Some(row) = rows
-            .next()
-            .map_err(|error| ContractError::invariant(error.to_string()))?
-        {
-            let id: String = row.get(0).unwrap_or_default();
-            let node_type: Option<String> = row.get(1).ok();
-            let title: Option<String> = row.get(2).ok();
-            let content: Option<String> = row.get(3).ok();
-            let payload: Option<Vec<u8>> = row.get(4).ok();
-            let created_at: Option<String> = row.get(5).ok();
-            let kindex_provenance: Option<String> = row.get(6).ok();
-            let kindex_status: Option<String> = row.get(7).ok();
-            let kindex_audience: Option<String> = row.get(8).ok();
-            // Kindex says who a node is for and whether it stands. This adapter
-            // feeds the Codebase store, which ships with the repository, so it
-            // takes only standing nodes meant for the team or the public. The
-            // older export shape has neither column and keeps its behaviour.
-            if let Some(status) = kindex_status.as_deref() {
-                if !matches!(status, "active" | "open-question") {
-                    scan.skip("kindex: node is not active");
-                    continue;
-                }
-            }
-            if let Some(audience) = kindex_audience.as_deref() {
-                if !matches!(audience, "team" | "public") {
-                    scan.skip("kindex: audience is not team or public");
-                    continue;
-                }
-            }
-            let payload_text = payload
-                .as_ref()
-                .map(|bytes| String::from_utf8_lossy(bytes).trim().to_owned())
-                .unwrap_or_default();
-            let metadata: Map<String, Value> = serde_json::from_str::<Value>(&payload_text)
-                .ok()
-                .and_then(|value| value.as_object().cloned())
-                .unwrap_or_default();
-            let statement_text = content
-                .filter(|value| !value.trim().is_empty())
-                .or_else(|| title.clone().filter(|value| !value.trim().is_empty()))
-                .unwrap_or_else(|| format!("Kindex node {id}"));
-            let mut record = SourceRecord::new(&id, &relpath);
-            record.logical_key = format!("kindex:{id}");
-            record.statement = statement_text.clone();
-            // Kindex records who put a node there. Honour it rather than defaulting
-            // everything to `unknown`: a node a person wrote is human evidence, and a
-            // node an agent captured during a session is not, which is the same
-            // distinction Kinbase draws everywhere else.
-            record.provenance = match kindex_provenance.as_deref().map(str::to_lowercase) {
-                Some(ref who)
-                    if ["claude", "codex", "agent", "gpt", "copilot", "cursor"]
-                        .iter()
-                        .any(|marker| who.contains(marker)) =>
-                {
-                    "ai_generated".to_owned()
-                }
-                Some(ref who) if who.contains("transcript") => "transcript".to_owned(),
-                Some(ref who) if !who.trim().is_empty() => "human".to_owned(),
-                _ => "unknown".to_owned(),
-            };
-            record.atom_kind = match node_type.as_deref() {
-                Some("decision") => "decision",
-                Some("constraint") => "constraint",
-                Some("question") => "question",
-                Some("rationale") => "rationale",
-                _ => "claim",
-            }
-            .to_owned();
-            record.disposition = metadata
-                .get("disposition")
-                .and_then(Value::as_str)
-                .unwrap_or("accepted")
-                .to_owned();
-            record.content = crate::json::canonical_bytes(&json!({
-                "id": id, "node_type": node_type, "title": title, "content": statement_text,
-                "payload": metadata
-            }));
-            record.confidence = 8_000;
-            record.asserted_at = time_string(created_at.as_deref());
-            record.effective_until = metadata
-                .get("effective_until")
-                .and_then(Value::as_str)
-                .and_then(|value| time_string(Some(value)));
-            record.parents = metadata
-                .get("supersedes")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            record.origin = repo.origin_trust(&path);
-            record
-                .attributes
-                .insert("node_type".to_owned(), json!(node_type));
-            record
-                .attributes
-                .insert("payload".to_owned(), Value::Object(metadata));
-            nodes.entry(id).or_insert(record);
-        }
-        if let Ok(mut edge_statement) =
-            connection.prepare("SELECT src, dst, relationship, reason FROM edges")
-        {
-            if let Ok(mut rows) = edge_statement.query([]) {
-                while let Ok(Some(row)) = rows.next() {
-                    let src: String = row.get(0).unwrap_or_default();
-                    let dst: String = row.get(1).unwrap_or_default();
-                    let relationship: Option<String> = row.get(2).ok();
-                    edges.push((
-                        src,
-                        dst,
-                        relationship.unwrap_or_else(|| "relates-to".to_owned()),
-                    ));
-                }
-            }
+            exports += 1;
+            export.clone_from(path);
         }
     }
-    for (src, dst, relationship) in edges {
-        match relationship.as_str() {
-            "supersedes" => {
-                if let Some(record) = nodes.get_mut(&src) {
-                    if !record.parents.contains(&dst) {
-                        record.parents.push(dst.clone());
-                    }
-                }
-                if let Some(target) = nodes.get_mut(&dst) {
-                    target
-                        .attributes
-                        .insert("superseded_by".to_owned(), json!(src));
-                }
+    for path in source_files(source)? {
+        if sqlite.contains(&path) {
+            continue;
+        }
+        // One export file holds a whole graph and cannot be split, so it has
+        // the bound a directory has.
+        let bytes = read_bounded_to(&path, MAX_DIRECTORY_BYTES).map_err(|mut error| {
+            if error.code == "LIMIT_EXCEEDED" {
+                error.remediation = "Export fewer notes: archive what no longer stands, then run `kin export` again.".to_owned();
             }
-            "contradicts" => {
-                for (a, b) in [(&src, &dst), (&dst, &src)] {
-                    if let Some(record) = nodes.get_mut(a) {
-                        let mut list = record
-                            .attributes
-                            .get("contradicts")
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
-                        list.push(json!(b));
-                        record
-                            .attributes
-                            .insert("contradicts".to_owned(), Value::Array(list));
-                    }
-                }
+            error
+        })?;
+        check_budget(&mut scan, bytes.len())?;
+        let Some(records) = kindex_records(&bytes)? else {
+            scan.skip("kindex: file is not a Kindex export");
+            continue;
+        };
+        exports += 1;
+        scan.unit_ids.insert(relative_to(&repo.root, &path));
+        read_kindex_export(&mut scan, records, &mut exported, &mut edges);
+        export = path;
+    }
+    // Neither format says which notes it left out, so none is withdrawn for
+    // being missing.
+    scan.withdrawn.get_or_insert_with(BTreeSet::new);
+    // An export carries no time of its own, so two of them cannot be ordered
+    // and a note the newer one dropped would stand on the older one's word.
+    if exports > 1 {
+        return Err(ContractError::refused(
+            "CONFIG_INVARIANT",
+            format!("the source holds {exports} Kindex exports"),
+            "Ingest one export file by its own path.",
+        ));
+    }
+    let exported = exported
+        .into_iter()
+        .map(|node| (export.clone(), node))
+        .collect();
+    record_kindex_nodes(&mut scan, repo, exported, &edges);
+    if scan.records.is_empty() && scan.withdrawn.as_ref().is_none_or(BTreeSet::is_empty) {
+        return Err(ContractError::refused(
+            "CONFIG_INVARIANT",
+            "Kindex export contains no nodes this repository can take",
+            KINDEX_EXPORT_REMEDY,
+        )
+        .with_detail(json!({"skipped_source_records": scan.skipped})));
+    }
+    Ok(scan)
+}
+
+/// Turn Kindex's nodes, each with the file it came from, into records, and
+/// mark what replaced or contradicts what.
+fn record_kindex_nodes(
+    scan: &mut SourceScan,
+    repo: &Repository,
+    exported: Vec<(PathBuf, KindexNode)>,
+    edges: &[(String, String, String)],
+) {
+    let mut nodes: BTreeMap<String, SourceRecord> = BTreeMap::new();
+    // `supersedes` as the node itself states it, which has one direction.
+    let mut stated: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut origins: BTreeMap<PathBuf, String> = BTreeMap::new();
+    for (file, node) in exported {
+        let KindexNode {
+            id,
+            node_type,
+            title,
+            content,
+            metadata,
+            ..
+        } = node;
+        if nodes.contains_key(&id) {
+            scan.skip("kindex: node id is repeated");
+            continue;
+        }
+        let statement_text = content
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| title.clone().filter(|value| !value.trim().is_empty()))
+            .unwrap_or_else(|| format!("Kindex node {id}"));
+        // `provenance` stays `unknown`. Kindex records the name a node was
+        // saved under and where its text came from, never whether a person or
+        // an agent wrote it. Reading an author out of those fields credited
+        // agents' notes to people, at a person's standing.
+        let mut record = SourceRecord::new(&id, relative_to(&repo.root, &file));
+        record.logical_key = format!("kindex:{id}");
+        record.statement = statement_text.clone();
+        record.atom_kind = match node_type.as_deref() {
+            Some("decision") => "decision",
+            Some("constraint") => "constraint",
+            Some("question") => "question",
+            Some("rationale") => "rationale",
+            _ => "claim",
+        }
+        .to_owned();
+        record.disposition = metadata
+            .get("disposition")
+            .and_then(Value::as_str)
+            .unwrap_or("accepted")
+            .to_owned();
+        record.content = crate::json::canonical_bytes(&json!({
+            "id": id, "node_type": node_type, "title": title, "content": statement_text,
+            "payload": metadata
+        }));
+        // The export may be larger than one source body; no note in it may be.
+        if record.content.len() > MAX_FILE_BYTES {
+            scan.skip("kindex: note is over the 1 MiB source bound");
+            continue;
+        }
+        record.confidence = 8_000;
+        record.asserted_at = node.asserted_at;
+        record.effective_until = kindex_horizon(&metadata);
+        match metadata.get("supersedes") {
+            Some(Value::String(old)) => {
+                stated.insert((id.clone(), old.clone()));
+            }
+            Some(Value::Array(items)) => {
+                record.parents = items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
             }
             _ => {}
         }
+        record.origin = origins
+            .entry(file)
+            .or_insert_with_key(|file| repo.origin_trust(file))
+            .clone();
+        record
+            .attributes
+            .insert("node_type".to_owned(), json!(node_type));
+        record
+            .attributes
+            .insert("payload".to_owned(), Value::Object(metadata));
+        nodes.insert(id, record);
+    }
+    let linked: BTreeSet<(String, String)> = edges
+        .iter()
+        .filter(|edge| edge.2 == "supersedes")
+        .map(|(src, dst, _)| (src.clone(), dst.clone()))
+        .collect();
+    for pair in linked.union(&stated) {
+        let (src, dst) = pair;
+        let reverse = (dst.clone(), src.clone());
+        // Kindex stores most links both ways under one type. Which node
+        // replaced the other is then known only if one of them states it.
+        if !stated.contains(pair) && (stated.contains(&reverse) || linked.contains(&reverse)) {
+            if !stated.contains(&reverse) && src < dst {
+                scan.skip("kindex: supersedes link runs both ways");
+            }
+            continue;
+        }
+        if let Some(record) = nodes.get_mut(src) {
+            if !record.parents.contains(dst) {
+                record.parents.push(dst.clone());
+            }
+        }
+        if let Some(target) = nodes.get_mut(dst) {
+            target
+                .attributes
+                .insert("superseded_by".to_owned(), json!(src));
+        }
+    }
+    let conflicts: BTreeSet<(&String, &String)> = edges
+        .iter()
+        .filter(|edge| edge.2 == "contradicts")
+        .flat_map(|(src, dst, _)| [(src, dst), (dst, src)])
+        .collect();
+    for (node, other) in conflicts {
+        if let Some(record) = nodes.get_mut(node) {
+            let list = record
+                .attributes
+                .entry("contradicts")
+                .or_insert_with(|| json!([]));
+            if let Some(list) = list.as_array_mut() {
+                list.push(json!(other));
+            }
+        }
     }
     scan.records = nodes.into_values().collect();
-    if scan.records.is_empty() {
-        return Err(ContractError::refused(
-            "CONFIG_INVARIANT",
-            "Kindex export contains no nodes",
-            "Use a valid Kindex 0.36 SQLite export.",
-        ));
-    }
-    Ok(scan)
 }
 
 // --------------------------------------------------------------------------
@@ -3079,7 +3657,7 @@ pub struct DerivedView {
 
 pub fn store_for(source_kind: &str) -> &'static str {
     match source_kind {
-        "codex_jsonl" | "claude_jsonl" => "personal",
+        "codex_jsonl" | "claude_jsonl" | "grok_jsonl" => "personal",
         "authority_answer" => "company",
         _ => "codebase",
     }
@@ -3512,7 +4090,9 @@ pub fn derive(observations: &[Observation], trust: &TrustFacts, as_of: &str) -> 
         });
         let source_kind = rows[0].source_kind.clone();
         match source_kind.as_str() {
-            "codex_jsonl" | "claude_jsonl" => derive_personal(&mut builder, &key, &rows),
+            "codex_jsonl" | "claude_jsonl" | "grok_jsonl" => {
+                derive_personal(&mut builder, &key, &rows)
+            }
             "repo_code" | "docs_adr" => derive_repository_file(&mut builder, &key, &rows),
             "repo_tests" | "runtime_evidence" => derive_ordered(&mut builder, &key, &rows),
             "git_history" => derive_git(&mut builder, &key, &rows),

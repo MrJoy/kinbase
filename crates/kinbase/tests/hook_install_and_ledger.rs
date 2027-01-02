@@ -36,6 +36,7 @@ fn plan(home: &Path, bin: &Path, host: &str, cwd: &Path) -> Value {
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_STATE_HOME", home.join(".state"))
         .env("PATH", path)
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .env_remove("KINBASE_COMPANY_URL")
         .output_alone()
         .expect("run hooks plan");
@@ -211,6 +212,45 @@ fn codex_plan_keeps_foreign_handlers_and_replaces_only_its_own() {
 }
 
 #[test]
+fn grok_plan_writes_a_hook_file_of_its_own() {
+    let temp = TempDir::new().expect("tempdir");
+    let home = temp.path().join("home");
+    let bin = temp.path().join("bin");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).expect("repo");
+    fake_host(&bin, "grok", "grok 1.0.122 (6601fc1d2a9d)");
+    let first = plan(&home, &bin, "grok", &repo);
+    assert_eq!(first["files"][0]["path"], ".grok/hooks/kinbase.json");
+    let document: Value = serde_json::from_str(&planned_content(&first)).expect("planned hooks");
+    for event in [
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PreCompact",
+        "Stop",
+        "SessionEnd",
+    ] {
+        assert_eq!(own(&commands(&document, event), "grok", event), 1, "{event}");
+        // Unsaid, Grok Build stops the hook after five seconds.
+        assert_eq!(document["hooks"][event][0]["hooks"][0]["timeout"], 60, "{event}");
+    }
+
+    let file = home.join(".grok/hooks/kinbase.json");
+    fs::create_dir_all(file.parent().expect("parent")).expect("hooks dir");
+    let mut kept = document.clone();
+    kept["hooks"]["Stop"]
+        .as_array_mut()
+        .expect("Stop")
+        .insert(0, json!({"hooks": [{"type": "command", "command": "/usr/local/bin/stop.sh"}]}));
+    fs::write(&file, kept.to_string()).expect("apply plan with a handler of the user's");
+    let second = plan(&home, &bin, "grok", &repo);
+    let document: Value = serde_json::from_str(&planned_content(&second)).expect("planned hooks");
+    let stop = commands(&document, "Stop");
+    assert!(stop.contains(&"/usr/local/bin/stop.sh".to_owned()), "{stop:?}");
+    assert_eq!(own(&stop, "grok", "Stop"), 1, "{stop:?}");
+}
+
+#[test]
 fn codex_plan_writes_hooks_json_when_the_user_keeps_one() {
     let temp = TempDir::new().expect("tempdir");
     let home = temp.path().join("home");
@@ -351,6 +391,7 @@ fn status_survives_a_poisoned_query_log_and_signals_the_skip() {
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &config_home)
         .env("XDG_STATE_HOME", home.join(".state"))
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .env_remove("KINBASE_COMPANY_URL")
         .output_alone()
         .expect("run status");
@@ -452,6 +493,7 @@ fn dispatch_host(
         .env("HOME", &world.home)
         .env("XDG_CONFIG_HOME", &world.config_home)
         .env("XDG_STATE_HOME", world.home.join(".state"))
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .env_remove("KINBASE_COMPANY_URL")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -908,6 +950,7 @@ fn plan_refuses_a_host_outside_the_configured_range() {
                     std::env::var("PATH").unwrap_or_default()
                 ),
             )
+            .env_remove("CLAUDE_CODE_ENTRYPOINT")
             .env_remove("KINBASE_COMPANY_URL")
             .output_alone()
             .expect("run hooks plan")
@@ -1025,6 +1068,7 @@ fn session_end_does_not_read_the_checkpoint_ledger() {
         .env("HOME", &world.home)
         .env("XDG_CONFIG_HOME", &world.config_home)
         .env("XDG_STATE_HOME", world.home.join(".state"))
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .env_remove("KINBASE_COMPANY_URL")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())

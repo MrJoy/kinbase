@@ -65,6 +65,10 @@ struct PendingMeta {
     attempts: u32,
     #[serde(default)]
     worker_pid: Option<u32>,
+    /// More than one hook may bring this prompt: once it is settled, a
+    /// receipt keeps a late one from queueing it again.
+    #[serde(default)]
+    once: bool,
 }
 
 pub fn pending_observations_dir() -> std::path::PathBuf {
@@ -85,6 +89,20 @@ fn working_path(directory: &Path, token: &str) -> std::path::PathBuf {
 
 fn meta_path(directory: &Path, token: &str) -> std::path::PathBuf {
     directory.join(format!("{token}.meta.json"))
+}
+
+fn done_path(directory: &Path, token: &str) -> std::path::PathBuf {
+    directory.join(format!("{token}.done"))
+}
+
+/// Held while a prompt is queued, claimed, settled or put back, so that none
+/// of them acts on what another is halfway through. Never held while a prompt
+/// is classified.
+fn lock_queue(directory: &Path) -> Result<std::fs::File, ContractError> {
+    crate::paths::lock_file(
+        &directory.with_file_name(".queue.lock"),
+        "prompt queue lock",
+    )
 }
 
 fn token_of(path: &Path) -> Option<String> {
@@ -112,6 +130,37 @@ fn remove_pending(directory: &Path, token: &str) {
     let _ = std::fs::remove_file(queued_path(directory, token));
     let _ = std::fs::remove_file(working_path(directory, token));
     let _ = std::fs::remove_file(meta_path(directory, token));
+}
+
+/// The prompt is dealt with: recorded, or given up. The receipt, which holds
+/// nothing, comes first, so no hook finds neither it nor the prompt. It only
+/// ever appears whole, and the prompt goes once it is on disk; until then the
+/// prompt stays, for a later sweep to settle. Called with the queue held.
+fn settle_prompt(directory: &Path, token: &str, once: bool) -> Result<(), ContractError> {
+    let done = done_path(directory, token);
+    if once {
+        if !done.exists() {
+            let staged = directory.join(format!("{token}.done.tmp"));
+            let _ = std::fs::remove_file(&staged);
+            write_new_private_file(&staged, b"")?;
+            std::fs::rename(&staged, &done).map_err(io_error)?;
+        }
+        std::fs::File::open(directory)
+            .and_then(|directory| directory.sync_all())
+            .map_err(io_error)?;
+    }
+    remove_pending(directory, token);
+    Ok(())
+}
+
+/// Whether the prompt was dealt with by a process that ended before it had
+/// removed all of it; what is left goes now.
+fn already_settled(directory: &Path, token: &str) -> bool {
+    let settled = done_path(directory, token).exists();
+    if settled {
+        let _ = settle_prompt(directory, token, true);
+    }
+    settled
 }
 
 fn process_alive(pid: u32) -> bool {
@@ -148,6 +197,19 @@ pub fn queue_hook_observation(
     if crate::lifecycle::harness_line(map, prompt) {
         return Ok(None);
     }
+    // Nor is the prompt of a headless `claude -p` run. The hook input doesn't
+    // say it is one; the environment Claude Code gives its hooks does.
+    if host == "claude"
+        && std::env::var("CLAUDE_CODE_ENTRYPOINT")
+            .is_ok_and(|value| value == crate::lifecycle::HEADLESS_ENTRYPOINT)
+    {
+        return Ok(None);
+    }
+    // Nor is what Grok Build's agent asks a subagent: it names the kind of
+    // subagent with the prompt.
+    if host == "grok" && map.contains_key("subagentType") {
+        return Ok(None);
+    }
     let (Some(session), Some(prompt)) = (session, prompt) else {
         return record_hook_observation_as(host, map, None, repo);
     };
@@ -175,16 +237,30 @@ pub fn queue_hook_observation(
         "role": "user",
         "text": prompt,
         "observed_at": observed_at,
-        "source_kind": if host == "claude" { "claude_jsonl" } else { "codex_jsonl" }
+        "source_kind": source_kind_of_host(host)
     });
     let directory = pending_observations_dir();
     crate::paths::ensure_private_dir(&directory, "pending observations")?;
     sweep_pending(&directory);
-    let token: String = crate::crypto::random_token()
+    let mut token: String = crate::crypto::random_token()
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .take(24)
         .collect();
+    // Grok Build also runs the hooks in Claude Code's settings, so both of
+    // Kinbase's bring it the same prompt: the one that comes second leaves it
+    // to the worker that has it or had it, and it is classified once.
+    let mut queue_lock = None;
+    if host == "grok" {
+        token = sha256_text(&format!("{session}\0{event_id}"))[..24].to_owned();
+        queue_lock = Some(lock_queue(&directory)?);
+        if queued_path(&directory, &token).exists()
+            || working_path(&directory, &token).exists()
+            || done_path(&directory, &token).exists()
+        {
+            return Ok(Some(event_id));
+        }
+    }
     let event = queued_path(&directory, &token);
     let mut line = crate::json::jcs_text(&record);
     line.push('\n');
@@ -200,16 +276,22 @@ pub fn queue_hook_observation(
             spawned_at: now,
             attempts: 0,
             worker_pid: None,
+            once: host == "grok",
         },
     )?;
     write_new_private_file(&event, line.as_bytes())?;
+    drop(queue_lock);
     if spawn_observe_worker(session, &event, repo) {
         return Ok(Some(event_id));
     }
-    remove_pending(&directory, &token);
+    // The prompt stays queued until this is recorded, and after it if it
+    // can't be settled: worked again, it is not recorded twice.
     let mut fallback = map.clone();
     fallback.insert("id".to_owned(), Value::String(event_id));
-    record_hook_observation_as(host, &fallback, Some(session), repo)
+    let recorded = record_hook_observation_as(host, &fallback, Some(session), repo)?;
+    let _ = lock_queue(&directory)
+        .and_then(|_queue_lock| settle_prompt(&directory, &token, host == "grok"));
+    Ok(recorded)
 }
 
 fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<(), ContractError> {
@@ -280,6 +362,10 @@ pub fn claim_pending(event: &Path) -> Option<PendingClaim> {
         return None;
     }
     let directory = event.parent()?.to_path_buf();
+    let _queue_lock = lock_queue(&directory).ok()?;
+    if already_settled(&directory, &token) {
+        return None;
+    }
     std::fs::rename(event, working_path(&directory, &token)).ok()?;
     if let Some(mut meta) = read_meta(&directory, &token) {
         meta.worker_pid = Some(std::process::id());
@@ -290,12 +376,24 @@ pub fn claim_pending(event: &Path) -> Option<PendingClaim> {
 
 /// Settle a claimed prompt: removed once its observation is recorded; after
 /// a failure it is queued again for a later attempt, up to the bound, then
-/// dropped with an audit record (which never carries the prompt).
-pub fn finish_pending(claim: PendingClaim, failure: Option<&ContractError>) {
+/// dropped with an audit record (which never carries the prompt). If the
+/// queue can't be held or the receipt written, the prompt is left as it is:
+/// this worker ends, and a later sweep takes the prompt for a lost worker's.
+pub fn finish_pending(
+    claim: PendingClaim,
+    failure: Option<&ContractError>,
+) -> Result<(), ContractError> {
     let PendingClaim { directory, token } = claim;
+    let _queue_lock = lock_queue(&directory)?;
     match failure {
-        None => remove_pending(&directory, &token),
-        Some(error) => record_failed_attempt(&directory, &token, &error.code),
+        None => {
+            let once = read_meta(&directory, &token).is_none_or(|meta| meta.once);
+            settle_prompt(&directory, &token, once)
+        }
+        Some(error) => {
+            record_failed_attempt(&directory, &token, &error.code);
+            Ok(())
+        }
     }
 }
 
@@ -307,7 +405,9 @@ fn record_failed_attempt(directory: &Path, token: &str, code: &str) {
     meta.attempts += 1;
     meta.worker_pid = None;
     if meta.attempts >= PENDING_MAX_ATTEMPTS {
-        remove_pending(directory, token);
+        if settle_prompt(directory, token, meta.once).is_err() {
+            return;
+        }
         if let Ok(private) = crate::private::PrivateStore::open_core() {
             let _ = private.audit(
                 "pending-observation-dropped",
@@ -361,13 +461,37 @@ fn pending_entries(directory: &Path) -> Vec<(String, PendingMeta)> {
 /// Drop prompts past retention, requeue ones whose worker died, and restart
 /// ones no worker has taken.
 fn sweep_pending(directory: &Path) {
-    for (token, mut meta) in pending_entries(directory) {
-        let working = working_path(directory, &token).exists();
+    use std::os::unix::fs::MetadataExt;
+    remove_old_receipts(directory);
+    for (token, _) in pending_entries(directory) {
+        // What was listed may have moved on since: look again with the queue
+        // held.
+        let Ok(queue_lock) = lock_queue(directory) else {
+            return;
+        };
+        if already_settled(directory, &token) {
+            continue;
+        }
+        let Some(mut meta) = read_meta(directory, &token) else {
+            continue;
+        };
+        let taken = std::fs::symlink_metadata(working_path(directory, &token));
+        let working = taken.is_ok();
         if working && meta.worker_pid.is_some_and(process_alive) {
             continue;
         }
+        // An older Kinbase's worker writes its id after it takes the prompt,
+        // without holding the queue: one with no id yet is dead only if it
+        // took the prompt (the rename, which sets this time) a while ago.
+        if meta.worker_pid.is_none()
+            && taken.is_ok_and(|taken| {
+                chrono::Utc::now().timestamp() - taken.ctime() <= PENDING_STALE_SECONDS
+            })
+        {
+            continue;
+        }
         if seconds_since(&meta.queued_at) > PENDING_RETENTION_SECONDS {
-            remove_pending(directory, &token);
+            let _ = settle_prompt(directory, &token, meta.once);
             continue;
         }
         if working {
@@ -378,12 +502,32 @@ fn sweep_pending(directory: &Path) {
         if seconds_since(&meta.spawned_at) > PENDING_STALE_SECONDS {
             meta.spawned_at = now_rfc3339_millis();
             if write_meta(directory, &token, &meta).is_ok() {
+                drop(queue_lock);
                 spawn_observe_worker(
                     &meta.session,
                     &queued_path(directory, &token),
                     Path::new(&meta.repo),
                 );
             }
+        }
+    }
+}
+
+/// A receipt is kept as long as a prompt may wait. The observation itself is
+/// recorded once however often the same event comes back.
+fn remove_old_receipts(directory: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.extension().is_some_and(|extension| extension == "done")
+            && entry.metadata().is_ok_and(|receipt| {
+                chrono::Utc::now().timestamp() - receipt.mtime() > PENDING_RETENTION_SECONDS
+            })
+        {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -449,12 +593,7 @@ fn record_hook_observation_as(
                 format!("{}\0{event_id}\0{digest}", session.unwrap_or("hook")).as_bytes()
             )
         ),
-        source_kind: if host == "claude" {
-            "claude_jsonl"
-        } else {
-            "codex_jsonl"
-        }
-        .to_owned(),
+        source_kind: source_kind_of_host(host).to_owned(),
         source_identity: session
             .map(|session| format!("session:{session}"))
             .unwrap_or_else(|| "hook:UserPromptSubmit".to_owned()),
@@ -898,17 +1037,27 @@ fn adopt_seen_prompt_ids(session: &str, records: &mut [Map<String, Value>]) {
     }
 }
 
-/// A host session token is caller-supplied and opaque.  Record it as active
-/// when it has not been seen before so Stop/SessionEnd can checkpoint it.
+/// The source kind of what a host's hooks report.
+fn source_kind_of_host(host: &str) -> &'static str {
+    match host {
+        "claude" => "claude_jsonl",
+        "grok" => "grok_jsonl",
+        _ => "codex_jsonl",
+    }
+}
+
 /// The host a session source kind comes from.
 fn host_of_source_kind(source_kind: &str) -> &'static str {
     match source_kind {
         "claude_jsonl" => "claude",
+        "grok_jsonl" => "grok",
         "codex_jsonl" => "codex",
         _ => "other",
     }
 }
 
+/// A host session token is caller-supplied and opaque.  Record it as active
+/// when it has not been seen before so Stop/SessionEnd can checkpoint it.
 fn ensure_session_record(session: &str, host: &str) -> Result<(), ContractError> {
     if personal_records("sessions.jsonl")
         .into_iter()
@@ -2535,6 +2684,7 @@ fn host_name(host: crate::HostKind) -> &'static str {
     match host {
         crate::HostKind::Codex => "codex",
         crate::HostKind::Claude => "claude",
+        crate::HostKind::Grok => "grok",
     }
 }
 
@@ -2627,6 +2777,49 @@ mod tests {
             (String::new(), 1)
         );
         assert_eq!(deidentify_statement(""), (String::new(), 0));
+    }
+}
+
+#[cfg(test)]
+mod pending_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn a_prompt_that_cannot_be_settled_stays() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let directory = temp.path().join("pending");
+        std::fs::create_dir(&directory).expect("pending");
+        let working = working_path(&directory, "prompt");
+        std::fs::write(&working, "{}").expect("prompt");
+        let meta = PendingMeta {
+            session: "host-session".into(),
+            repo: String::new(),
+            queued_at: now_rfc3339_millis(),
+            spawned_at: now_rfc3339_millis(),
+            attempts: 0,
+            worker_pid: Some(std::process::id()),
+            once: true,
+        };
+        write_meta(&directory, "prompt", &meta).expect("meta");
+        let finish = || {
+            let (directory, token) = (directory.clone(), "prompt".to_owned());
+            finish_pending(PendingClaim { directory, token }, None)
+        };
+        let done = done_path(&directory, "prompt");
+        // A directory where the lock or the receipt goes: neither opens.
+        for blocked in [
+            temp.path().join(".queue.lock"),
+            directory.join("prompt.done.tmp"),
+        ] {
+            let _ = std::fs::remove_file(&blocked);
+            std::fs::create_dir(&blocked).expect("block");
+            assert!(finish().is_err(), "{blocked:?}");
+            assert!(working.exists() && !done.exists(), "{blocked:?}");
+            assert!(read_meta(&directory, "prompt").is_some(), "{blocked:?}");
+            std::fs::remove_dir(&blocked).expect("unblock");
+        }
+        finish().expect("settled");
+        assert!(!working.exists() && done.exists());
     }
 }
 
@@ -2858,7 +3051,9 @@ fn merge_receipt(receipt: &mut Value, saga: &Value) {
 // journal (`.kin/local/journal/fanout/<candidate>/<transition>.json`) written
 // before its side effect and completed after it, so a restart replays or
 // rolls back from the journal; the admission lock serializes competing local
-// writers on one repository identity.
+// writers on one repository identity. A saga that reached `done` is listed in
+// `.kin/local/journal/fanout-finished`, so recovery, which runs on every
+// shared admission, reads markers only for the sagas still in flight.
 // ---------------------------------------------------------------------------
 
 const FANOUT_JOURNAL_SCHEMA: &str = "kinbase-fanout-journal/1";
@@ -3296,18 +3491,8 @@ fn commit_company(
         receipt_id,
     )?;
     // A terminal receipt is replayed as-is; a pending one is re-attempted.
-    if journal.is_complete("receipt") {
-        if let Some(marker) = journal.read("receipt") {
-            if matches!(
-                crate::json::get_str(&marker, "state"),
-                Some("committed") | Some("refused")
-            ) {
-                let summary = receipt_from_marker(&marker, receipt_id);
-                finalize_principal_receipt(base_receipt, &summary)?;
-                journal.finish()?;
-                return Ok(summary);
-            }
-        }
+    if let Some(summary) = replay_terminal_receipt(journal, receipt_id, base_receipt)? {
+        return Ok(summary);
     }
     // The Company destination runs its own transaction; the client sends
     // the event once per attempt and records the outcome it was given.
@@ -3394,6 +3579,17 @@ fn commit_company(
         }
     }
     let _generation = repository.admission_lock(repository_uuid)?;
+    // Company was asked without the lock, so the saga may have been settled
+    // meanwhile: `session abandon-fanout` refused it, or another admission
+    // wrote Company's answer. That receipt stands; writing this attempt's
+    // over it reopened an abandoned fan-out as pending. A commit is still
+    // recorded on it, because it is the only proof of what Company holds.
+    if state == "committed" {
+        confirm_abandoned_commit(journal, receipt_id, base_receipt, &attempt)?;
+    }
+    if let Some(summary) = replay_terminal_receipt(journal, receipt_id, base_receipt)? {
+        return Ok(summary);
+    }
     journal.begin("receipt", json!({}))?;
     let marker = journal.complete(
         "receipt",
@@ -3410,6 +3606,73 @@ fn commit_company(
         journal.finish()?;
     }
     Ok(summary)
+}
+
+/// Record on an abandoned fan-out that Company committed its event after all,
+/// from the answer `attempt` holds. The fan-out stays refused and finished;
+/// only what is known of Company changes. Does nothing to any other receipt.
+fn confirm_abandoned_commit(
+    journal: &FanoutJournal,
+    receipt_id: &str,
+    base_receipt: &Value,
+    attempt: &Value,
+) -> Result<(), ContractError> {
+    if !journal.is_complete("receipt") {
+        return Ok(());
+    }
+    let Some(mut settled) = journal
+        .read("receipt")
+        .and_then(|marker| marker.get("attempt").cloned())
+        .filter(|settled| {
+            crate::json::get_str(settled, "error_code") == Some(FANOUT_ABANDONED)
+                && crate::json::get_str(settled, "company_outcome") != Some("committed")
+        })
+    else {
+        return Ok(());
+    };
+    settled["company_outcome"] = Value::String("committed".to_owned());
+    settled["company_receipt"] = attempt
+        .get("company_receipt")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let marker = journal.complete("receipt", json!({"attempt": settled}))?;
+    // `finalize_principal_receipt` keeps one row per receipt state, and this
+    // one is already refused there, so the confirmation is its own row.
+    let mut receipt = base_receipt.clone();
+    merge_receipt(&mut receipt, &receipt_from_marker(&marker, receipt_id));
+    receipt["abandoned"] = Value::Bool(true);
+    crate::store::append_record_durable(
+        crate::StoreKind::Personal,
+        &repo()?,
+        "proposal-decisions.jsonl",
+        &receipt,
+    )?;
+    Ok(())
+}
+
+/// Finish a Company saga whose receipt marker is already terminal (committed
+/// or refused) with that receipt, and return it; `None` when it is not.
+fn replay_terminal_receipt(
+    journal: &FanoutJournal,
+    receipt_id: &str,
+    base_receipt: &Value,
+) -> Result<Option<Value>, ContractError> {
+    if !journal.is_complete("receipt") {
+        return Ok(None);
+    }
+    let Some(marker) = journal.read("receipt") else {
+        return Ok(None);
+    };
+    if !matches!(
+        crate::json::get_str(&marker, "state"),
+        Some("committed") | Some("refused")
+    ) {
+        return Ok(None);
+    }
+    let summary = receipt_from_marker(&marker, receipt_id);
+    finalize_principal_receipt(base_receipt, &summary)?;
+    journal.finish()?;
+    Ok(Some(summary))
 }
 
 /// The event with the admitting principal's approval of its exact bytes.
@@ -3784,6 +4047,88 @@ fn write_apology(
     Ok(unknown_id)
 }
 
+/// The list of candidates whose fan-out saga reached `done`, beside the
+/// `fanout/` journal root it describes.
+fn finished_fanouts_path(root: &Path) -> std::path::PathBuf {
+    root.with_file_name("fanout-finished")
+}
+
+/// The candidate ids `finished_fanouts_path` lists, one per line. A missing
+/// or unreadable list is empty, which only costs a `done.json` read per saga.
+fn finished_fanouts(root: &Path) -> std::collections::HashSet<String> {
+    std::fs::read(finished_fanouts_path(root))
+        .map(|bytes| {
+            bytes
+                .split(|byte| *byte == b'\n')
+                .filter_map(|line| std::str::from_utf8(line).ok())
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The fan-out journal directories under `root` whose saga has not reached
+/// `done`. Recovery runs on every shared admission, and reading each saga's
+/// `done.json` to find nothing to replay cost one open, read and strict parse
+/// per saga the repository ever admitted (thousands per Stop hook). A saga
+/// seen finished here is appended to the finished list, and later passes
+/// skip it by name.
+///
+/// The journal directories never move: an admission of the same candidate
+/// in another process (observe and Stop at once) holds its directory's path,
+/// and a saga moved out from under it read as unstarted and was journaled
+/// again in a fresh directory. `done` is terminal and nothing removes a
+/// journal, so a listed saga stays finished.
+fn in_flight_fanout_dirs(root: &Path) -> Result<Vec<std::path::PathBuf>, ContractError> {
+    let finished = finished_fanouts(root);
+    let mut in_flight = Vec::new();
+    let mut newly_finished = String::new();
+    for entry in
+        std::fs::read_dir(root).map_err(|error| ContractError::io("read fan-out journal", error))?
+    {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let dir = entry.path();
+        let Some(candidate_id) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if finished.contains(&candidate_id) || !dir.is_dir() {
+            continue;
+        }
+        let journal = FanoutJournal {
+            dir: dir.clone(),
+            candidate_id: candidate_id.clone(),
+            destination: String::new(),
+        };
+        if journal.is_done() {
+            newly_finished.push_str(&candidate_id);
+            newly_finished.push('\n');
+        } else {
+            in_flight.push(dir);
+        }
+    }
+    if !newly_finished.is_empty() {
+        // One unsynced append per pass. The list only saves reads: a lost or
+        // torn line names no directory, so that saga's `done.json` is read
+        // again and the id appended again, and a failed write must not fail
+        // the admission that is recovering.
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Ok(mut list) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(finished_fanouts_path(root))
+        {
+            let _ = list.write_all(newly_finished.as_bytes());
+        }
+    }
+    Ok(in_flight)
+}
+
 /// How many Company sagas one recovery pass retries, so an admission inside a
 /// host hook's budget is not spent draining a backlog.
 const COMPANY_RETRIES_PER_PASS: usize = 8;
@@ -3807,11 +4152,7 @@ fn recover_fanout_journal(
     let mut replayed = Vec::new();
     let mut company_retries = 0usize;
     let mut company_answering = true;
-    let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(&root)
-        .map_err(|error| ContractError::io("read fan-out journal", error))?
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.is_dir())
-        .collect();
+    let mut entries = in_flight_fanout_dirs(&root)?;
     entries.sort();
     // The candidate journal is read once per pass, and only if some fan-out
     // is unfinished: it used to be parsed in full for every journal directory,
@@ -3824,16 +4165,6 @@ fn recover_fanout_journal(
             .unwrap_or_default()
             .to_owned();
         if current_candidate == Some(candidate_id.as_str()) {
-            continue;
-        }
-        // Finished needs only the journal's own directory.
-        let finished = FanoutJournal {
-            dir: dir.clone(),
-            candidate_id: candidate_id.clone(),
-            destination: String::new(),
-        }
-        .is_done();
-        if finished {
             continue;
         }
         let candidates = candidates.get_or_insert_with(|| {
@@ -4024,9 +4355,16 @@ pub fn inflight_journal_state(repo_root: &Path) -> Value {
     let Ok(entries) = std::fs::read_dir(&root) else {
         return json!([]);
     };
+    // Status only reads the finished list; recovery is what extends it.
+    let finished = finished_fanouts(&root);
     for entry in entries.filter_map(Result::ok) {
         let dir = entry.path();
-        if !dir.is_dir() {
+        if !dir.is_dir()
+            || entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| finished.contains(name))
+        {
             continue;
         }
         let done = std::fs::read(dir.join("done.json"))
@@ -4065,6 +4403,235 @@ pub fn inflight_journal_state(repo_root: &Path) -> Value {
         }
     }
     json!(markers)
+}
+
+/// The receipt error an abandoned fan-out settles with.
+const FANOUT_ABANDONED: &str = "FANOUT_ABANDONED";
+
+/// Settle this repository's unfinished fan-outs to one Company destination as
+/// refused, so `recover_fanout_journal` stops retrying them on every
+/// admission. This is for an event the principal does not expect Company to
+/// commit -- one parked in its steward queue that no steward is going to
+/// admit -- and is the admitting principal's call, not Company's: the queued
+/// event stays where it is, and a later steward admission does not reopen the
+/// fan-out. The refusal says nothing about Company, which may have committed
+/// an earlier attempt or be answering one now, so the receipt records
+/// `company_outcome` as `unknown`; `confirm_abandoned_commit` changes that
+/// when a commit is seen.
+///
+/// Without `apply` it only reports what it would settle. `candidates` narrows
+/// it to those ids, and the report lists any that matched no unfinished
+/// fan-out; empty means every unfinished fan-out to `destination`.
+pub fn abandon_fanouts(
+    repo_root: &Path,
+    destination: &str,
+    candidates: &[String],
+    apply: bool,
+    json: bool,
+) -> Result<(), ContractError> {
+    // The bare label is the Company store too (`destination_store`); any
+    // other name only shares the prefix.
+    let company = destination == "company"
+        || destination
+            .strip_prefix("company:")
+            .is_some_and(|scope| !scope.is_empty());
+    if !company {
+        return Err(ContractError::refused(
+            "AUTHORITY_SCOPE_DENIED",
+            "only a Company fan-out can be abandoned",
+            "Name a company destination, e.g. company:<id>.",
+        ));
+    }
+    let repository = crate::codebase::Repository::discover(repo_root)?;
+    let repository_uuid = crate::repository::repository_id(repo_root)?;
+    let root = repository.local_dir().join("journal").join("fanout");
+    let mut entries: Vec<std::path::PathBuf> = match std::fs::read_dir(&root) {
+        Ok(entries) => entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.is_dir())
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(ContractError::io("read fan-out journal", error)),
+    };
+    entries.sort();
+    // Read once, as recovery does, and only if some fan-out is unfinished.
+    let mut records: Option<std::collections::HashMap<String, Value>> = None;
+    let mut settled = Vec::new();
+    let mut skipped = Vec::new();
+    for dir in entries {
+        let candidate_id = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        if !candidates.is_empty() && !candidates.contains(&candidate_id) {
+            continue;
+        }
+        let journal = FanoutJournal {
+            dir: dir.clone(),
+            candidate_id: candidate_id.clone(),
+            destination: destination.to_owned(),
+        };
+        if journal.is_done() {
+            continue;
+        }
+        let records = records.get_or_insert_with(|| {
+            let mut by_id = std::collections::HashMap::new();
+            for record in personal_records("candidates.jsonl") {
+                if let Some(id) = crate::json::get_str(&record, "candidate_id") {
+                    by_id.entry(id.to_owned()).or_insert(record);
+                }
+            }
+            by_id
+        });
+        let Some(record) = records.get(&candidate_id) else {
+            continue;
+        };
+        if crate::json::get_str(record, "destination") != Some(destination) {
+            continue;
+        }
+        // With `apply`, everything below is read under the admission lock a
+        // recovery commits under: a saga it committed or finished since the
+        // check above must not be overwritten to refused.
+        let _generation = if apply {
+            Some(repository.admission_lock(&repository_uuid)?)
+        } else {
+            None
+        };
+        if journal.is_done() {
+            continue;
+        }
+        // Recovery retries only a fan-out whose event bytes are bound in its
+        // nonce reservation, and leaves any other alone: nothing was sent to
+        // Company, there is no receipt id or digest to settle it under, and
+        // the journal may be an admission still on its way to the
+        // reservation. Abandon skips the same journals.
+        let Some(reservation) = journal
+            .read("nonce_reservation")
+            .filter(|marker| crate::json::get_str(marker, "event_canonical").is_some())
+        else {
+            skipped.push(json!({
+                "candidate_id": candidate_id,
+                "reason": "no event bytes are bound; Company was never sent it"
+            }));
+            continue;
+        };
+        let prior = journal.read("receipt");
+        // A terminal receipt is Company's answer; recovery replays it as-is.
+        let terminal = prior
+            .as_ref()
+            .and_then(|marker| crate::json::get_str(marker, "state"))
+            .filter(|state| matches!(*state, "committed" | "refused"));
+        if let (Some(state), true) = (terminal, journal.is_complete("receipt")) {
+            skipped.push(json!({
+                "candidate_id": candidate_id,
+                "reason": format!("its receipt is already {state}; recovery finishes it")
+            }));
+            continue;
+        }
+        let receipt_id = prior
+            .as_ref()
+            .and_then(|marker| crate::json::get_str(marker, "receipt_id"))
+            .or_else(|| crate::json::get_str(&reservation, "receipt_id"))
+            .unwrap_or_default()
+            .to_owned();
+        let payload_digest = crate::json::get_str(&reservation, "payload_digest")
+            .unwrap_or_default()
+            .to_owned();
+        let prior_state = prior
+            .as_ref()
+            .and_then(|marker| crate::json::get_str(marker, "state"))
+            .unwrap_or("none")
+            .to_owned();
+        if apply {
+            let attempt = json!({
+                "error_code": FANOUT_ABANDONED,
+                "error_message": "abandoned by the admitting principal; this does not show whether Company committed it",
+                "company_outcome": "unknown",
+                "retryable": false,
+                "abandoned_from": prior_state
+            });
+            let apology_ids = prior
+                .as_ref()
+                .and_then(|marker| marker.get("apology_ids").cloned())
+                .unwrap_or_else(|| json!([]));
+            let base_receipt = json!({
+                "candidate_id": candidate_id,
+                "destination": destination,
+                "decision": "admit",
+                "digest": payload_digest,
+                "decided_at": now_rfc3339_millis(),
+                "receipt_id": receipt_id,
+                "state": "pending",
+                "abandoned": true
+            });
+            journal.begin("receipt", json!({}))?;
+            let marker = journal.complete(
+                "receipt",
+                json!({
+                    "state": "refused",
+                    "attempt": attempt,
+                    "apology_ids": apology_ids,
+                    "receipt_id": receipt_id
+                }),
+            )?;
+            let summary = receipt_from_marker(&marker, &receipt_id);
+            finalize_principal_receipt(&base_receipt, &summary)?;
+            journal.finish()?;
+        }
+        settled.push(json!({
+            "candidate_id": candidate_id,
+            "receipt_id": receipt_id,
+            "prior_state": prior_state
+        }));
+    }
+    // A named id with no unfinished fan-out here (a typo, a finished saga,
+    // another destination's) is reported, never silently dropped.
+    let mut unmatched: Vec<&String> = Vec::new();
+    for candidate in candidates {
+        let settled_here = settled
+            .iter()
+            .chain(&skipped)
+            .any(|row| crate::json::get_str(row, "candidate_id") == Some(candidate.as_str()));
+        if !settled_here && !unmatched.contains(&candidate) {
+            unmatched.push(candidate);
+        }
+    }
+    let report = json!({
+        "status": if apply { "abandoned" } else { "dry-run" },
+        "destination": destination,
+        "fanouts": settled,
+        "skipped": skipped,
+        "unmatched": unmatched
+    });
+    if json {
+        println!("{}", serde_json::to_string(&report).unwrap_or_default());
+    } else {
+        let verb = if apply { "abandoned" } else { "would abandon" };
+        println!("{verb} {} fan-out(s) to {destination}", settled.len());
+        for row in &settled {
+            println!(
+                "  {} ({})",
+                crate::json::get_str(row, "candidate_id").unwrap_or_default(),
+                crate::json::get_str(row, "prior_state").unwrap_or_default()
+            );
+        }
+        for row in &skipped {
+            println!(
+                "skipped {}: {}",
+                crate::json::get_str(row, "candidate_id").unwrap_or_default(),
+                crate::json::get_str(row, "reason").unwrap_or_default()
+            );
+        }
+        if !unmatched.is_empty() {
+            let names: Vec<&str> = unmatched.iter().map(|id| id.as_str()).collect();
+            println!(
+                "no unfinished fan-out to {destination} for: {}",
+                names.join(", ")
+            );
+        }
+    }
+    Ok(())
 }
 
 /// This repository's apologies still awaiting reconcile/abandon (the orphans
@@ -5052,5 +5619,109 @@ mod saga_identity_tests {
             json!(crate::json::digest(&registered.to_value()))
         );
         assert_eq!(token["candidate_id"], "cand_1");
+    }
+}
+
+#[cfg(test)]
+mod fanout_finished_list_tests {
+    use super::{FanoutJournal, finished_fanouts, finished_fanouts_path, in_flight_fanout_dirs};
+    use serde_json::json;
+
+    fn repository(root: &std::path::Path) -> crate::codebase::Repository {
+        crate::codebase::Repository {
+            root: root.to_path_buf(),
+            kin: root.join(".kin"),
+            common_dir: root.join(".git"),
+            config: None,
+        }
+    }
+
+    fn journal(repository: &crate::codebase::Repository, candidate: &str) -> FanoutJournal {
+        FanoutJournal::open(repository, candidate, "codebase:test").expect("open journal")
+    }
+
+    fn fanout(repository: &crate::codebase::Repository) -> std::path::PathBuf {
+        repository.local_dir().join("journal").join("fanout")
+    }
+
+    #[test]
+    fn recovery_lists_unfinished_sagas_and_records_the_finished_ones() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let repository = repository(temp.path());
+        let finished = journal(&repository, "cand_finished");
+        finished
+            .complete("receipt", json!({}))
+            .expect("complete receipt");
+        finished.finish().expect("finish");
+        let open = journal(&repository, "cand_open");
+        open.begin("nonce_reservation", json!({}))
+            .expect("begin reservation");
+        let fanout = fanout(&repository);
+
+        let listed = in_flight_fanout_dirs(&fanout).expect("list");
+        assert_eq!(listed, vec![fanout.join("cand_open")]);
+        assert_eq!(
+            std::fs::read_to_string(finished_fanouts_path(&fanout)).expect("finished list"),
+            "cand_finished\n"
+        );
+        assert!(fanout.join("cand_finished").join("receipt.json").is_file());
+
+        // A later pass skips the listed saga by name, without reading its
+        // `done.json`, and appends nothing it already listed.
+        std::fs::write(
+            fanout.join("cand_finished").join("done.json"),
+            b"unreadable",
+        )
+        .expect("spoil done marker");
+        let listed = in_flight_fanout_dirs(&fanout).expect("list again");
+        assert_eq!(listed, vec![fanout.join("cand_open")]);
+        assert_eq!(
+            std::fs::read_to_string(finished_fanouts_path(&fanout)).expect("finished list"),
+            "cand_finished\n"
+        );
+    }
+
+    #[test]
+    fn a_writer_still_holding_a_finished_saga_keeps_its_markers() {
+        // observe and Stop can admit the same candidate at once. One finishes
+        // the saga and another admission's recovery runs while the second
+        // writer still holds its journal: the second writer must still see
+        // every marker, and its next write lands in the same directory.
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let repository = repository(temp.path());
+        let finisher = journal(&repository, "cand_shared");
+        let holder = journal(&repository, "cand_shared");
+        finisher
+            .complete("nonce_reservation", json!({}))
+            .expect("complete reservation");
+        finisher.finish().expect("finish");
+        let fanout = fanout(&repository);
+        in_flight_fanout_dirs(&fanout).expect("recovery pass");
+
+        assert!(holder.is_complete("nonce_reservation"));
+        assert!(holder.is_done());
+        holder.finish().expect("finish again");
+        let reopened = journal(&repository, "cand_shared");
+        assert!(reopened.is_complete("nonce_reservation"));
+        assert!(reopened.is_done());
+    }
+
+    #[test]
+    fn a_torn_finished_list_only_costs_a_reread() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let repository = repository(temp.path());
+        let finished = journal(&repository, "cand_finished");
+        finished.finish().expect("finish");
+        let fanout = fanout(&repository);
+        // Two appends that interleaved, and one cut short by a crash.
+        std::fs::write(finished_fanouts_path(&fanout), b"cand_acand_b\ncand_fini")
+            .expect("torn list");
+
+        assert!(in_flight_fanout_dirs(&fanout).expect("list").is_empty());
+        assert!(!finished_fanouts(&fanout).contains("cand_finished"));
+        // The cut-short line now runs into the appended id; the next pass
+        // reads that saga's `done.json` again and appends it once more.
+        assert!(in_flight_fanout_dirs(&fanout).expect("list").is_empty());
+        assert!(finished_fanouts(&fanout).contains("cand_finished"));
     }
 }

@@ -520,6 +520,32 @@ impl RepoContext {
         })
     }
 
+    /// [`Self::load`] online, with the instant to reduce at. An `as_of` that
+    /// follows the snapshot moves to the one this load stored, and trust is
+    /// resolved again there: what the newer snapshot brought was not yet in
+    /// effect at the older instant.
+    pub fn load_online(
+        launcher: Launcher,
+        repo_path: &Path,
+        as_of: &crate::time::AsOf,
+    ) -> Result<(Self, crate::time::AsOf), ContractError> {
+        let mut context = Self::load(launcher, repo_path, true, Some(&as_of.as_of))?;
+        if !as_of.follows_snapshot {
+            return Ok((context, as_of.clone()));
+        }
+        let latest = advance_as_of(&context.launcher, as_of);
+        if latest.as_of != as_of.as_of {
+            let trust = build_trust(&context.launcher, &context.repo, false, Some(&latest.as_of))?;
+            context.trust = TrustContext {
+                company_query_attempted: context.trust.company_query_attempted,
+                company_reachable: context.trust.company_reachable,
+                company_connect_seconds: context.trust.company_connect_seconds,
+                ..trust
+            };
+        }
+        Ok((context, latest))
+    }
+
     /// Every stored event, loaded and verified on first use. A context lives
     /// for one command, and no command writes events through it.
     pub fn load_events(&self) -> Result<&(Vec<LoadedEvent>, LoadCounts), ContractError> {
@@ -1680,6 +1706,19 @@ pub fn authority_snapshot_instant(launcher: &Launcher) -> Option<String> {
     cache.meta("issued_at")
 }
 
+/// The verified authority snapshot as the proof clock, for a profile where no
+/// `repo init` has recorded one yet. A machine that signed in to a Company
+/// store holds this proof already, so no installer has to write a clock into
+/// the private store on Kinbase's behalf.
+pub fn snapshot_clock(launcher: &Launcher) -> Option<crate::time::AsOf> {
+    let instant = authority_snapshot_instant(launcher)?;
+    Some(crate::time::AsOf {
+        as_of: crate::time::recorded_with_offset(&instant).ok()?,
+        as_of_source: "authority-snapshot:issued_at".to_owned(),
+        follows_snapshot: false,
+    })
+}
+
 /// A repository's recorded proof clock, advanced to the verified authority
 /// snapshot when that is later. Explicit `--as-of` values are left alone.
 pub fn advance_as_of(launcher: &Launcher, as_of: &crate::time::AsOf) -> crate::time::AsOf {
@@ -1711,6 +1750,9 @@ pub fn recorded_clock(launcher: &Launcher, repo: &Repository) -> Result<String, 
         .and_then(|text| crate::time::parse_rfc3339_millis(text.trim()).ok())
     {
         return Ok(crate::time::format_rfc3339_millis(value));
+    }
+    if let Some(clock) = snapshot_clock(launcher) {
+        return Ok(clock.as_of);
     }
     Err(ContractError::refused(
         "CONFIG_INVARIANT",
@@ -3216,7 +3258,7 @@ pub fn status(
     // is held for the whole report so it never straddles a writer's journal
     // transition (writers advance between reads, never under one).
     let _generation_read = Repository::shared_generation_lock(repo_path)?;
-    let context = RepoContext::load(launcher, repo_path, true, Some(&as_of.as_of))?;
+    let (context, as_of) = &RepoContext::load_online(launcher, repo_path, as_of)?;
     let (view, counts, references) = if context.repo.config.is_some() {
         context.current_view(&as_of.as_of, None)?
     } else {
@@ -3608,7 +3650,11 @@ pub fn status(
         }
         let verified = PublicKey::verify_document("fact-event", &document)
             .is_some_and(|key| steward_keys.contains(&key.to_hex()));
-        let steward = steward_keys.contains(signer) && verified;
+        // One shown without its text cannot be verified here. The snapshot that
+        // carries it is signed by the company root, which admits a relaxation
+        // only from a steward.
+        let withheld = relaxation.get("withheld") == Some(&Value::Bool(true));
+        let steward = withheld || (steward_keys.contains(signer) && verified);
         exceptions.push(json!({
             "signed_by": crate::json::get_str(relaxation, "authority_id").unwrap_or("company-steward"),
             "kind": "relaxation",
@@ -4713,7 +4759,7 @@ pub fn doctor(
         "company": {"configured": launcher.shared.company.is_some(), "url": launcher.shared.company.as_ref().map(|c| c.url.clone()), "env_endpoint_present": launcher.company_env_present},
         "codebase": {"initialized": repo.as_ref().is_some_and(|r| r.config.is_some())},
         "host": host,
-        "host_versions": {"codex": crate::hooks::host_version("codex", &launcher.shared.hosts), "claude": crate::hooks::host_version("claude", &launcher.shared.hosts), "supported_ranges": launcher.shared.hosts},
+        "host_versions": {"codex": crate::hooks::host_version("codex", &launcher.shared.hosts), "claude": crate::hooks::host_version("claude", &launcher.shared.hosts), "grok": crate::hooks::host_version("grok", &launcher.shared.hosts), "supported_ranges": launcher.shared.hosts},
         "hooks": hooks,
         "hooks_approval_required": hooks_approval_required,
         "sweep": sweep,
@@ -4760,7 +4806,7 @@ pub fn fsck(
     json_output: bool,
 ) -> Result<(), ContractError> {
     let started = std::time::Instant::now();
-    let context = RepoContext::load(launcher, repo_path, true, Some(&as_of.as_of))?;
+    let (context, as_of) = &RepoContext::load_online(launcher, repo_path, as_of)?;
     let repo = &context.repo;
     if repo.config.is_none() {
         let result = json!({"status": "unverified", "event_count": 0, "full": full, "reason": "repo-uninitialized", "as_of": as_of.as_of, "as_of_source": as_of.as_of_source, "admitted_paths": [], "foreign_paths": [], "unknowns": []});

@@ -67,6 +67,20 @@ fn latest_questions(repo: &Path) -> BTreeMap<String, Value> {
     latest
 }
 
+fn update_question(
+    repo: &Path,
+    question_id: &str,
+    update: impl FnOnce(Option<Value>) -> Result<Option<Value>, ContractError>,
+) -> Result<(), ContractError> {
+    crate::store::update_latest_record(
+        crate::StoreKind::Company,
+        repo,
+        "questions.jsonl",
+        |record| record.get("question_id").and_then(Value::as_str) == Some(question_id),
+        update,
+    )
+}
+
 fn find_question(question_id: &str) -> Result<Value, ContractError> {
     latest_questions(&repo()?)
         .into_values()
@@ -74,15 +88,17 @@ fn find_question(question_id: &str) -> Result<Value, ContractError> {
             record.get("question_id").and_then(Value::as_str) == Some(question_id)
                 || record.get("unknown_id").and_then(Value::as_str) == Some(question_id)
         })
-        .ok_or_else(|| {
-            ContractError::new(
-                "CONFIG_INVARIANT",
-                "question not found",
-                "Use a question ID returned by questions list.",
-                false,
-                ExitCode::Refused,
-            )
-        })
+        .ok_or_else(question_not_found)
+}
+
+fn question_not_found() -> ContractError {
+    ContractError::new(
+        "CONFIG_INVARIANT",
+        "question not found",
+        "Use a question ID returned by questions list.",
+        false,
+        ExitCode::Refused,
+    )
 }
 
 fn find_unknown_in(repo: &Path, question_id: &str) -> Result<Value, ContractError> {
@@ -382,15 +398,17 @@ pub(crate) fn ensure_question(
             unknown.unknown_id, decision, unknown.question
         ))[..40]
     );
-    let existing = latest_questions(repo).get(&question_id).cloned();
-    if let Some(existing) = &existing {
-        // A registry repair may supply the missing owner. Preserve answered
-        // questions and delivery state; only unresolved ownership is retried.
-        if existing.get("status").and_then(Value::as_str) != Some("awaiting_authority")
+    // A registry repair may supply the missing owner. Preserve answered
+    // questions and delivery state; only unresolved ownership is retried.
+    let keep_existing = |existing: &Value| {
+        existing.get("status").and_then(Value::as_str) != Some("awaiting_authority")
             || authority.is_null()
-        {
-            return Ok(Some(question_id));
-        }
+    };
+    if latest_questions(repo)
+        .get(&question_id)
+        .is_some_and(&keep_existing)
+    {
+        return Ok(Some(question_id));
     }
     if !company_records_with_repo(repo, "unknowns.jsonl")
         .iter()
@@ -407,7 +425,7 @@ pub(crate) fn ensure_question(
         "task_{}",
         &crate::hash::sha256_text(&format!("{question_id}\0{decision}"))[..32]
     );
-    let record = json!({
+    let mut record = json!({
         "schema": "kinbase-question/1",
         "question_id": question_id,
         "task_id": task_id,
@@ -430,11 +448,19 @@ pub(crate) fn ensure_question(
         "question_kind": question_kind,
         "channel": authority.get("channel").cloned().unwrap_or(Value::Null),
         "status": if authority.is_null() { "awaiting_authority" } else { "open" },
-        "created_at": existing.as_ref().and_then(|value| value.get("created_at")).cloned().unwrap_or_else(|| Value::String(now.clone())),
+        "created_at": now,
         "response_due_at": response_due_at,
         "expiry_policy": "block_dependent_decision"
     });
-    append_company(repo, "questions.jsonl", &record)?;
+    update_question(repo, &question_id, |existing| {
+        if existing.as_ref().is_some_and(keep_existing) {
+            return Ok(None);
+        }
+        if let Some(created_at) = existing.and_then(|value| value.get("created_at").cloned()) {
+            record["created_at"] = created_at;
+        }
+        Ok(Some(record))
+    })?;
     Ok(Some(question_id))
 }
 
@@ -473,9 +499,27 @@ fn persist_unknown(
     append_company(repo, "unknowns.jsonl", &event.to_value())
 }
 
+fn refuse_closed_question(question: &Value) -> Result<(), ContractError> {
+    if question.get("status").and_then(Value::as_str) == Some("closed") {
+        return Err(ContractError::new(
+            "CONFIG_INVARIANT",
+            "question is closed",
+            "Use questions status to inspect the recorded closure.",
+            false,
+            ExitCode::Refused,
+        ));
+    }
+    Ok(())
+}
+
 fn ask(question_id: &str, json: bool) -> Result<(), ContractError> {
     let repo = repo()?;
-    let mut question = find_question(question_id)?;
+    let question = find_question(question_id)?;
+    refuse_closed_question(&question)?;
+    let resolved_question_id = question
+        .get("question_id")
+        .and_then(Value::as_str)
+        .ok_or_else(question_not_found)?;
     let scope = question
         .get("scope")
         .and_then(Value::as_str)
@@ -485,18 +529,24 @@ fn ask(question_id: &str, json: bool) -> Result<(), ContractError> {
         .and_then(Value::as_str)
         .unwrap_or("general");
     let authority = active_authority_with_repo(&repo, scope, question_kind)?;
-    if question.get("status").and_then(Value::as_str) == Some("awaiting_authority") {
-        question["authority_id"] = authority
+    // A ruling can close the question while the authority is being resolved.
+    update_question(&repo, resolved_question_id, |current| {
+        let mut current = current.ok_or_else(question_not_found)?;
+        refuse_closed_question(&current)?;
+        if current.get("status").and_then(Value::as_str) != Some("awaiting_authority") {
+            return Ok(None);
+        }
+        current["authority_id"] = authority
             .get("authority_id")
             .cloned()
             .unwrap_or(Value::Null);
-        question["owner_identity"] = question["authority_id"].clone();
-        question["authority_scope"] = authority.get("scope").cloned().unwrap_or(Value::Null);
-        question["scope"] = question["authority_scope"].clone();
-        question["channel"] = authority.get("channel").cloned().unwrap_or(Value::Null);
-        question["status"] = Value::String("open".to_owned());
-        append_company(&repo, "questions.jsonl", &question)?;
-    }
+        current["owner_identity"] = current["authority_id"].clone();
+        current["authority_scope"] = authority.get("scope").cloned().unwrap_or(Value::Null);
+        current["scope"] = current["authority_scope"].clone();
+        current["channel"] = authority.get("channel").cloned().unwrap_or(Value::Null);
+        current["status"] = Value::String("open".to_owned());
+        Ok(Some(current))
+    })?;
     let channel = authority
         .get("channel")
         .and_then(Value::as_str)
@@ -559,12 +609,16 @@ fn ask(question_id: &str, json: bool) -> Result<(), ContractError> {
         append_company(&repo, "question-receipts.jsonl", &receipt)?;
         "signed_outbox"
     };
-    let mut asked = question.clone();
-    if let Value::Object(map) = &mut asked {
-        map.insert("status".to_owned(), Value::String("asked".to_owned()));
-        map.insert("asked_at".to_owned(), Value::String(now_rfc3339_millis()));
-    }
-    append_company(&repo, "questions.jsonl", &asked)?;
+    // The receipt accounts for delivery even if a ruling closed the question in flight.
+    update_question(&repo, resolved_question_id, |current| {
+        let mut current = current.ok_or_else(question_not_found)?;
+        if current.get("status").and_then(Value::as_str) == Some("closed") {
+            return Ok(None);
+        }
+        current["status"] = Value::String("asked".to_owned());
+        current["asked_at"] = Value::String(now_rfc3339_millis());
+        Ok(Some(current))
+    })?;
     let result = json!({
         "question_id": question.get("question_id").cloned().unwrap_or(Value::Null),
         "task_id": question.get("task_id").cloned().unwrap_or(Value::Null),

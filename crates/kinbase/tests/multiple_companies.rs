@@ -330,6 +330,14 @@ impl World {
             command.arg("--json");
         }
         self.isolate(&mut command);
+        // Grok Build runs this hook too, and is known by its own spelling of
+        // the event and the session it puts into the environment.
+        if envelope.get("hookEventName").is_some() {
+            command.env(
+                "GROK_SESSION_ID",
+                envelope["session_id"].as_str().unwrap_or_default(),
+            );
+        }
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -629,6 +637,42 @@ fn a_worktree_uuid_cannot_carry_one_companys_certificate_into_anothers_repositor
     assert_eq!(code, Some(0), "status: {status}");
     assert_eq!(status["repository_uuid"], uuid.as_str());
     assert_eq!(status["company_selection"]["outcome"]["selected"], BETA);
+}
+
+#[test]
+fn a_refused_selection_reaches_a_grok_build_session_with_its_first_tool_call() {
+    let world = World::new();
+    let fork = fork_of_alpha(&world);
+    // Grok Build drops what a session start says, so the notice has to come
+    // with the first tool call, and only that one.
+    let hook = |event: &str, own_event: &str| {
+        let output = world.hook_envelope(
+            world.temp.path(),
+            event,
+            false,
+            &serde_json::json!({
+                "hookEventName": own_event,
+                "hook_event_name": event,
+                "session_id": "grok-refused",
+                "cwd": fork.to_string_lossy()
+            }),
+        );
+        assert!(output.status.success(), "hook blocked: {}", text(&output));
+        for canary in world.canaries(None) {
+            assert!(
+                !text(&output).contains(&canary),
+                "{canary} leaked: {}",
+                text(&output)
+            );
+        }
+        text(&output)
+    };
+    let start = hook("SessionStart", "session_start");
+    assert!(!start.contains("could not choose a Company"), "{start}");
+    let first = hook("PreToolUse", "pre_tool_use");
+    assert!(first.contains("could not choose a Company"), "{first}");
+    let second = hook("PreToolUse", "pre_tool_use");
+    assert!(!second.contains("could not choose a Company"), "{second}");
 }
 
 #[test]

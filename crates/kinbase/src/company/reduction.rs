@@ -2,6 +2,11 @@
 //!
 //! Shared by the request handlers and the view cache, so neither depends on
 //! the other for how the Company log is reduced.
+//!
+//! Every reduction is one reader's: it is computed from the events whose
+//! authority scope that reader may read, never from the whole log and then
+//! filtered. Filtering afterwards leaves traces -- a demoted fact, a count, a
+//! dangling parent -- that say a statement the reader may not see exists.
 
 use super::db::CompanyDb;
 use super::trust::TrustState;
@@ -9,32 +14,42 @@ use crate::error::ContractError;
 use crate::model::FactEvent;
 use crate::reducer::{AdmittedEvent, ReducerInput, Verification};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
-/// Reduce the Company event log into the current view.
+/// Reduce the Company event log into the current view of a reader of `readable`.
 pub fn current_view(
     db: &CompanyDb,
     trust_state: &TrustState,
+    readable: &BTreeSet<String>,
     as_of: &str,
 ) -> Result<crate::reducer::CurrentView, ContractError> {
     Ok(crate::reducer::reduce(&company_reducer_input(
         db,
         trust_state,
+        readable,
         as_of,
     )?))
 }
 
-/// The reducer's input for the Company log: the admitted fact events with
-/// their recorded verification, lifecycle tombstones, unknowns and the trust
-/// state. The view cache reads its validity window from these events.
+/// The reducer's input for one reader: the admitted fact events of the scopes
+/// it may read with their recorded verification, lifecycle tombstones, unknowns
+/// and the trust state. The view cache reads its validity window from these
+/// events.
+///
+/// One thing crosses scopes: a withdrawal of a statement the reader can see
+/// applies whatever scope it was issued under, because leaving the statement
+/// standing would be wrong. Its reason stays in its own scope.
 pub(crate) fn company_reducer_input(
     db: &CompanyDb,
     trust_state: &TrustState,
+    readable: &BTreeSet<String>,
     as_of: &str,
 ) -> Result<ReducerInput, ContractError> {
     let mut admitted = Vec::new();
     let mut tombstones = Vec::new();
-    for (cursor, payload, verification) in db.events_of_kind("fact-event")? {
-        let Ok(event) = FactEvent::from_value(&payload) else {
+    let log = db.events_of_kind("fact-event")?;
+    for (cursor, payload, verification) in &log {
+        let Ok(event) = FactEvent::from_value(payload) else {
             continue;
         };
         let verification = match verification.as_str() {
@@ -46,19 +61,27 @@ pub(crate) fn company_reducer_input(
         };
         if let Some(action) = crate::model::action_of(&event) {
             if matches!(action, "misextraction" | "never_true" | "support_withdrawn") {
-                let targets = lifecycle_targets(db, &event);
-                let (authorized, _) = lifecycle_authorized(trust_state, &event, action, &targets);
-                for target in event.parents.iter().chain(event.supersedes.iter()) {
+                let own_scope = readable.contains(&event.authority_scope);
+                // Only a statement in this reader's reduction can be withdrawn
+                // from it, each on the withdrawer's authority over that one.
+                for target in lifecycle_targets(&log, trust_state, &event, action) {
+                    if !target.readable_by(readable) || !target.named_by_event_id {
+                        continue;
+                    }
                     tombstones.push(crate::reducer::Tombstone {
                         kind: action.to_owned(),
-                        target_event_id: target.clone(),
-                        signer_authorized: verification == Verification::Verified && authorized,
-                        reason_code: event.statement.clone(),
+                        target_event_id: target.event_id,
+                        signer_authorized: verification == Verification::Verified
+                            && target.authorized,
+                        reason_code: withdrawal_reason(&event, own_scope),
                         tombstone_id: event.event_id.clone(),
                     });
                 }
                 continue;
             }
+        }
+        if !readable.contains(&event.authority_scope) {
+            continue;
         }
         let signer = event.signer.clone();
         admitted.push(AdmittedEvent {
@@ -73,7 +96,9 @@ pub(crate) fn company_reducer_input(
     }
     let mut unknowns = Vec::new();
     for (_, payload, _) in db.events_of_kind("unknown-event")? {
-        if let Ok(unknown) = crate::model::UnknownEvent::from_value(&payload) {
+        if let Ok(unknown) = crate::model::UnknownEvent::from_value(&payload)
+            && readable.contains(&unknown.authority_scope)
+        {
             unknowns.push(unknown);
         }
     }
@@ -94,77 +119,152 @@ pub(crate) fn company_reducer_input(
     Ok(input)
 }
 
-/// Resolve the events a lifecycle action names (parents and supersedes) to
-/// `(event_id, logical_key, authority_scope)` from the admitted log.
+/// Why a statement was withdrawn, for a reader who may not read the scope the
+/// withdrawal was issued under: who withdrew it, never what they said.
+fn withdrawal_reason(event: &FactEvent, own_scope: bool) -> String {
+    if own_scope {
+        event.statement.clone()
+    } else {
+        format!("withdrawn by {}", event.authority_id)
+    }
+}
+
+/// A statement a lifecycle action names, and whether the action's signer may
+/// withdraw that statement.
+///
+/// The authority is decided here, against the whole log, for each target on its
+/// own. A reader is then shown the targets it may read; which of the others the
+/// signer could withdraw never changes what it is told about these.
+pub(crate) struct LifecycleTarget {
+    pub event_id: String,
+    pub logical_key: String,
+    pub authority_scope: String,
+    pub authorized: bool,
+    /// Named by its own event id, which is what withdraws it from a reduction,
+    /// not only by the fact id it shares with others.
+    pub named_by_event_id: bool,
+}
+
+impl LifecycleTarget {
+    pub fn readable_by(&self, readable: &BTreeSet<String>) -> bool {
+        readable.contains(&self.authority_scope)
+    }
+}
+
+/// Resolve the events a lifecycle action names (parents and supersedes, by
+/// event id or fact id) from the admitted fact-event log.
 pub(crate) fn lifecycle_targets(
-    db: &CompanyDb,
+    log: &[(i64, Value, String)],
+    trust_state: &TrustState,
     event: &FactEvent,
-) -> Vec<(String, String, String)> {
-    let named: Vec<&String> = event
+    action: &str,
+) -> Vec<LifecycleTarget> {
+    let named: BTreeSet<&str> = event
         .parents
         .iter()
         .chain(event.supersedes.iter())
+        .map(String::as_str)
         .collect();
     if named.is_empty() {
         return Vec::new();
     }
-    let mut targets = Vec::new();
-    for (_, payload, _) in db.events_of_kind("fact-event").unwrap_or_default() {
-        let event_id = crate::json::get_str(&payload, "event_id").unwrap_or_default();
-        let fact_id = crate::json::get_str(&payload, "fact_id").unwrap_or_default();
-        if named
-            .iter()
-            .any(|id| id.as_str() == event_id || id.as_str() == fact_id)
-        {
-            targets.push((
-                event_id.to_owned(),
-                crate::json::get_str(&payload, "logical_key")
-                    .unwrap_or_default()
-                    .to_owned(),
-                crate::json::get_str(&payload, "authority_scope")
-                    .unwrap_or_default()
-                    .to_owned(),
-            ));
-        }
-    }
-    targets
+    log.iter()
+        .filter_map(|(_, payload, _)| {
+            let field = |key| crate::json::get_str(payload, key).unwrap_or_default();
+            let named_by_event_id = named.contains(field("event_id"));
+            (named_by_event_id || named.contains(field("fact_id"))).then(|| LifecycleTarget {
+                event_id: field("event_id").to_owned(),
+                logical_key: field("logical_key").to_owned(),
+                authority_scope: field("authority_scope").to_owned(),
+                authorized: withdraws_anything(trust_state, event, action)
+                    || trust_state
+                        .entries_for_key(&event.signer)
+                        .iter()
+                        .any(|entry| {
+                            crate::json::get_str(entry, "scope") == Some(field("authority_scope"))
+                        }),
+                named_by_event_id,
+            })
+        })
+        .collect()
 }
 
-/// Whether the signer of a lifecycle action holds the authority the action
-/// requires. `misextraction` is an approver-owned claim about bytes versus
-/// evidence, so any verified signer may issue it; `never_true` and
-/// `support_withdrawn` are semantic withdrawals reserved for the Company
-/// steward or the registered owner of the withdrawn fact's exact scope.
-pub(crate) fn lifecycle_authorized(
+/// Whether the signer may issue a lifecycle action whatever it names.
+/// `misextraction` is an approver-owned claim about bytes versus evidence, so
+/// any verified signer may issue it; `never_true` and `support_withdrawn` are
+/// semantic withdrawals reserved for the Company steward or the registered
+/// owner of the withdrawn fact's exact scope.
+pub(crate) fn withdraws_anything(
     trust_state: &TrustState,
     event: &FactEvent,
     action: &str,
-    targets: &[(String, String, String)],
-) -> (bool, Option<String>) {
-    let target_scope = targets.first().map(|(_, _, scope)| scope.clone());
-    if action == "misextraction" {
-        return (true, target_scope);
-    }
-    if trust_state.is_steward(&event.signer) {
-        return (true, target_scope);
-    }
-    let Some(scope) = target_scope.clone() else {
-        return (false, None);
-    };
-    let owns_scope = trust_state
-        .entries_for_key(&event.signer)
-        .iter()
-        .any(|entry| crate::json::get_str(entry, "scope") == Some(scope.as_str()));
-    (owns_scope, target_scope)
+) -> bool {
+    action == "misextraction" || trust_state.is_steward(&event.signer)
 }
 
-/// Lifecycle admissions derived from the admitted log, before any reader's
-/// scope filter. Each one resolves its targets against the whole log, so the
-/// view cache builds them once per change of the log, not once per read.
-pub(crate) fn lifecycle_event_rows(db: &CompanyDb, trust_state: &TrustState) -> Vec<Value> {
+/// What a reader of `readable` is told about a lifecycle action over `targets`:
+/// one row for the statements it may read that the signer could withdraw, one
+/// for those it could not. A reader of the action's own scope who may read none
+/// of its targets is told of an action that found nothing, whether the targets
+/// are hidden or were never made.
+pub(crate) fn lifecycle_rows(
+    base: &Value,
+    event_logical_key: &Value,
+    targets: &[LifecycleTarget],
+    readable: &BTreeSet<String>,
+    own_scope: bool,
+    accepted_unresolved: bool,
+) -> Vec<Value> {
+    let row = |accepted: bool, shown: &[&LifecycleTarget]| {
+        let mut row = base.clone();
+        let first = shown.first();
+        row["logical_key"] = first.map_or_else(
+            || event_logical_key.clone(),
+            |target| json!(target.logical_key),
+        );
+        row["target_event_ids"] = shown.iter().map(|target| json!(target.event_id)).collect();
+        row["target_scope"] = json!(first.map(|target| &target.authority_scope));
+        row["accepted"] = json!(accepted);
+        row["refusal_code"] = json!((!accepted).then_some("AUTHORITY_WRONG_SCOPE"));
+        row
+    };
+    let shown: Vec<&LifecycleTarget> = targets
+        .iter()
+        .filter(|target| target.readable_by(readable))
+        .collect();
+    if shown.is_empty() {
+        return if own_scope {
+            vec![row(accepted_unresolved, &[])]
+        } else {
+            Vec::new()
+        };
+    }
+    [true, false]
+        .into_iter()
+        .filter_map(|authorized| {
+            let some: Vec<&LifecycleTarget> = shown
+                .iter()
+                .copied()
+                .filter(|target| target.authorized == authorized)
+                .collect();
+            (!some.is_empty()).then(|| row(authorized, &some))
+        })
+        .collect()
+}
+
+/// Lifecycle admissions a reader of `readable` can see: those issued under a
+/// scope it reads, or withdrawing a statement it reads. Each one resolves its
+/// targets against the whole log, so the view cache builds them once per change
+/// of the log, not once per read.
+pub(crate) fn lifecycle_event_rows(
+    db: &CompanyDb,
+    trust_state: &TrustState,
+    readable: &BTreeSet<String>,
+) -> Vec<Value> {
     let mut rows = Vec::new();
-    for (cursor, payload, verification) in db.events_of_kind("fact-event").unwrap_or_default() {
-        let Ok(event) = FactEvent::from_value(&payload) else {
+    let log = db.events_of_kind("fact-event").unwrap_or_default();
+    for (cursor, payload, verification) in &log {
+        let Ok(event) = FactEvent::from_value(payload) else {
             continue;
         };
         let Some(action) = crate::model::action_of(&event) else {
@@ -173,24 +273,28 @@ pub(crate) fn lifecycle_event_rows(db: &CompanyDb, trust_state: &TrustState) -> 
         if !matches!(action, "misextraction" | "never_true" | "support_withdrawn") {
             continue;
         }
-        let targets = lifecycle_targets(db, &event);
-        let (authorized, target_scope) =
-            lifecycle_authorized(trust_state, &event, action, &targets);
-        let accepted = verification == "verified" && authorized;
-        rows.push(json!({
-            "action": action,
-            "event_id": event.event_id,
-            "cursor": cursor.to_string(),
-            "authority_id": event.authority_id,
-            "authority_scope": event.authority_scope,
-            "logical_key": targets.first().map(|(_, key, _)| key.clone()).unwrap_or_else(|| event.logical_key.clone()),
-            "target_event_ids": targets.iter().map(|(id, _, _)| id.clone()).collect::<Vec<_>>(),
-            "target_scope": target_scope,
-            "accepted": accepted,
-            "refusal_code": if accepted { Value::Null } else { Value::String("AUTHORITY_WRONG_SCOPE".to_owned()) },
-            "asserted_at": event.asserted_at,
-            "reason_code": event.statement
-        }));
+        let own_scope = readable.contains(&event.authority_scope);
+        let verified = verification == "verified";
+        let mut targets = lifecycle_targets(&log, trust_state, &event, action);
+        for target in &mut targets {
+            target.authorized &= verified;
+        }
+        rows.extend(lifecycle_rows(
+            &json!({
+                "action": action,
+                "event_id": event.event_id,
+                "cursor": cursor.to_string(),
+                "authority_id": event.authority_id,
+                "authority_scope": own_scope.then(|| event.authority_scope.clone()),
+                "asserted_at": event.asserted_at,
+                "reason_code": withdrawal_reason(&event, own_scope)
+            }),
+            &json!(event.logical_key),
+            &targets,
+            readable,
+            own_scope,
+            verified && withdraws_anything(trust_state, &event, action),
+        ));
     }
     rows
 }

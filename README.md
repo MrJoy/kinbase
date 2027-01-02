@@ -148,8 +148,9 @@ matches its pin.
   - The question reaches `kinbase recall`, and then `kin ask`, on standard
     input, never on a command line.
   - The recall receipt lists each processor (provider, model, account digest,
-    retention) and the SHA-256 of the question and team statements Kinbase
-    handed Kindex.
+    retention). Its `sent_sha256` hashes the exact question bytes, followed
+    when context is present by one LF and the exact context file bytes. The
+    file separates team items with LF and adds no trailing separator.
 - A hand-off that fails keeps the journal record and is reported (a warning on
   stderr in text mode, `personal_kindex.error` in JSON).
 - Kindex keeps the graph in `personal-kindex/` under the Personal root, a
@@ -161,12 +162,15 @@ matches its pin.
   under it, mode 0600; what an interrupted run left is removed at the next
   hand-off or recall.
 - With `kindex_team_knowledge = true`, in a certified repository, recall also
-  makes a read-only projection for the question and passes its released
-  statements to the same processors (it is off by default). The projection
-  raises no question to an owner and logs nothing. A withheld projection passes
-  no shared statement, only a note that team guidance is pending; a released
-  statement keeps its role, kind, store, standing, provenance and governed
-  paths, and a stale authority snapshot is stated.
+  makes a read-only projection for the question and passes its nonblank
+  released statements to the same processors (it is off by default). The
+  projection raises no question to an owner and logs nothing. Each statement
+  passed counts as a team fact and keeps its original UTF-8 text, including
+  whitespace, along with its role, kind, store, standing, provenance and
+  governed paths. A stale authority snapshot is stated. An empty or withheld
+  selection, or one with only blank statements, reports `no_guidance` and zero
+  team facts. Kindex receives the caution “Kinbase has no team guidance to give
+  for this question. Don't treat that as permission.”
 - Kindex runs under the classifier's executable rules (absolute path, owner,
   mode, directory chain, pinned SHA-256).
 
@@ -256,6 +260,45 @@ go to stderr, and the exit status still reports the checkpoint outcome.
 The length-prefixed evidence envelope described in
 [architecture §9](spec/architecture.md#9-host-lifecycle-and-permission-contract)
 is available in the explicit `--json` checkpoint receipt.
+
+## Released binary quickstart
+
+For a supported platform, a source build is not required. The
+[v0.1.2 release](https://github.com/wandercom/kinbase/releases/tag/v0.1.2)
+publishes a tar archive and a matching SHA-256 checksum for macOS ARM64
+(Apple silicon) and Linux x86-64. Other architectures can use the source
+build below; do not substitute a binary built for a different architecture.
+
+Download the matching archive and its `.sha256` file from that release into
+an empty scratch directory. For macOS ARM64, verify the checksum before
+extracting and inspect the binary without installing it globally:
+
+```sh
+shasum -a 256 -c kinbase-aarch64-apple-darwin.tar.gz.sha256 &&
+  tar -xzf kinbase-aarch64-apple-darwin.tar.gz &&
+  ./kinbase --version &&
+  ./kinbase --help
+```
+
+The v0.1.2 Linux x86-64 binary is dynamically linked and requires glibc 2.39
+(or newer), as recorded in the published ELF version requirements. Systems
+with older glibc should use the source build below if their local build
+prerequisites are met. The corresponding filenames and checksum command are:
+
+```sh
+sha256sum -c kinbase-x86_64-unknown-linux-gnu.tar.gz.sha256 &&
+  tar -xzf kinbase-x86_64-unknown-linux-gnu.tar.gz &&
+  ./kinbase --version &&
+  ./kinbase --help
+```
+
+Stop if checksum verification fails. The v0.1.2 binary should report
+`kinbase 0.1.2`. These two inspection commands only display version and help;
+they do not configure a store, ingest data or establish access. The Apple
+silicon artifact and these inspection commands have been verified directly
+against the published release; the Linux requirement was inspected statically,
+not by running the Linux binary. Use the existing source build instructions
+for a development checkout.
 
 ## Building and running
 

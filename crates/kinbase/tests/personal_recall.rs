@@ -68,14 +68,23 @@ struct World {
     shared: Vec<PathBuf>,
 }
 
+fn isolated_command(program: &str, home: &Path, config_home: &Path) -> Command {
+    // Both Git and Kinbase need the fixture's configuration, even during repo setup.
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").expect("PATH for git and cat"))
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", config_home)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    command
+}
+
 fn kinbase(world: &World, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_kinbase"))
+    isolated_command(env!("CARGO_BIN_EXE_kinbase"), &world.home, &world.config_home)
         .current_dir(&world.repo)
         .args(args)
-        .env("HOME", &world.home)
-        .env("XDG_CONFIG_HOME", &world.config_home)
-        .env("XDG_STATE_HOME", world.home.join("state"))
-        .env_remove("KINBASE_COMPANY_URL")
         .output_alone()
         .expect("run kinbase")
 }
@@ -121,15 +130,24 @@ fn fact(repository_uuid: &str, statement: &str) -> kinbase::model::FactEvent {
     }
 }
 
-/// A certified repository holding one Codebase fact and, when `blocked`, an
-/// open architecture Unknown that blocks every dependent decision; a user
-/// config whose Personal Kindex is a pinned fake that records what it is asked
-/// and the team knowledge it is given.
-fn world(blocked: bool) -> World {
-    world_with(blocked, true)
+enum Corpus {
+    Blocked,
+    Unblocked,
+    Empty,
+    Mixed,
 }
 
-fn world_with(blocked: bool, team_knowledge: bool) -> World {
+/// The pinned Personal Kindex records the real question and context file
+/// handed off by recall. Only the blocked corpus has an open architecture Unknown.
+fn world(corpus: Corpus) -> World {
+    world_with(corpus, true)
+}
+
+fn world_with(corpus: Corpus, team_knowledge: bool) -> World {
+    world_with_statement(corpus, team_knowledge, STATEMENT)
+}
+
+fn world_with_statement(corpus: Corpus, team_knowledge: bool, statement: &str) -> World {
     let root = TempDir::new_in(verified_base()).expect("temporary root");
     let home = root.path().join("home");
     let config_home = root.path().join("config-home");
@@ -146,7 +164,12 @@ fn world_with(blocked: bool, team_knowledge: bool) -> World {
         "root=; context=; previous=\n",
         "for arg in \"$@\"; do case \"$previous\" in --data-dir) root=$arg ;; --context-file) context=$arg ;; esac; previous=$arg; done\n",
         "case \"$1\" in\n",
-        "ask) { printf '%s\\n' \"$@\"; cat; } > \"$root/asked\"; if [ -n \"$context\" ]; then cat \"$context\" > \"$root/team\"; fi; echo answered ;;\n",
+        "ask)\n",
+        "  printf '%s\\n' \"$@\" > \"$root/argv\" || exit 1\n",
+        "  cat > \"$root/stdin\" || exit 1\n",
+        "  cat \"$root/argv\" \"$root/stdin\" > \"$root/asked\" || exit 1\n",
+        "  if [ -n \"$context\" ]; then cat \"$context\" > \"$root/team\"; fi\n",
+        "  echo answered ;;\n",
         "esac\n",
     );
     fs::create_dir_all(kin.parent().unwrap()).expect("create bin");
@@ -174,7 +197,7 @@ fn world_with(blocked: bool, team_knowledge: bool) -> World {
         .as_bytes(),
     );
 
-    let git = Command::new("git")
+    let git = isolated_command("git", &home, &config_home)
         .args(["init", "--initial-branch=main", &repo.display().to_string()])
         .output_alone()
         .expect("run git init");
@@ -259,10 +282,20 @@ fn world_with(blocked: bool, team_knowledge: bool) -> World {
         .expect("store authority snapshot");
 
     let mut documents = Vec::new();
-    let mut event = fact(repository_uuid, STATEMENT);
-    event.sign(&root_key).expect("sign fact");
-    documents.push(event.document());
-    if blocked {
+    if !matches!(corpus, Corpus::Empty) {
+        let mut event = fact(repository_uuid, statement);
+        event.sign(&root_key).expect("sign fact");
+        documents.push(event.document());
+    }
+    if matches!(corpus, Corpus::Mixed) {
+        let mut blank = fact(repository_uuid, " \u{2003} ");
+        blank.event_id.push_str("_blank");
+        blank.fact_id.push_str("_blank");
+        blank.logical_key.push_str("_blank");
+        blank.sign(&root_key).expect("sign blank fact");
+        documents.push(blank.document());
+    }
+    if matches!(corpus, Corpus::Blocked) {
         let mut unknown = kinbase::model::UnknownEvent::new(
             "codebase",
             Some(repository_uuid),
@@ -291,7 +324,7 @@ fn world_with(blocked: bool, team_knowledge: bool) -> World {
         private_write(&world.repo.join(".kin/events").join(&relative), &bytes);
         relative_paths.push(format!(".kin/events/{relative}"));
     }
-    let add = Command::new("git")
+    let add = isolated_command("git", &world.home, &world.config_home)
         .current_dir(&world.repo)
         .args(["add", ".gitattributes", ".kin/kinbase.toml"])
         .args(&relative_paths)
@@ -302,7 +335,7 @@ fn world_with(blocked: bool, team_knowledge: bool) -> World {
         "git add failed: {}",
         String::from_utf8_lossy(&add.stderr)
     );
-    let commit = Command::new("git")
+    let commit = isolated_command("git", &world.home, &world.config_home)
         .current_dir(&world.repo)
         .env("GIT_AUTHOR_NAME", "recall")
         .env("GIT_AUTHOR_EMAIL", "recall@example.invalid")
@@ -353,13 +386,9 @@ fn files_containing(world: &World, needle: &str) -> Vec<PathBuf> {
 /// `kinbase recall`, given `question` on standard input.
 fn recall(world: &World, question: &str) -> Value {
     use std::io::Write;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_kinbase"))
+    let mut child = isolated_command(env!("CARGO_BIN_EXE_kinbase"), &world.home, &world.config_home)
         .current_dir(&world.repo)
         .args(["recall", "--json"])
-        .env("HOME", &world.home)
-        .env("XDG_CONFIG_HOME", &world.config_home)
-        .env("XDG_STATE_HOME", world.home.join("state"))
-        .env_remove("KINBASE_COMPANY_URL")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -380,36 +409,29 @@ fn recall(world: &World, question: &str) -> Value {
     serde_json::from_slice(&output.stdout).expect("recall receipt is JSON")
 }
 
-#[test]
-fn a_private_question_with_a_blocking_unknown_is_recorded_nowhere_shared() {
-    let world = world(true);
-    let receipt = recall(&world, CANARY);
-    assert_eq!(receipt["answer"], "answered", "{receipt}");
-    assert_eq!(receipt["team"]["projection_state"], "withheld", "{receipt}");
-    assert_eq!(receipt["team_facts"], 0, "{receipt}");
+fn recall_canary(world: &World) -> (Value, Vec<u8>) {
+    let receipt = recall(world, CANARY);
+    assert_eq!(receipt["answer"], "answered");
     assert_eq!(
-        files_containing(&world, "canary-7f3a"),
+        files_containing(world, "canary-7f3a"),
         Vec::<PathBuf>::new()
     );
-    let questions = kinbase(&world, &["questions", "list", "--json"]);
+    let questions = kinbase(world, &["questions", "list", "--json"]);
+    assert!(questions.status.success(), "could not list shared questions");
     assert!(!String::from_utf8_lossy(&questions.stdout).contains("canary-7f3a"));
-    // The Personal Kindex was asked, and told team guidance is withheld
-    // rather than given the blocked statement.
+    let personal = world.personal.join("personal-kindex");
     assert!(
-        fs::read_to_string(world.personal.join("personal-kindex").join("asked"))
+        fs::read_to_string(personal.join("asked"))
             .unwrap()
-            .contains("canary-7f3a")
+            .contains(CANARY)
     );
-    let team = fs::read_to_string(world.personal.join("personal-kindex").join("team")).unwrap();
-    assert!(
-        team.contains("withheld") && !team.contains(STATEMENT),
-        "{team}"
-    );
+    let context = fs::read(personal.join("team")).expect("team context handed to Personal Kindex");
+    (receipt, context)
+}
 
-    // The same text as an ordinary projection does raise a question: the
-    // check above would have seen it.
+fn project_canary(world: &World) -> Value {
     let project = kinbase(
-        &world,
+        world,
         &[
             "project",
             "--repo",
@@ -426,12 +448,97 @@ fn a_private_question_with_a_blocking_unknown_is_recorded_nowhere_shared() {
         "project failed: {}",
         String::from_utf8_lossy(&project.stderr)
     );
-    assert!(!files_containing(&world, "canary-7f3a").is_empty());
+    serde_json::from_slice(&project.stdout).expect("ordinary projection JSON")
+}
+
+#[test]
+fn a_private_question_with_a_blocking_unknown_is_recorded_nowhere_shared() {
+    let blocked = world(Corpus::Blocked);
+    let empty = world(Corpus::Empty);
+    let (blocked_receipt, blocked_context) = recall_canary(&blocked);
+    let (empty_receipt, empty_context) = recall_canary(&empty);
+
+    // C2: run ordinary projections only after the privacy checks. The blocked
+    // one must leave a detectable question, and the other must select nothing.
+    assert_eq!(project_canary(&blocked)["projection_state"], "withheld");
+    assert!(!files_containing(&blocked, "canary-7f3a").is_empty());
+    let projected = project_canary(&empty);
+    assert_eq!(projected["projection_state"], "projected");
+    assert_eq!(projected["selected"], json!([]));
+
+    // D2: either the file bytes or the receipt could disclose the blocker.
+    assert_eq!(blocked_context, empty_context);
+    let text = std::str::from_utf8(&blocked_context).expect("UTF-8 team context");
+    assert_eq!(
+        text.lines().collect::<Vec<_>>(),
+        ["Kinbase has no team guidance to give for this question. Don't treat that as permission."]
+    );
+    assert_eq!(blocked_receipt["team_facts"], empty_receipt["team_facts"]);
+    assert_eq!(blocked_receipt["team_facts"], 0);
+    assert_eq!(blocked_receipt["team"], empty_receipt["team"]);
+    assert_eq!(blocked_receipt["team"]["facts"], 0);
+    let report = blocked_receipt["team"].to_string().to_ascii_lowercase();
+    assert!(!report.contains("withheld") && !report.contains("pending"));
+    assert!(!report.contains(&STATEMENT.to_ascii_lowercase()));
+}
+
+#[test]
+fn signed_blank_facts_recall_like_an_empty_corpus() {
+    const QUESTION: &str = "scheduler diagnosis wire format migration";
+    const CAUTION: &[u8] = b"Kinbase has no team guidance to give for this question. \
+                             Don't treat that as permission.";
+
+    // #98 D1/D2: an identical but wrong receipt or an extra warning must also fail.
+    let check_recall = |world: &World| {
+        let receipt = recall(world, QUESTION);
+        assert_eq!(
+            receipt["team"],
+            json!({"projection_state": "no_guidance", "facts": 0})
+        );
+        assert_eq!(receipt["team_facts"], 0);
+        let context = fs::read(world.personal.join("personal-kindex").join("team"))
+            .expect("captured team context");
+        assert_eq!(context, CAUTION);
+        receipt["sent_sha256"]
+            .as_str()
+            .expect("sent_sha256 string")
+            .to_owned()
+    };
+
+    let empty_digest = check_recall(&world(Corpus::Empty));
+    for statement in ["", "   "] {
+        let world = world_with_statement(Corpus::Unblocked, true, statement);
+        assert_eq!(check_recall(&world), empty_digest, "{statement:?}");
+
+        // Run project after recall to rule out a missing or unselected signed fact.
+        let output = kinbase(
+            &world,
+            &[
+                "project",
+                "--repo",
+                world.repo.to_str().expect("repository path"),
+                "--task",
+                QUESTION,
+                "--decision",
+                QUESTION,
+                "--json",
+            ],
+        );
+        assert!(output.status.success(), "project failed for {statement:?}");
+        let projection: Value = serde_json::from_slice(&output.stdout).expect("project JSON");
+        let selected = projection["selected"].as_array().expect("project selection");
+        assert!(
+            selected
+                .iter()
+                .any(|item| item["fact_id"] == "fact_recall_fact"),
+            "project did not select the signed {statement:?} fact"
+        );
+    }
 }
 
 #[test]
 fn an_unblocked_projection_releases_annotated_statements() {
-    let world = world(false);
+    let world = world(Corpus::Unblocked);
     let receipt = recall(&world, "scheduler diagnosis wire format migration");
     assert_eq!(
         receipt["team"]["projection_state"], "projected",
@@ -464,7 +571,7 @@ fn an_unblocked_projection_releases_annotated_statements() {
 
 #[test]
 fn a_failed_kindex_hand_off_is_reported_in_text_output() {
-    let world = world(false);
+    let world = world(Corpus::Unblocked);
     let transcripts = world.repo.join("transcripts");
     fs::create_dir_all(&transcripts).unwrap();
     fs::write(
@@ -496,7 +603,7 @@ fn a_failed_kindex_hand_off_is_reported_in_text_output() {
 
 #[test]
 fn without_team_knowledge_recall_projects_nothing() {
-    let world = world_with(false, false);
+    let world = world_with(Corpus::Unblocked, false);
     let receipt = recall(&world, "scheduler diagnosis wire format migration");
     assert_eq!(
         receipt["team"]["projection_state"], "not_requested",
@@ -509,7 +616,7 @@ fn without_team_knowledge_recall_projects_nothing() {
 
 #[test]
 fn a_removed_transcript_source_is_retracted_from_kindex() {
-    let world = world(false);
+    let world = world(Corpus::Unblocked);
     let transcripts = world.repo.join("transcripts");
     fs::create_dir_all(&transcripts).unwrap();
     fs::write(
@@ -548,7 +655,7 @@ fn a_removed_transcript_source_is_retracted_from_kindex() {
 
 #[test]
 fn recall_takes_its_question_only_on_standard_input() {
-    let world = world(false);
+    let world = world(Corpus::Unblocked);
     // Not on the command line, where the process list would show it.
     let argv = kinbase(
         &world,
@@ -567,4 +674,106 @@ fn recall_takes_its_question_only_on_standard_input() {
     assert_eq!(receipt["answer"], "answered", "{receipt}");
     let asked = fs::read_to_string(world.personal.join("personal-kindex").join("asked")).unwrap();
     assert!(asked.contains("what did I decide?"), "{asked}");
+}
+
+#[test]
+fn recall_preserves_signed_text_and_hashes_the_mixed_handoff() {
+    const QUESTION: &str = "scheduler diagnosis wire format";
+    const USABLE: &str = "  Keep  the wire format.\u{2003}";
+    let world = world_with_statement(Corpus::Mixed, true, USABLE);
+
+    // D1 regression: a single match would never exercise blank filtering.
+    let repo = world.repo.to_str().expect("UTF-8 synthetic repository path");
+    let projection = kinbase(
+        &world,
+        &[
+            "project",
+            "--repo",
+            repo,
+            "--task",
+            QUESTION,
+            "--decision",
+            QUESTION,
+            "--json",
+        ],
+    );
+    assert!(projection.status.success(), "project mixed corpus");
+    let report: Value = serde_json::from_slice(&projection.stdout).expect("project JSON");
+    let selected = report["selected"].as_array().expect("selected facts");
+    assert_eq!(selected.len(), 2);
+    for id in ["fact_recall_fact", "fact_recall_fact_blank"] {
+        assert!(
+            selected.iter().any(|item| item["fact_id"] == id),
+            "projection must select both signed facts"
+        );
+    }
+
+    let receipt = recall(&world, QUESTION);
+    assert_eq!(receipt["team_facts"].as_u64(), Some(1));
+    let recording = world.personal.join("personal-kindex");
+    let mut sent = fs::read(recording.join("stdin")).expect("read recorded stdin");
+    assert!(
+        sent == QUESTION.as_bytes(),
+        "Kindex stdin must match the question byte for byte"
+    );
+    let argv = fs::read_to_string(recording.join("argv")).expect("read recorded arguments");
+    assert!(!argv.contains(QUESTION), "question leaked into Kindex argv");
+    let context = fs::read_to_string(recording.join("team")).expect("read recorded team context");
+    let (warning, item) = context.split_once('\n').expect("warning before team fact");
+    assert!(
+        warning.contains("CACHE_EXPIRED") && !warning.contains('\r'),
+        "expected the stale authority warning followed by LF"
+    );
+    let expected = format!(
+        "[high distortion compatibility invariant; codebase constraint; \
+         standing: present; provenance: unknown] {USABLE}"
+    );
+
+    // D2: hash the actual handoff, including the warning even if its wording changes.
+    sent.push(b'\n');
+    sent.extend_from_slice(context.as_bytes());
+    let digest = kinbase::hash::sha256_bytes(&sent);
+    let intact = item == expected;
+    let accurate = receipt["sent_sha256"].as_str() == Some(digest.as_str());
+    assert!(
+        intact && accurate,
+        "mixed handoff failed (exact annotated text: {intact}, correct digest: {accurate})"
+    );
+}
+
+#[test]
+fn sent_sha256_includes_the_lone_caution_when_no_facts_are_released() {
+    use sha2::{Digest, Sha256};
+
+    let world = world(Corpus::Empty);
+    let question = "How should we label a sample jar?";
+    let receipt = recall(&world, question);
+
+    // Regression #114: the README counts the caution as one context item even with zero facts.
+    // Its only separator is the LF after the question.
+    let caution =
+        "Kinbase has no team guidance to give for this question. Don't treat that as permission.";
+    let recording = world.personal.join("personal-kindex");
+    let stdin = fs::read(recording.join("stdin"))
+        .unwrap_or_else(|_| panic!("could not read the recorded Kindex stdin"));
+    assert!(
+        stdin.as_slice() == question.as_bytes(),
+        "Kindex stdin must contain the exact question bytes"
+    );
+    let team = fs::read(recording.join("team"))
+        .unwrap_or_else(|_| panic!("could not read the recorded team context"));
+    assert!(
+        team.as_slice() == caution.as_bytes(),
+        "team context must contain only the lone caution with no trailing LF"
+    );
+
+    let sent = format!("{question}\n{caution}");
+    let expected = format!("{:x}", Sha256::digest(sent.as_bytes()));
+    let actual = receipt["sent_sha256"]
+        .as_str()
+        .expect("missing or non-string sent_sha256");
+    assert!(
+        actual == expected,
+        "sent_sha256 must cover the question, one LF and the lone no-guidance caution"
+    );
 }

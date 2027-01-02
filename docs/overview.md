@@ -41,14 +41,20 @@ protocol, physically separate stores.
   the question is shown as an open unknown and routed to the authority registered
   for that scope. Signed answers carry scope, date, and validity, and can be
   superseded; a later revocation reopens dependent facts as apology Unknowns.
+- **Never hint at what it holds back** (proposed in
+  [amendment 009](../spec/amendment-009-no-hidden-truth.md), not yet ratified). What
+  anyone says comes back to them and to readers of the scope they said it under, marked
+  as said and not settled. A record a reader may not see changes nothing in their
+  answers, counts or refusals. A dispute is sent to the authority the public registry
+  names for that scope. The amendment lists what a reader can still tell.
 - **Project only what the task needs.** A decision-conditional selector supplies a
   bounded working set of admitted facts, re-checking revocation and validity at
   every projection, not only at session start.
 - **Bound approval fatigue.** At most four shared-destination approval prompts per
   person and host in any sliding hour, never three in a row without returning the
   person to their task, and never an accept-all.
-- **Run on the ordinary Codex and Claude lifecycle.** Host adapters present the
-  same protocol and hold no publication authority.
+- **Run on the ordinary Codex, Claude and Grok Build lifecycle.** Host adapters
+  present the same protocol and hold no publication authority.
 
 ## What it does not claim
 

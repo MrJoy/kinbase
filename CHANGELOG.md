@@ -20,8 +20,31 @@ Notable changes to Kinbase. Dates are UTC.
   instead. `status` and `doctor --repo` report the selection, and `repo issue
   --company` takes a Company name. Each named Company keeps its OIDC sign-in
   in `companies/<name>/oidc.json` beside its keys; `auth login` signs in to
-  the Company the working directory selects. `session abandon-fanout` takes a
+  the Company the working directory selects, and `auth token` prints the token
+  for it. `session abandon-fanout` takes a
   named Company's `company-issuer:<id>` destination as well.
+- `kinbase auth token` prints the ID token of whoever signed in with
+  `kinbase auth login`, renewed first when it is about to end, so another local
+  program can check who is asking without opening Kinbase's session file. It fails
+  and prints no token when nobody is signed in or the token can't be renewed. The
+  output is a secret: read it through a pipe, and keep it out of logs and arguments.
+- `--as-of snapshot` on `status`, `fsck`, `explain`, `project` and
+  `corpus rebuild` asks the Company for its latest signed snapshot and reads as of
+  that one, or as of the recorded proof clock when that is later. With the Company
+  out of reach, the last verified snapshot stands. A caller that wants what stands
+  now, as Kindex does when it syncs, no longer misses a fact signed after the
+  recorded clock. Omitting `--as-of` still uses the recorded clock, and `project`
+  still advances from it to the snapshot it holds.
+- `kinbase ingest kindex .kin` now reads the notes in a repository's `.kin/`, not
+  only its signed events: Kindex's `knowledge.json` and `knowledge.jsonl`, other
+  JSONL and Markdown notes beside them, and one observation each for `index.json`
+  and `code-map.json`. Before, it left these files out without saying so. It takes
+  only files Git tracks and notes marked `team` or `public`, never opens
+  `.kin/local/`, and rewrites none of these files. No note is given an author: its
+  provenance is `unknown`. Markdown and the two snapshots carry no audience, so they are read only
+  when a tracked `.kin/config` says `audience: team` or `public`. A note that leaves
+  the files is withdrawn on the next ingest, and nothing is withdrawn while a file Git
+  still tracks cannot be read. Of several versions of a note, the latest stands.
 - `kinbase session abandon-fanout --destination company:<id>`: settles this
   repository's fan-outs to a Company destination not expected to commit them (an
   event parked in the steward queue) as refused, so recovery stops posting them on
@@ -32,9 +55,51 @@ Notable changes to Kinbase. Dates are UTC.
   after the refusal no longer reopens the fan-out as pending. The refusal is local:
   its receipt carries `company_outcome`, which is `unknown` until a late answer shows
   Company committed the event, and then `committed` with Company's receipt.
+- Grok Build as a host: `kinbase hooks plan|install grok` writes
+  `hooks/kinbase.json` under `$GROK_HOME` or `~/.grok`, and `[hosts] grok_version`
+  bounds its version. A prompt is recorded as Grok Build's also when Grok Build
+  runs the hook in Claude Code's settings, and once when it runs both. Grok Build
+  drops what a hook says at the start of a session, so that context comes with the
+  session's first tool call, kept within the 10,000 characters Grok Build takes from a
+  hook. Its own transcripts can't be ingested yet. The spec
+  change is a candidate, amendment 009.
+
+- What people say to a Company comes back. A contribution waiting for a steward is
+  returned by `GET /facts` and `GET /snapshot` as `contributions`, with status
+  `said-not-settled` and who to talk to, for its submitter and for readers of its
+  authority scope. `kinbase project` lists up to five that bear on the question under
+  `said_not_settled`, apart from trusted facts, with a fixed `when_challenged`
+  instruction: report it as something someone said, and send a user who disputes or
+  presses to the named authority. They come only from a snapshot the Company root signed
+  that is still inside its clocks. `/facts` pages them with `contributions_after`, and
+  they count against the hourly read ceiling. (candidate amendment 009)
 
 ### Changed
 
+- A Company reader can no longer find an idea it may not read by saying it and asking
+  about it. Every answer is worked out only from the scopes the token reads, the public
+  registry, and what the same client submitted. Before this, any `facts:read` token
+  could read every question and answer in full, and every open Unknown and relaxation;
+  counts, event rows, versions and refusals showed the rest existed. A question, answer,
+  Unknown, relaxation, version, event or withdrawal in a scope the token cannot read is
+  now absent, and asking for one by id answers like one that was never made. Refusals
+  carry `talk_to`, the registry's authority for the scope. `denied_count` is gone from
+  `/facts` and `/snapshot`; `metrics` moved from `/status` to `GET /steward-queue`, which
+  needs `admin:issue`. A question is stored under an id derived from its client key and the id it
+  posted; the posted id still finds it for its asker and for the authority answering it.
+  Fact versions are numbered among those the reader may read. A relaxation from a scope
+  the reader cannot read shows what it does to the fact and not its text. What is kept
+  under a scope nobody has registered is hidden from a token without a scope list too;
+  `GET /steward-queue` lists those scopes and their Unknowns' ids under `unregistered`.
+  The record that counts how many facts a revoked key had signed, in every scope, moved
+  from `GET /revocations` and `GET /events` to `residuals` in the steward queue.
+  (candidate amendment 009)
+- A contribution waits for a steward only when its approval is signed by the
+  contribution's own signer over its exact event id and digest, and none of its fields
+  carries a secret. Before this, Company queued it without checking either.
+- A withdrawal or misextraction notice that names several statements is judged for each
+  one by the authority over that statement's scope. Before this, authority over the first
+  one named decided for all of them.
 - A statement goes to the Company only when it claims organization-wide
   ownership. A phrase such as "company-wide", "organization-wide" or "all
   teams" counts on its own, matched as whole words. A topic word (`policy`,
@@ -46,6 +111,10 @@ Notable changes to Kinbase. Dates are UTC.
   `recall` uses the repository's recorded proof clock again
   (`as_of_source=recorded-proof-clock`), not the cached authority snapshot's
   `issued_at`. `project` and SessionStart still advance to the snapshot.
+- A profile with no recorded proof clock uses the `issued_at` of the authority
+  snapshot it has verified (`as_of_source=authority-snapshot:issued_at`), so an
+  installer no longer has to write a clock into the private store. With neither,
+  a command that omits `--as-of` still refuses.
 - A git commit carrying an agent `Co-authored-by:` trailer is recorded as
   `ai_generated` whoever its author is, so its standing stays capped; existing
   repositories re-record such commits on their next ingest. Ingest output now
@@ -58,9 +127,43 @@ Notable changes to Kinbase. Dates are UTC.
 - Once a Company endpoint has used up its read budget, the rest of that
   command fails further requests to it at once with `COMPANY_UNREACHABLE`;
   they stay pending and a later run retries them.
+- Company read-volume and request-rate ceilings are per token, shared by
+  every client key presenting it. Before deploying, operators must raise
+  `read_volume_per_hour`, `read_bytes_per_hour` and `requests_per_minute` to
+  cover all consumers of a shared token. The 401 remediation no longer
+  mentions a bound key. (#62)
 
 ### Fixed
 
+- `kinbase ingest kindex` takes a Kindex export of up to 128 MiB. It refused one
+  over 1 MiB, though an export holds a whole graph and cannot be split. One note
+  is still held to 1 MiB: a longer one is left out and named.
+- A hook that swept the prompt queue just as a worker took a prompt no longer
+  counts that worker as dead. It put the prompt back in the queue, where it waited
+  two minutes and spent one of its three attempts.
+- An observation submitted through Kindex (`kin kinbase submit` or its
+  `kinbase_submit` tool) is ingested again. Kindex hands it over in a one-row SQLite
+  file made for Kinbase, which Unreleased builds mistook for Kindex's own database
+  and refused. Any other file in that shape is still refused.
+- A record its source puts back as it was stands again on the next ingest, and the
+  version that had replaced it becomes history. The replaced version used to stay
+  current.
+- `ingest kindex` reads what `kin export --format jsonl` (or `json`) writes and
+  refuses Kindex's own database, naming the command to run. It used to open the
+  database and guess: any note whose `prov_source` or `prov_who` held other text
+  than an agent's name was recorded as written by a person, so an agent's note
+  could carry a person's standing, and its supersedes, contradicts and expiry
+  data were lost. A Kindex note's `provenance` is now always `unknown`, for rows
+  recorded earlier too. Facts already admitted to a store keep the label they
+  were signed with. A note is withdrawn when the export says it no longer stands
+  or is no longer for the team or the public; one an export leaves out still
+  stands, because an export does not say which audience it was made for. An
+  export with a note that does not say whether it stands or who it is for is
+  refused, and a note whose status Kinbase does not know is left as it was.
+  Notes marked for the organization (`org`) are skipped and counted, though a
+  team export contains them. Two exports in one source, or one with an
+  unreadable record, are refused. The 0.36 SQLite export still works, by the
+  same rules: it withdraws nothing by leaving it out.
 - A user turn the host's harness wrote is no longer recorded as the person's
   prompt. Claude Code delivers background-task notifications, subagent and
   peer hand-backs (with or without their `<agent-message>` envelope),
@@ -79,6 +182,14 @@ Notable changes to Kinbase. Dates are UTC.
   review, a lane brief) is treated the same way although its `origin` is
   `human`; it is known by how it opens together with the `[factory-message:…]`
   marker it ends with, so a person who quotes a marker is still heard.
+
+- A prompt given to a headless `claude -p` run is no longer recorded as the
+  person's. A program that calls Claude Code this way (an interview tool's
+  briefing, a health check) had each sentence of its prompt admitted as the
+  person's claim. The hook knows such a run by `CLAUDE_CODE_ENTRYPOINT`, and
+  `ingest claude_jsonl` by the line's `entrypoint`; both say `sdk-cli`. A
+  prompt the person typed after `claude -p` is skipped too, since nothing
+  tells the two apart. `kinbase session observe` still records one on purpose.
 
 - `hooks dispatch` no longer exits 4 (`CONFIG_INVARIANT`, "inherited
   descriptor(s) outside the frozen allowlist") when the host leaks an open
@@ -108,6 +219,15 @@ Notable changes to Kinbase. Dates are UTC.
   reads it once per report, and not at all when the repository has no Fact
   events. On a repository with about 6,400 events and 2,300 abandonments, one
   report took over 30 seconds.
+
+### Fixed
+
+- Shared admissions no longer slow down as a repository's finished fan-out
+  sagas accumulate. Recovery read every saga's `done.json` on every admission;
+  a saga seen finished is now listed in `.kin/local/journal/fanout-finished`
+  and skipped by name, and `status` skips it too. The first admission after
+  upgrade reads each finished saga once more. Journal directories stay where
+  they are.
 
 ## 0.1.2 - 2026-10-30
 

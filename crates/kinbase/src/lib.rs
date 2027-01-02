@@ -75,4 +75,5 @@ pub enum StoreKind {
 pub enum HostKind {
     Codex,
     Claude,
+    Grok,
 }

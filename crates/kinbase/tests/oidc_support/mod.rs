@@ -166,9 +166,9 @@ struct Inner {
 
 pub struct Rig {
     _tmp: TempDir,
-    home: PathBuf,
+    pub home: PathBuf,
     config_home: PathBuf,
-    repo: PathBuf,
+    pub repo: PathBuf,
     state_home: PathBuf,
     client_tmp: PathBuf,
     bin: PathBuf,
@@ -285,6 +285,12 @@ impl Rig {
 
     pub fn oidc_path(&self) -> PathBuf {
         self.config_home.join("kinbase").join("oidc.json")
+    }
+
+    pub fn add_user_config(&self, more: &str) {
+        let path = self.config_home.join("kinbase").join("config.toml");
+        let text = fs::read_to_string(&path).expect("config") + more;
+        private_write(&path, text.as_bytes());
     }
 
     pub fn write_bytes(&self, bytes: &[u8]) {

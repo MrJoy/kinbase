@@ -1,4 +1,4 @@
-# Candidate Amendment 009 — `retract`
+# Candidate Amendment 011 — `retract`
 
 Status: **candidate; not authority until the founder and a distinct Validator
 ratify its exact digest.**

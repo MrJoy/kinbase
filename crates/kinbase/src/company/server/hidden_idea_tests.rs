@@ -247,7 +247,6 @@ nonce_retention_seconds = 1300
         let auth = AuthContext {
             token: self.db.token(token).unwrap().unwrap(),
             client_key: crate::hash::sha256_text(client),
-            principal_key: token.to_owned(),
         };
         let mut action = crate::usage::classify(method, path, None);
         match handle_authenticated(

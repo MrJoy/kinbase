@@ -14,13 +14,13 @@ way to collapse them. The command is additive. The ratified file is unchanged.
 ### `cli.md`
 
 1. In the synopsis that ends with `kinbase project`, after the `kinbase retract`
-   entry that candidate amendment 009 adds, add:
+   entry that candidate amendment 011 adds, add:
 
    ```text
    kinbase compact-facts [--repo PATH...] [--apply]
    ```
 
-2. After the `retract` paragraph that candidate amendment 009 adds, add:
+2. After the `retract` paragraph that candidate amendment 011 adds, add:
 
    > `compact-facts` collapses the events that repeat an assertion (the same
    > signed document but for when it was signed and which candidate it came

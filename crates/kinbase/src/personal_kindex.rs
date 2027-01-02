@@ -1068,12 +1068,18 @@ pub fn recall(
     }
     let team_file =
         (!team.is_empty()).then(|| dir.join(format!("team-{}.txt", uuid::Uuid::new_v4())));
+    let mut context = String::new();
+    for (index, item) in team.iter().enumerate() {
+        if index > 0 {
+            context.push('\n');
+        }
+        context.extend(item.chars().map(|ch| match ch {
+            '\r' | '\n' => ' ',
+            _ => ch,
+        }));
+    }
     if let Some(path) = &team_file {
-        let lines: Vec<String> = team
-            .iter()
-            .map(|item| item.split_whitespace().collect::<Vec<_>>().join(" "))
-            .collect();
-        crate::paths::write_atomic(path, lines.join("\n").as_bytes(), 0o600, false)?;
+        crate::paths::write_atomic(path, context.as_bytes(), 0o600, false)?;
         args.push("--context-file".to_owned());
         args.push(path.to_string_lossy().into_owned());
     }
@@ -1086,9 +1092,9 @@ pub fn recall(
         let _ = std::fs::remove_file(path);
     }
     let mut sent = question.to_owned();
-    for item in team {
+    if team_file.is_some() {
         sent.push('\n');
-        sent.push_str(item);
+        sent.push_str(&context);
     }
     Ok(Recalled {
         answer: String::from_utf8_lossy(&out?).trim().to_owned(),
@@ -1098,10 +1104,9 @@ pub fn recall(
 }
 
 /// The shared knowledge a projection releases to recall, and what recall
-/// reports about it. A withheld projection releases no statements, only a
-/// note that team guidance is blocked; a released statement keeps the
-/// governance it carries (role, kind, store, standing, provenance, the paths
-/// it governs), and a degraded authority snapshot is stated.
+/// reports about it. If no statements are released, recall gives a neutral
+/// caution. Released statements retain their governance annotations and any
+/// applicable authority warnings.
 #[derive(Debug, Default, PartialEq)]
 pub struct TeamKnowledge {
     pub items: Vec<String>,
@@ -1110,27 +1115,20 @@ pub struct TeamKnowledge {
 }
 
 pub fn team_knowledge(result: &Value, statements: &BTreeMap<String, String>) -> TeamKnowledge {
+    let no_guidance = || TeamKnowledge {
+        items: vec![
+            "Kinbase has no team guidance to give for this question. Don't treat that as permission."
+                .to_owned(),
+        ],
+        facts: 0,
+        report: json!({"projection_state": "no_guidance", "facts": 0}),
+    };
     let state = result["projection_state"].as_str().unwrap_or("projected");
+    if state == "withheld" {
+        return no_guidance();
+    }
     let policy = result["degraded_policy"].as_str().unwrap_or_default();
     let refresh = &result["brief"]["authority_refresh"];
-    let mut report = json!({
-        "projection_state": state,
-        "degraded_policy": policy,
-        "authority_refresh": refresh["status"].as_str().unwrap_or("unknown"),
-    });
-    if state == "withheld" {
-        report["facts"] = json!(0);
-        return TeamKnowledge {
-            items: vec![
-                "Team guidance for this question is withheld: an open question or a degraded safety \
-                 dependency blocks the shared projection. Answer from the user's own conversations \
-                 and say that team guidance is pending."
-                    .to_owned(),
-            ],
-            facts: 0,
-            report,
-        };
-    }
     let mut items = Vec::new();
     if refresh["status"].as_str() == Some("withheld") {
         items.push(format!(
@@ -1151,6 +1149,7 @@ pub fn team_knowledge(result: &Value, statements: &BTreeMap<String, String>) -> 
         let Some(statement) = selected["fact_id"]
             .as_str()
             .and_then(|id| statements.get(id))
+            .filter(|statement| !statement.trim().is_empty())
         else {
             continue;
         };
@@ -1185,11 +1184,18 @@ pub fn team_knowledge(result: &Value, statements: &BTreeMap<String, String>) -> 
         items.push(format!("[{}] {statement}", notes.join("; ")));
         facts += 1;
     }
-    report["facts"] = json!(facts);
+    if facts == 0 {
+        return no_guidance();
+    }
     TeamKnowledge {
         items,
         facts,
-        report,
+        report: json!({
+            "projection_state": state,
+            "degraded_policy": policy,
+            "authority_refresh": refresh["status"].as_str().unwrap_or("unknown"),
+            "facts": facts,
+        }),
     }
 }
 
@@ -1665,6 +1671,77 @@ mod tests {
                "standing": "ratified", "provenance": "human", "governs_paths": ["src/pay"]})
     }
 
+    fn recall_projection_with_warnings(state: &str, ids: &[&str]) -> Value {
+        json!({
+            "projection_state": state,
+            "selected": ids.iter().map(|id| selected(id)).collect::<Vec<_>>(),
+            "degraded_policy": "reversible_sandbox_only_experiment",
+            "brief": {"authority_refresh": {"status": "withheld", "code": "refresh_unavailable"}},
+        })
+    }
+
+    #[test]
+    fn no_usable_statement_releases_only_the_neutral_caution() {
+        // #98 D1/D2: comparing cases alone would also accept a shared "projected" state.
+        let statements = BTreeMap::from([
+            ("empty".into(), String::new()),
+            ("spaces".into(), "   ".into()),
+            ("unicode".into(), "\u{a0}\u{2003}\u{3000}".into()),
+        ]);
+        let caution = "Kinbase has no team guidance to give for this question. \
+                       Don't treat that as permission.";
+        let cases: &[(&str, &[&str])] = &[
+            ("withheld", &[]),
+            ("projected", &[]),
+            ("projected", &["unresolved"]),
+            ("projected", &["empty"]),
+            ("projected", &["spaces"]),
+            ("projected", &["unicode"]),
+            ("projected", &["empty", "unresolved", "unicode", "spaces"]),
+        ];
+        for &(state, ids) in cases {
+            let team = team_knowledge(&recall_projection_with_warnings(state, ids), &statements);
+            assert_eq!(
+                team.report,
+                json!({"projection_state": "no_guidance", "facts": 0}),
+                "{state} {ids:?}"
+            );
+            assert_eq!(team.facts, 0, "{state} {ids:?}");
+            assert_eq!(team.items, [caution], "{state} {ids:?}");
+        }
+    }
+
+    #[test]
+    fn blank_selections_preserve_ordered_guidance_and_warnings() {
+        // #98 D3: inserting blanks must neither erase usable guidance nor trim its text.
+        let first = "  Keep the wire format.\u{2003}";
+        let second = "Review the migration.";
+        let statements = BTreeMap::from([
+            ("z".into(), first.into()),
+            ("a".into(), second.into()),
+            ("blank".into(), " \u{2003} ".into()),
+            ("empty".into(), String::new()),
+        ]);
+        let project = |ids: &[&str]| {
+            team_knowledge(&recall_projection_with_warnings("projected", ids), &statements)
+        };
+        let clean = project(&["z", "a"]);
+        let mixed = project(&["blank", "z", "empty", "a"]);
+        assert_eq!(mixed.facts, 2);
+        assert_eq!(mixed.report["projection_state"], "projected");
+        assert_eq!(mixed.report, clean.report);
+        assert_eq!(mixed.items, clean.items);
+        assert_eq!(mixed.items.len(), 4);
+        let warnings = &mixed.items[..2];
+        assert!(warnings.iter().any(|s| s.contains("refresh_unavailable")));
+        let prefix = "[ratified ruling; company decision; standing: ratified; \
+                      provenance: human; governs: src/pay] ";
+        assert_eq!(
+            mixed.items[2..],
+            [format!("{prefix}{first}"), format!("{prefix}{second}")]
+        );
+    }
+
     #[test]
     fn a_withheld_projection_releases_no_statements() {
         let result = json!({"projection_state": "withheld", "degraded_policy": "block_dependent_decision",
@@ -1672,26 +1749,67 @@ mod tests {
         let statements = BTreeMap::from([("f1".to_owned(), "Use the ledger service.".to_owned())]);
         let team = team_knowledge(&result, &statements);
         assert_eq!(team.facts, 0);
-        assert!(
-            team.items
-                .iter()
-                .all(|item| !item.contains("ledger service"))
+        assert_eq!(
+            team.items,
+            ["Kinbase has no team guidance to give for this question. Don't treat that as permission."]
         );
-        assert!(team.items[0].contains("withheld"));
-        assert_eq!(team.report["projection_state"], "withheld");
+        assert_eq!(team.report["facts"], 0);
+        let report = team.report.to_string();
+        let lower = report.to_ascii_lowercase();
+        assert!(
+            !lower.contains("withheld") && !lower.contains("pending"),
+            "{report}"
+        );
+        assert!(!lower.contains("ledger service"));
+
+        // D1, D3, C1: even a resolvable withheld selection must look exactly like
+        // no selection or a missing statement, including when warnings would apply.
+        let mut empty = result.clone();
+        empty["projection_state"] = json!("projected");
+        empty["selected"] = json!([]);
+        let mut unresolved = empty.clone();
+        unresolved["selected"] = json!([selected("missing")]);
+        let degraded = |mut projection: Value| {
+            projection["degraded_policy"] = json!("reversible_sandbox_only_experiment");
+            projection["brief"]["authority_refresh"] =
+                json!({"status": "withheld", "code": "CACHE_EXPIRED"});
+            projection
+        };
+        for projection in [
+            degraded(result),
+            degraded(empty.clone()),
+            degraded(unresolved.clone()),
+            empty,
+            unresolved,
+        ] {
+            let other = team_knowledge(&projection, &statements);
+            assert_eq!(other, team, "{projection}");
+            assert_eq!(other.report.to_string(), report);
+        }
     }
 
     #[test]
     fn released_statements_keep_their_governance() {
-        let result = json!({"projection_state": "projected", "degraded_policy": "block_dependent_decision",
-                            "selected": [selected("f1")], "brief": {"authority_refresh": {"status": "ok"}}});
-        let statements = BTreeMap::from([("f1".to_owned(), "Use the ledger service.".to_owned())]);
+        let mut result = json!({"projection_state": "projected", "degraded_policy": "block_dependent_decision",
+                                "selected": [selected("f1")], "brief": {"authority_refresh": {"status": "ok"}}});
+        let mut statements = BTreeMap::from([("f1".to_owned(), "Use the ledger service.".to_owned())]);
         let team = team_knowledge(&result, &statements);
         assert_eq!(team.facts, 1);
+        let ledger = "[ratified ruling; company decision; standing: ratified; provenance: human; governs: src/pay] Use the ledger service.";
+        assert_eq!(team.items, [ledger]);
+
+        // D4: the selection order wins even when the statement map sorts differently.
+        result["selected"] = json!([selected("f2"), selected("f1")]);
+        statements.insert("f2".to_owned(), "Check the balance.".to_owned());
+        let ordered = team_knowledge(&result, &statements);
+        assert_eq!(ordered.facts, 2);
+        assert_eq!(ordered.report["facts"], 2);
+        assert_eq!(ordered.report["projection_state"], "projected");
         assert_eq!(
-            team.items,
+            ordered.items,
             [
-                "[ratified ruling; company decision; standing: ratified; provenance: human; governs: src/pay] Use the ledger service."
+                "[ratified ruling; company decision; standing: ratified; provenance: human; governs: src/pay] Check the balance.",
+                ledger
             ]
         );
     }
@@ -1736,8 +1854,8 @@ mod tests {
     }
 
     /// A pinned fake `kin`: `ingest` copies the staged conversations to
-    /// `<data-dir>/received/`, `digest` is counted, `ask` prints its context
-    /// file. Each run copies the config it is given to `<data-dir>/config.<command>`.
+    /// `<data-dir>/received/`, `digest` is counted, `ask` records and prints
+    /// its context file. Each run copies its config to `<data-dir>/config.<command>`.
     fn fake_kindex(dir: &Path, retention_seconds: Option<i64>) -> PersonalKindexConfig {
         let body = concat!(
             "#!/bin/sh\n",
@@ -1749,7 +1867,9 @@ mod tests {
             "ingest) [ \"$3 $4\" = \"--limit 0\" ] || exit 9; mkdir -p \"$root/received\" && cp \"$6\"/*.json \"$root/received/\" && ls -ld \"$6\" > \"$root/staging-mode\" ;;\n",
             "digest) echo digest >> \"$root/digests\" ;;\n",
             "embed) echo \"$2\" >> \"$root/embeds\" ;;\n",
-            "ask) cat > \"$root/question\"; if [ -n \"$context\" ]; then cat \"$context\"; fi ;;\n",
+            "ask) cat > \"$root/question\"; if [ -n \"$context\" ]; then\n",
+            "    cp \"$context\" \"$root/context.ask\" && cat \"$context\"\n",
+            "fi ;;\n",
             "esac\n",
         );
         let executable = dir.join("kin");
@@ -1856,6 +1976,94 @@ mod tests {
             .filter(|entry| entry.file_name() != LEDGER_LOCK)
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn recall_hashes_folded_team_items_with_exact_boundaries() {
+        let base = tempfile::TempDir::new_in(verified_base())
+            .unwrap_or_else(|_| panic!("could not create isolated recall directory"));
+        let cfg = fake_kindex(base.path(), None);
+        let root = base.path().join("personal");
+        let question = "why the ledger?";
+        let recalled = recall(
+            &cfg,
+            &root,
+            question,
+            None,
+            &[
+                "[ratified ruling] Use the\nledger.".to_owned(),
+                "[ratified ruling] Keep\revery\r\nentry.".to_owned(),
+            ],
+            &crate::time::now_rfc3339_millis(),
+        )
+        .unwrap_or_else(|_| panic!("two-item recall failed"));
+
+        // C1 keeps LF only between items. Embedded CRLF contributes two spaces.
+        let expected = "[ratified ruling] Use the ledger.\n[ratified ruling] Keep every  entry.";
+        // A trailing LF would disappear from the answer but must fail the handoff.
+        assert_recall_handoff(
+            &graph(&root),
+            question,
+            expected.as_bytes(),
+            &recalled.sent_sha256,
+        );
+        assert!(recalled.answer == expected, "incorrect folded Kindex answer");
+    }
+
+    #[test]
+    fn recall_preserves_item_edge_whitespace_in_context_and_receipt() {
+        let base = tempfile::TempDir::new_in(verified_base())
+            .unwrap_or_else(|_| panic!("could not create isolated recall directory"));
+        let cfg = fake_kindex(base.path(), None);
+        let root = base.path().join("personal");
+        let question = "which entries?";
+        let now = String::from("2026-01-01T00:00:00.000Z");
+        let recalled = recall(
+            &cfg,
+            &root,
+            question,
+            None,
+            &[
+                "\t[ratified ruling] Keep\r\nboth. ".to_owned(),
+                " [ratified ruling] End\nhere.\t ".to_owned(),
+            ],
+            &now,
+        )
+        .unwrap_or_else(|_| panic!("recall with edge whitespace failed"));
+
+        // C1 preserves spaces on both sides of the separator and the outer tabs.
+        // Hashing the trimmed answer would lose bytes even on a correct handoff.
+        let expected = "\t[ratified ruling] Keep  both. \n [ratified ruling] End here.\t ";
+        assert_recall_handoff(
+            &graph(&root),
+            question,
+            expected.as_bytes(),
+            &recalled.sent_sha256,
+        );
+        assert!(
+            recalled.answer == expected.trim(),
+            "incorrect trimmed Kindex answer"
+        );
+    }
+
+    fn assert_recall_handoff(
+        data_dir: &Path,
+        question: &str,
+        expected_context: &[u8],
+        sent_sha256: &str,
+    ) {
+        let context = std::fs::read(data_dir.join("context.ask"))
+            .unwrap_or_else(|_| panic!("could not read recorded Kindex context"));
+        assert!(context == expected_context, "incorrect Kindex context bytes");
+        let mut sent = std::fs::read(data_dir.join("question"))
+            .unwrap_or_else(|_| panic!("could not read recorded stdin"));
+        assert!(sent == question.as_bytes(), "incorrect Kindex stdin");
+        sent.push(b'\n');
+        sent.extend_from_slice(&context);
+        assert!(
+            sent_sha256 == crate::hash::sha256_bytes(&sent),
+            "receipt must cover stdin, one LF and the exact Kindex context"
+        );
     }
 
     #[test]

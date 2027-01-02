@@ -50,6 +50,27 @@ pub fn append_record(
     append_jsonl(&root.join(filename), value)
 }
 
+/// Read the latest matching record and append its update under one writer lock.
+/// An update that returns `None` skips the append.
+pub(crate) fn update_latest_record(
+    store: crate::StoreKind,
+    repo: &Path,
+    filename: &str,
+    matches: impl FnMut(&Value) -> bool,
+    update: impl FnOnce(Option<Value>) -> Result<Option<Value>, ContractError>,
+) -> Result<(), ContractError> {
+    let path = ensure_store_root(store, repo)?.join(filename);
+    let file = open_locked_ledger(&path)?;
+    let current = read_jsonl_where(&path, |_| true)?
+        .into_iter()
+        .rfind(matches);
+    if let Some(value) = update(current)? {
+        let canonical = canonical_record(&value)?;
+        append_locked_jsonl(&path, file, canonical, Append { durable: false })?;
+    }
+    Ok(())
+}
+
 /// `append_record` for a ledger no replay can rebuild (decisions, receipts,
 /// apologies, abandonments): the file and its directory are synced before
 /// the call returns.
@@ -417,23 +438,32 @@ struct Append {
     durable: bool,
 }
 
-fn append_jsonl_with(
-    path: &Path,
-    value: &Value,
-    Append { durable }: Append,
-) -> Result<(), ContractError> {
+fn append_jsonl_with(path: &Path, value: &Value, options: Append) -> Result<(), ContractError> {
     if let Some(parent) = path.parent() {
         crate::paths::ensure_private_dir(parent, "record directory")?;
     }
+    let canonical = canonical_record(value)?;
+    let file = open_locked_ledger(path)?;
+    append_locked_jsonl(path, file, canonical, options)
+}
+
+fn canonical_record(value: &Value) -> Result<String, ContractError> {
     // `canonical_text` yields "" for a record that fails the canonical rule,
     // and the empty line it appended was skipped on read: a silent drop, the
     // same shape that lost observations and blanked query_log. Refuse instead.
-    let canonical = crate::json::try_canonical_bytes(value)
+    crate::json::try_canonical_bytes(value)
         .map_err(|error| ContractError::internal(format!("record is not canonical: {error}")))
         .and_then(|bytes| {
             String::from_utf8(bytes).map_err(|_| ContractError::internal("record is not UTF-8"))
-        })?;
-    let file = open_locked_ledger(path)?;
+        })
+}
+
+fn append_locked_jsonl(
+    path: &Path,
+    file: fs::File,
+    canonical: String,
+    Append { durable }: Append,
+) -> Result<(), ContractError> {
     // A ledger of entities is checked by identity against its persisted index
     // (`ledger_index`), which reads only what was appended since it last
     // looked; the whole-line check below reads the whole ledger in every

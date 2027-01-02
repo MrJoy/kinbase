@@ -141,19 +141,53 @@ impl Rational {
     pub fn cmp_value(self, other: Self) -> std::cmp::Ordering {
         let left = self.num.checked_mul(other.den);
         let right = other.num.checked_mul(self.den);
-        match (left, right) {
-            (Some(left), Some(right)) => {
-                if (self.den > 0) == (other.den > 0) {
-                    left.cmp(&right)
-                } else {
-                    right.cmp(&left)
-                }
+        if let (Some(left), Some(right)) = (left, right) {
+            return if (self.den > 0) == (other.den > 0) {
+                left.cmp(&right)
+            } else {
+                right.cmp(&left)
+            };
+        }
+
+        // Preserve the signed infinity order for a zero denominator on overflow.
+        if self.den == 0 {
+            return self.num.cmp(&0);
+        }
+        if other.den == 0 {
+            return other.num.cmp(&0).reverse();
+        }
+
+        let left_sign = self.num.signum() * self.den.signum();
+        let right_sign = other.num.signum() * other.den.signum();
+        let sign_order = left_sign.cmp(&right_sign);
+        if !sign_order.is_eq() {
+            return sign_order;
+        }
+
+        let (mut left_num, mut left_den) = (self.num.unsigned_abs(), self.den.unsigned_abs());
+        let (mut right_num, mut right_den) = (other.num.unsigned_abs(), other.den.unsigned_abs());
+        let mut reversed = left_sign < 0;
+        let order = loop {
+            let quotient_order = (left_num / left_den).cmp(&(right_num / right_den));
+            if !quotient_order.is_eq() {
+                break quotient_order;
             }
-            _ => {
-                let l = self.num as f64 / self.den as f64;
-                let r = other.num as f64 / other.den as f64;
-                l.partial_cmp(&r).unwrap_or(std::cmp::Ordering::Equal)
+
+            let left_rem = left_num % left_den;
+            let right_rem = right_num % right_den;
+            if left_rem == 0 || right_rem == 0 {
+                break left_rem.cmp(&right_rem);
             }
+
+            // Reciprocating the remaining positive fractions reverses their order.
+            (left_num, left_den) = (left_den, left_rem);
+            (right_num, right_den) = (right_den, right_rem);
+            reversed = !reversed;
+        };
+        if reversed {
+            order.reverse()
+        } else {
+            order
         }
     }
 }

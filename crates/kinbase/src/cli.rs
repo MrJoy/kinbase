@@ -28,7 +28,7 @@ pub fn parse_or_exit() -> Cli {
             let json = args.iter().any(|arg| arg == "--json");
             let contract_error = usage_error(&args, error.to_string());
             let native_stop = args.starts_with(&["hooks".into(), "dispatch".into()])
-                && matches!(args.get(2).map(String::as_str), Some("codex" | "claude"))
+                && matches!(args.get(2).map(String::as_str), Some("codex" | "claude" | "grok"))
                 && args.get(3).is_some_and(|event| event == "Stop");
             print_error(json, &contract_error, native_stop);
             std::process::exit(contract_error.exit());
@@ -84,17 +84,35 @@ fn dispatch(json: bool, command: Command, native_stop: &mut bool) -> Result<(), 
     }
     let launcher = crate::launcher::Launcher::load()?;
     match command {
-        Command::Auth(AuthCommand::Login) => {
+        Command::Auth(command) => {
             let config = launcher
                 .user
                 .as_ref()
                 .map_or(Ok(None), crate::config::UserConfig::oidc)?
                 .ok_or_else(|| ContractError::invariant("OIDC is not configured"))?;
-            let email = crate::oidc::login(&config, json)?;
-            if json {
-                crate::output::emit(&serde_json::json!({"signed_in_as": email}), true);
-            } else {
-                println!("signed in as {email}");
+            match command {
+                AuthCommand::Login => {
+                    let email = crate::oidc::login(&config, json)?;
+                    if json {
+                        crate::output::emit(&serde_json::json!({"signed_in_as": email}), true);
+                    } else {
+                        println!("signed in as {email}");
+                    }
+                }
+                // Without this, another program on the machine that has to
+                // know who is asking could only open the session file itself,
+                // and would miss the renewal that keeps the token good.
+                AuthCommand::Token => {
+                    let token = crate::oidc::fresh_id_token(&config)?;
+                    if json {
+                        // Not `emit`: with part of it masked, the one thing
+                        // this command is for would arrive broken.
+                        let document = serde_json::json!({"id_token": token});
+                        println!("{}", crate::output::single_line(&document));
+                    } else {
+                        println!("{token}");
+                    }
+                }
             }
         }
         Command::Company(CompanyCommand::Init { config }) => {
@@ -172,6 +190,7 @@ fn dispatch(json: bool, command: Command, native_stop: &mut bool) -> Result<(), 
                 host.map(|h| match h {
                     Host::Codex => "codex",
                     Host::Claude => "claude",
+                    Host::Grok => "grok",
                 }),
                 json,
             )
@@ -298,6 +317,13 @@ fn dispatch(json: bool, command: Command, native_stop: &mut bool) -> Result<(), 
             let repo = repo
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
             let as_of = resolve_as_of(&launcher, &repo, as_of.as_deref())?;
+            // It advances to the snapshot by itself, but only asks for a newer
+            // one when the cached one has aged.
+            let as_of = if as_of.follows_snapshot {
+                crate::repository::RepoContext::load_online(launcher.clone(), &repo, &as_of)?.1
+            } else {
+                as_of
+            };
             crate::projector::run(
                 &launcher,
                 &repo,
@@ -412,10 +438,10 @@ fn dispatch(json: bool, command: Command, native_stop: &mut bool) -> Result<(), 
                 &event,
                 json,
             );
-            if let Some(claim) = claim {
-                crate::session::finish_pending(claim, observed.as_ref().err());
-            }
-            observed.map_err(internal)?;
+            let settled = claim.map_or(Ok(()), |claim| {
+                crate::session::finish_pending(claim, observed.as_ref().err())
+            });
+            observed.and(settled).map_err(internal)?;
         }
         Command::Session(SessionCommand::Checkpoint { session }) => {
             crate::session::checkpoint(&session, json).map_err(internal)?;
@@ -485,12 +511,13 @@ fn resolve_as_of(
     repo_path: &Path,
     explicit: Option<&str>,
 ) -> Result<crate::time::AsOf, ContractError> {
-    if let Some(text) = explicit {
+    let snapshot = explicit == Some("snapshot");
+    if let Some(text) = explicit.filter(|_| !snapshot) {
         return crate::time::AsOf::explicit(text).map_err(|message| {
             ContractError::new(
                 "CONFIG_INVARIANT",
                 message,
-                "Pass --as-of as RFC 3339 UTC with millisecond precision, e.g. 2026-09-07T12:00:00.000Z.",
+                "Pass --as-of as RFC 3339 UTC with millisecond precision, e.g. 2026-09-07T12:00:00.000Z, or as `snapshot`.",
                 false,
                 crate::error::ExitCode::Refused,
             )
@@ -518,16 +545,22 @@ fn resolve_as_of(
         };
         match per_repo.or(store.meta("proof-clock:default")?) {
             Some(value) => crate::time::AsOf::recorded(value.trim()).map_err(as_of_error)?,
-            None => {
-                return Err(as_of_error(
-                    "no recorded proof clock is available; --as-of is required".to_owned(),
-                ))
-            }
+            None => crate::repository::snapshot_clock(launcher).ok_or_else(|| {
+                as_of_error("no recorded proof clock is available; --as-of is required".to_owned())
+            })?,
         }
     };
     // Omitted --as-of is the recorded proof clock (ruling R-1/C12). The
-    // projector and hook advance to the signed snapshot on their own.
-    Ok(recorded)
+    // projector and hook advance to the signed snapshot on their own, and
+    // `--as-of snapshot` asks for the same instant.
+    Ok(if snapshot {
+        crate::time::AsOf {
+            follows_snapshot: true,
+            ..crate::repository::advance_as_of(launcher, &recorded)
+        }
+    } else {
+        recorded
+    })
 }
 
 fn store_to_kind(store: Store) -> crate::StoreKind {
@@ -542,5 +575,6 @@ fn host_kind(host: Host) -> crate::HostKind {
     match host {
         Host::Codex => crate::HostKind::Codex,
         Host::Claude => crate::HostKind::Claude,
+        Host::Grok => crate::HostKind::Grok,
     }
 }

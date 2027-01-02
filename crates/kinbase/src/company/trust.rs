@@ -231,6 +231,20 @@ impl TrustState {
         }
     }
 
+    /// Who to talk to about a scope: the authority registered for it, else the
+    /// Company steward. It is read from the public registry alone, so it is the
+    /// same whether or not anything is recorded under the scope; a referral
+    /// that appeared only where something is would say that something is.
+    pub fn talk_to(&self, scope: &str) -> Value {
+        let entry = [scope, "company:root"]
+            .iter()
+            .find_map(|scope| self.authority_for_scope(scope).ok().flatten());
+        json!({
+            "authority_id": entry.as_ref().and_then(|entry| entry.get("authority_id")).cloned().unwrap_or_else(|| Value::String("company-steward".to_owned())),
+            "channel": entry.as_ref().and_then(|entry| entry.get("channel")).cloned().unwrap_or(Value::Null)
+        })
+    }
+
     pub fn entries_for_key(&self, key_hex: &str) -> Vec<&Value> {
         self.registry
             .iter()

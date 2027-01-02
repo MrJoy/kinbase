@@ -88,6 +88,7 @@ fn kinbase(world: &World, args: &[&str], stdin: &[u8]) -> Output {
         .env("HOME", &world.home)
         .env("XDG_CONFIG_HOME", world.home.join(".config"))
         .env("XDG_STATE_HOME", world.home.join(".state"))
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .env_remove("KINBASE_COMPANY_URL")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

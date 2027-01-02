@@ -35,12 +35,14 @@ pub const SOURCE_KINDS: [&str; 15] = [
     "document",
 ];
 
-/// Report the exact Kindex 0.36 seam this product reserves and supports.
+/// Report the Kindex seams this product reserves and supports: the records
+/// `kin export` writes, and the 0.36 SQLite export. Never Kindex's database.
 /// This is a diagnostic, not an admission decision; the ingest command still
 /// verifies every planted event independently.
 pub fn kindex_seam_conformance() -> Value {
     json!({
         "native_schema": "kindex/0.36.0-export",
+        "export_command": "kin export --audience team --format jsonl",
         "nodes_columns": ["id", "node_type", "title", "content", "payload", "created_at"],
         "edges_columns": ["src", "dst", "relationship", "reason"],
         "source_kinds": SOURCE_KINDS,

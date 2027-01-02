@@ -29,14 +29,20 @@ pub fn rebuild(
     authority_cursor: Option<u64>,
     json: bool,
 ) -> Result<(), ContractError> {
-    if store == crate::StoreKind::Company {
+    let mut as_of = as_of.clone();
+    if store == crate::StoreKind::Company || as_of.follows_snapshot {
         // A Company rebuild reduces the published event set at the current
         // cursor; refresh the snapshot when Company is reachable and keep the
         // cached one otherwise.
         if let Ok(launcher) = crate::launcher::Launcher::load() {
-            let _ = crate::repository::RepoContext::load(launcher, repo, true, Some(&as_of.as_of));
+            if let Ok((_, latest)) =
+                crate::repository::RepoContext::load_online(launcher, repo, &as_of)
+            {
+                as_of = latest;
+            }
         }
     }
+    let as_of = &as_of;
     let data = load_store(launcher, repo, store)?;
     let private_observations = launcher.private_store()?.values(
         "SELECT record FROM observations ORDER BY observed_at, observation_id",
@@ -231,7 +237,7 @@ pub fn explain(
         .company_cache()?
         .and_then(|(cache, _)| cache.meta("authority_cursor"))
         .unwrap_or_else(|| "0".to_owned());
-    let (authority_snapshot_cursor, authority_snapshot_source) =
+    let (mut authority_snapshot_cursor, authority_snapshot_source) =
         crate::repository::ensure_authority_snapshot(
             launcher,
             authority_cursor
@@ -245,9 +251,23 @@ pub fn explain(
     // unreachable Company leaves the cached snapshot in place (truth table).
     let online_context = Repository::discover(repo).ok().and_then(|_| {
         crate::launcher::Launcher::load().ok().and_then(|launcher| {
-            crate::repository::RepoContext::load(launcher, repo, true, Some(&as_of.as_of)).ok()
+            crate::repository::RepoContext::load_online(launcher, repo, as_of).ok()
         })
     });
+    let (online_context, as_of) = match online_context {
+        Some((context, latest)) => (Some(context), latest),
+        None => (None, as_of.clone()),
+    };
+    let as_of = &as_of;
+    if as_of.follows_snapshot && authority_cursor.is_none() {
+        // The same refresh may have brought rulings past the cursor above.
+        if let Some(cursor) = launcher
+            .company_cache()?
+            .and_then(|(cache, _)| cache.meta("authority_cursor"))
+        {
+            authority_snapshot_cursor = cursor;
+        }
+    }
     let service_cursor = launcher
         .company_cache()?
         .and_then(|(cache, _)| cache.meta("cursor"))
